@@ -49,7 +49,7 @@ use crate::logger::{log_error, LdkLogger, Logger};
 use crate::peer_store::PeerStore;
 use crate::types::{Broadcaster, DynStore, KeysManager, Sweeper};
 use crate::wallet::ser::{ChangeSetDeserWrapper, ChangeSetSerWrapper};
-use crate::{Error, EventQueue, NodeMetrics, PersistedNodeMetrics};
+use crate::{Error, NodeMetrics, PersistedNodeMetrics};
 
 pub const EXTERNAL_PATHFINDING_SCORES_CACHE_KEY: &str = "external_pathfinding_scores_cache";
 
@@ -209,30 +209,6 @@ where
             e
         );
         Error::PersistenceFailed
-    })
-}
-
-/// Read previously persisted events from the store.
-pub(crate) async fn read_event_queue<L: Deref + Clone>(
-    kv_store: Arc<DynStore>,
-    logger: L,
-) -> Result<EventQueue<L>, std::io::Error>
-where
-    L::Target: LdkLogger,
-{
-    let reader = KVStore::read(
-        &*kv_store,
-        EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-        EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-        EVENT_QUEUE_PERSISTENCE_KEY,
-    )
-    .await?;
-    EventQueue::read(&mut &*reader, (kv_store, logger.clone())).map_err(|e| {
-        log_error!(logger, "Failed to deserialize event queue: {}", e);
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Failed to deserialize EventQueue",
-        )
     })
 }
 

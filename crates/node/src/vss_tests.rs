@@ -27,6 +27,9 @@ struct Server {
     lose_at_renewal: bool,
     /// Every write from now on conflicts.
     fail_writes: bool,
+    /// If `Some((prefix, 0))`, fail the next `/putObjects` touching `prefix` once and clear;
+    /// if `Some((prefix, n))`, decrement when a `/putObjects` touches `prefix`.
+    fail_prefix_countdown: Option<(String, usize)>,
     /// The key of the last value written over `PROBE_BYTES`.
     probed: Option<String>,
     stall: Option<Stall>,
@@ -92,6 +95,18 @@ impl Server {
                     return refusal(ErrorCode::ConflictException);
                 }
                 let request = PutObjectRequest::decode(body).unwrap();
+                if let Some((ref prefix, remaining)) = self.fail_prefix_countdown
+                    && request
+                        .transaction_items
+                        .iter()
+                        .any(|item| item.key.starts_with(prefix))
+                {
+                    if remaining == 0 {
+                        self.fail_prefix_countdown = None;
+                        return refusal(ErrorCode::ConflictException);
+                    }
+                    self.fail_prefix_countdown = Some((prefix.clone(), remaining - 1));
+                }
                 if let Some(probe) = request
                     .transaction_items
                     .iter()
@@ -772,4 +787,194 @@ fn start_with_vss_on_one_worker_spawns_no_vss_or_fail_stop_threads() {
         wallet.stop().await.unwrap();
         assert_eq!(vss.released(), [1]);
     });
+}
+
+#[test]
+fn a_failed_start_that_fail_stops_quiescently_withholds_the_vss_lease() {
+    use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+    use tender_ldk_engine::lightning_types::payment::PaymentSecret;
+
+    let host = Host::new();
+    let secp = Secp256k1::new();
+    let key = SecretKey::from_slice(&[0x51; 32]).unwrap();
+    let invoice = InvoiceBuilder::new(Currency::Regtest)
+        .description("reconcile-fail-stop".to_string())
+        .payment_hash(PaymentHash([0x51; 32]))
+        .payment_secret(PaymentSecret([0x52; 32]))
+        .duration_since_epoch(SystemTime::now().duration_since(UNIX_EPOCH).unwrap())
+        .min_final_cltv_expiry_delta(144)
+        .amount_milli_satoshis(1_000_000)
+        .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+        .unwrap();
+
+    host.runtime.block_on(async {
+        // Run 1: learn the obfuscated prefix of LDK's `payments` namespace, then plant an open
+        // reservation + Pending payment by letting the Pending write succeed and failing the
+        // rollback write to `payments`.
+        let wallet = host
+            .start(
+                &host.settings,
+                host.config(VssStartMode::InitializeEmpty),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let probe = vec![0; 2 * PROBE_BYTES];
+        wallet
+            .kv
+            .write("payments", "", "probe", probe)
+            .await
+            .unwrap();
+        wallet.kv.remove("payments", "", "probe").await.unwrap();
+        let payments_prefix = {
+            let mut server = host.vss.server.lock().unwrap();
+            let probed = server.probed.take().unwrap();
+            let (prefix, _) = probed.split_once('#').unwrap();
+            format!("{prefix}#")
+        };
+        host.vss.server.lock().unwrap().fail_prefix_countdown = Some((payments_prefix.clone(), 1));
+        let sent = wallet
+            .blocking(move |node| node.bolt11_payment().send(&invoice, None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(sent, Err(NodeError::PersistenceFailed)),
+            "{sent:?}"
+        );
+        assert!(wallet.node.fail_stop().is_some());
+        let _ = wallet.stop().await;
+        assert_eq!(host.vss.released(), Vec::<u64>::new());
+
+        // Run 2: reclaim the held lease via TakeoverOnStart and fail ONLY the first write to
+        // `payments` during Node::start() (ReconcileWrite). Subsequent StopSequence writes
+        // succeed, so the fail-stop finishes quiescently, yet build_and_start must await
+        // wait_fail_stop_done() and still withhold VSS lease release.
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        host.vss.server.lock().unwrap().fail_prefix_countdown = Some((payments_prefix, 0));
+        let mut takeover = host.config(VssStartMode::Normal);
+        takeover.lease_policy = LeasePolicy::TakeoverOnStart;
+        let second = Wallet::start_with_vss(
+            &host.settings,
+            vector(),
+            takeover,
+            host.runtime.handle().clone(),
+            move |stop: &FailStop| {
+                observed_cb.lock().unwrap().push(stop.operation);
+            },
+            Arc::new(|_| {}),
+        )
+        .await;
+        let second_err = second.err().expect("second start must fail");
+        assert!(
+            matches!(second_err, StartError::Start { .. }),
+            "{second_err:?}"
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![FailStopOperation::ReconcileWrite]
+        );
+        assert_eq!(host.vss.released(), Vec::<u64>::new());
+    });
+}
+
+#[test]
+fn a_healthy_stop_drains_detached_rollback_before_closing_phase2_and_releases_lease() {
+    let host = Host::new();
+    let failed_hash = PaymentHash([0x61; 32]);
+    host.runtime.block_on(async {
+        let wallet = host
+            .started(host.config(VssStartMode::InitializeEmpty))
+            .await;
+        let mut sub = wallet.subscribe();
+        let node = Arc::clone(&wallet.node);
+        let phase2_slot = wallet.events.phase2_tx_slot().unwrap();
+
+        // Simulate a detached send handoff rolling back AFTER node.stop_async() completes:
+        // phase2_tx_slot must stay open until detached finishes draining so PaymentFailed arrives.
+        drop(
+            wallet
+                .detached
+                .spawn_tracked(host.runtime.handle(), async move {
+                    while node.status().is_running {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    wait::Events::push_test_event(
+                        &phase2_slot,
+                        WalletEvent::PaymentFailed {
+                            payment_hash: failed_hash,
+                            reason: Reason::from_ldk(None),
+                        },
+                    );
+                }),
+        );
+
+        wallet.stop().await.unwrap();
+        let mut saw_failed = false;
+        loop {
+            match sub.next().await {
+                Next::Event(WalletEvent::PaymentFailed { payment_hash, .. })
+                    if payment_hash == failed_hash =>
+                {
+                    saw_failed = true;
+                }
+                Next::Event(_) => {}
+                Next::Ended => break,
+                Next::Lagged(_) => panic!("unexpected lag"),
+            }
+        }
+        assert!(saw_failed);
+        assert_eq!(host.vss.released(), [1]);
+    });
+}
+
+#[test]
+fn phase2_drain_timeout_panic_and_eof_timeout_withhold_vss_lease() {
+    #[derive(Clone, Copy)]
+    enum Fault {
+        DropDrainAck,
+        PanicOnEof,
+        UncleanEof,
+    }
+
+    for fault in [Fault::DropDrainAck, Fault::PanicOnEof, Fault::UncleanEof] {
+        let host = Host::new();
+        host.runtime.block_on(async {
+            let mut wallet = host
+                .started(host.config(VssStartMode::InitializeEmpty))
+                .await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<wait::PostEventWork>();
+            let slot: wait::Phase2TxSlot = Arc::new(std::sync::Mutex::new(Some(tx)));
+            let task = tokio::spawn(async move {
+                while let Some(work) = rx.recv().await {
+                    if let wait::PostEventWork::Drain(ack_tx) = work {
+                        match fault {
+                            Fault::DropDrainAck => drop(ack_tx),
+                            Fault::PanicOnEof | Fault::UncleanEof => {
+                                let _ = ack_tx.send(());
+                            }
+                        }
+                    }
+                }
+                match fault {
+                    Fault::DropDrainAck => true,
+                    Fault::PanicOnEof => panic!("injected phase 2 panic"),
+                    Fault::UncleanEof => false,
+                }
+            });
+            // End the original Phase 2 worker cleanly before replacing with the faulted one.
+            if let Some(end) = wallet.events.end() {
+                end.await;
+            }
+            wallet.events = wait::Events::test_with_phase2(slot, task);
+
+            let stopped = wallet.stop().await;
+            assert!(
+                matches!(stopped, Err(StopError::NotQuiescent { .. })),
+                "{stopped:?}"
+            );
+            assert_eq!(host.vss.released(), Vec::<u64>::new());
+        });
+    }
 }

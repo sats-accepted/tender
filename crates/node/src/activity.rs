@@ -2330,6 +2330,35 @@ pub(crate) async fn handle_node_event_with(
     .map(|outcome| outcome.closing_type)
 }
 
+/// Phase 1 activity handler using an explicit [`ActivitySource`] with deferred deposit and
+/// Lightning-receive finalization, matching live [`handle_node_event`].
+#[cfg(test)]
+pub(crate) async fn handle_node_event_phase1_with(
+    kv: &KvStore,
+    activity: &ActivityStore,
+    source: &impl ActivitySource,
+    event: &Event,
+    now_secs: u64,
+) -> Result<ActivityEventOutcome, ActivityHookError> {
+    let live = if matches!(event, Event::OnchainWalletSynced { .. }) {
+        activity.live_entries().await
+    } else {
+        Vec::new()
+    };
+    let active = active_splice_ins(kv, event).await?;
+    handle_node_event_with_live(
+        kv,
+        activity,
+        source,
+        event,
+        &live,
+        &active,
+        Phase1Finalization::DeferToPhase2,
+        now_secs,
+    )
+    .await
+}
+
 /// The splice-ins whose `tender / splice_ins` record owns their `si_` row (spec 03), for the one
 /// event that would otherwise update it.
 async fn active_splice_ins(
@@ -7849,4 +7878,542 @@ mod tests {
         });
     }
 
+    #[test]
+    fn wallet_sync_stale_splice_in_snapshot_does_not_overwrite_confirmed_candidate() {
+        let (_, kv, activity) = make_store();
+        let uid = UserSpliceId(77);
+        let cand_a = txid(0x71);
+        let cand_b = txid(0x72);
+        let stale_a = ActivityEntry {
+            created_at_secs: 100,
+            finalized: false,
+            kind: ActivityKind::SpliceIn {
+                added: Msat(10_000_000),
+                confirmations: 0,
+                fee: Msat(300_000),
+                status: SpliceInActivityStatus::Unconfirmed,
+                txid: Some(cand_a),
+                user_splice_id: uid,
+            },
+        };
+        let confirmed_b = ActivityEntry {
+            created_at_secs: 100,
+            finalized: false,
+            kind: ActivityKind::SpliceIn {
+                added: Msat(10_000_000),
+                confirmations: 2,
+                fee: Msat(400_000),
+                status: SpliceInActivityStatus::Confirmed,
+                txid: Some(cand_b),
+                user_splice_id: uid,
+            },
+        };
+        let source = MockSource {
+            best_height: 120,
+            tx_statuses: BTreeMap::from([
+                (
+                    cand_a,
+                    OnchainTxStatus::Conflicted {
+                        by: txid(0x99),
+                        height: 110,
+                    },
+                ),
+                (
+                    cand_b,
+                    OnchainTxStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x19; 32]),
+                        confirmations: 2,
+                        height: 119,
+                    },
+                ),
+            ]),
+            ..MockSource::default()
+        };
+
+        block_on(async {
+            wait_scan(&activity).await;
+            // Snapshot live_entries while si_<uid> points to candidate A, then simulate
+            // ChannelReady locking candidate B (removing the active splice-in record and
+            // updating si_<uid> to confirmed candidate B) before wallet sync writes back.
+            let _ = activity.upsert_entry(stale_a.clone()).await.unwrap();
+            let live_snapshot = vec![stale_a];
+            let _ = activity.upsert_entry(confirmed_b.clone()).await.unwrap();
+
+            apply_onchain_wallet_synced(
+                &kv,
+                &activity,
+                &source,
+                &[],
+                &live_snapshot,
+                &HashSet::new(),
+                Phase1Finalization::Immediate,
+                200,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                activity
+                    .read_entry(ActivityId::SpliceIn(uid))
+                    .await
+                    .unwrap(),
+                Some(confirmed_b)
+            );
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sets up both pruned and live-finalized anchor bumps to exercise stale live refresh"
+    )]
+    fn stale_live_refresh_cannot_resurrect_pruned_or_downgrade_finalized_anchor_bump() {
+        let (_, kv, activity) = make_store();
+        let pruned_txid = txid(0x81);
+        let finalized_txid = txid(0x82);
+        let ch = ChannelId([0x83; 32]);
+        let max = MaxActivityEntries::new(tender_core::activity::PRUNE_BATCH).unwrap();
+
+        let pruned_entry = ActivityEntry {
+            created_at_secs: 10,
+            finalized: false,
+            kind: ActivityKind::AnchorBump {
+                channel_id: Some(ch),
+                confirmations: FINALIZATION_DEPTH,
+                fee: Some(Msat(1_500_000)),
+                is_canonical: true,
+                status: OnchainActivityStatus::Confirmed,
+                txid: pruned_txid,
+            },
+        };
+        let finalized_entry = ActivityEntry {
+            created_at_secs: 200,
+            finalized: false,
+            kind: ActivityKind::AnchorBump {
+                channel_id: Some(ch),
+                confirmations: FINALIZATION_DEPTH,
+                fee: Some(Msat(1_200_000)),
+                is_canonical: true,
+                status: OnchainActivityStatus::Confirmed,
+                txid: finalized_txid,
+            },
+        };
+        let source = MockSource {
+            best_height: 111,
+            tx_deltas: BTreeMap::from([
+                (
+                    pruned_txid,
+                    WalletTxDelta {
+                        fee_sats: Some(1_500),
+                        is_canonical: true,
+                        received_sats: 0,
+                        sent_sats: 1_500,
+                    },
+                ),
+                (
+                    finalized_txid,
+                    WalletTxDelta {
+                        fee_sats: Some(1_200),
+                        is_canonical: true,
+                        received_sats: 0,
+                        sent_sats: 1_200,
+                    },
+                ),
+            ]),
+            tx_statuses: BTreeMap::from([
+                (
+                    pruned_txid,
+                    OnchainTxStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x81; 32]),
+                        confirmations: FINALIZATION_DEPTH + 1,
+                        height: 105,
+                    },
+                ),
+                (
+                    finalized_txid,
+                    OnchainTxStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x82; 32]),
+                        confirmations: FINALIZATION_DEPTH + 1,
+                        height: 105,
+                    },
+                ),
+            ]),
+            ..MockSource::default()
+        };
+
+        block_on(async {
+            wait_scan(&activity).await;
+            let _ = activity.upsert_entry(pruned_entry.clone()).await.unwrap();
+            for i in 0..u8::try_from(tender_core::activity::PRUNE_BATCH).unwrap() {
+                let mut id = [0_u8; 32];
+                id[0] = i + 1;
+                let _ = activity
+                    .upsert_entry(ActivityEntry {
+                        created_at_secs: 50 + u64::from(i),
+                        finalized: true,
+                        kind: ActivityKind::LnReceive {
+                            amount: Msat(1_000),
+                            fee: Msat(0),
+                            payment_hash: PaymentHash(id),
+                            payment_id: PaymentId(id),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            let _ = activity
+                .upsert_entry(finalized_entry.clone())
+                .await
+                .unwrap();
+
+            let stale_live = activity.live_entries().await;
+
+            finalize_anchor_bump(&activity, pruned_txid).await.unwrap();
+            finalize_anchor_bump(&activity, finalized_txid)
+                .await
+                .unwrap();
+            activity.run_checkpoint_step(max, 500).await.unwrap();
+
+            assert_eq!(
+                activity
+                    .read_entry(ActivityId::AnchorBump(pruned_txid))
+                    .await
+                    .unwrap(),
+                None
+            );
+            let live_finalized = activity
+                .read_entry(ActivityId::AnchorBump(finalized_txid))
+                .await
+                .unwrap()
+                .expect("newer anchor bump stays live");
+            assert!(live_finalized.finalized);
+
+            let meta_before = activity.read_meta().await.unwrap();
+            let snap_before = activity.index_snapshot().await;
+            let total_before = meta_before.checkpoint_balance.0 + snap_before.settled_sum.0;
+
+            let deferred = apply_onchain_wallet_synced(
+                &kv,
+                &activity,
+                &source,
+                &[],
+                &stale_live,
+                &HashSet::new(),
+                Phase1Finalization::DeferToPhase2,
+                600,
+            )
+            .await
+            .unwrap();
+            assert_eq!(deferred, Vec::new());
+            assert_eq!(
+                activity
+                    .read_entry(ActivityId::AnchorBump(pruned_txid))
+                    .await
+                    .unwrap(),
+                None,
+                "pruned anchor bump must not be resurrected by stale live refresh"
+            );
+            let still_finalized = activity
+                .read_entry(ActivityId::AnchorBump(finalized_txid))
+                .await
+                .unwrap()
+                .expect("live finalized anchor bump remains present");
+            assert!(
+                still_finalized.finalized,
+                "finalized anchor bump must not be downgraded by stale live refresh"
+            );
+
+            let meta_after = activity.read_meta().await.unwrap();
+            let snap_after = activity.index_snapshot().await;
+            assert_eq!(
+                meta_after.checkpoint_balance.0 + snap_after.settled_sum.0,
+                total_before
+            );
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises Phase 1 deferral, over-limit checkpoint, replay, startup deferral, and finalization for AnchorBump and ChannelClose"
+    )]
+    fn phase1_defers_anchor_bump_and_channel_close_finalization_across_checkpoint_and_replay() {
+        let (_, kv, activity) = make_store();
+        let anchor_txid = txid(0x84);
+        let close_txid = txid(0x85);
+        let close_ch = ChannelId([0x86; 32]);
+        let max = MaxActivityEntries::new(tender_core::activity::PRUNE_BATCH).unwrap();
+
+        let source = MockSource {
+            best_height: 110,
+            tx_deltas: BTreeMap::from([
+                (
+                    anchor_txid,
+                    WalletTxDelta {
+                        fee_sats: Some(2_000),
+                        is_canonical: true,
+                        received_sats: 0,
+                        sent_sats: 2_000,
+                    },
+                ),
+                (
+                    close_txid,
+                    WalletTxDelta {
+                        fee_sats: Some(500),
+                        is_canonical: true,
+                        received_sats: 40_000,
+                        sent_sats: 0,
+                    },
+                ),
+            ]),
+            tx_statuses: BTreeMap::from([
+                (
+                    anchor_txid,
+                    OnchainTxStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x84; 32]),
+                        confirmations: FINALIZATION_DEPTH,
+                        height: 105,
+                    },
+                ),
+                (
+                    close_txid,
+                    OnchainTxStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x85; 32]),
+                        confirmations: FINALIZATION_DEPTH,
+                        height: 105,
+                    },
+                ),
+            ]),
+            ..MockSource::default()
+        };
+
+        let sync_ev = Event::OnchainWalletSynced {
+            tip_height: 110,
+            txids: vec![anchor_txid, close_txid],
+            txs: vec![
+                OnchainSyncedTx {
+                    direction: PaymentDirection::Outbound,
+                    payment_id: None,
+                    tx_type: Some(TransactionType::AnchorBump {
+                        channel_id: close_ch,
+                        counterparty_node_id: peer(),
+                    }),
+                    txid: anchor_txid,
+                },
+                OnchainSyncedTx {
+                    direction: PaymentDirection::Inbound,
+                    payment_id: None,
+                    tx_type: Some(TransactionType::CooperativeClose {
+                        channel_id: close_ch,
+                        counterparty_node_id: peer(),
+                    }),
+                    txid: close_txid,
+                },
+            ],
+        };
+        let close_ev = Event::ChannelClosed {
+            channel_id: close_ch,
+            user_channel_id: UserChannelId(1),
+            counterparty_node_id: peer(),
+            reason: Some(ClosureReason::LocallyInitiatedCooperativeClosure),
+            last_local_balance_msat: Some(45_000_000),
+            channel_funding_txo: Some(OutPoint::new(txid(0x87), 0)),
+        };
+
+        block_on(async {
+            wait_scan(&activity).await;
+            let old_count = tender_core::activity::PRUNE_BATCH;
+            for i in 0..u8::try_from(old_count).unwrap() {
+                let mut id = [0_u8; 32];
+                id[0] = i + 1;
+                let _ = activity
+                    .upsert_entry(ActivityEntry {
+                        created_at_secs: u64::from(i) + 1,
+                        finalized: true,
+                        kind: ActivityKind::LnReceive {
+                            amount: Msat(1_000),
+                            fee: Msat(0),
+                            payment_hash: PaymentHash(id),
+                            payment_id: PaymentId(id),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            // Phase 1 writes both AnchorBump and ChannelClose with finalized=false and defers both.
+            let sync_outcome =
+                handle_node_event_phase1_with(&kv, &activity, &source, &sync_ev, 100)
+                    .await
+                    .unwrap();
+            assert!(
+                sync_outcome
+                    .finalize_onchain_entries
+                    .contains(&ActivityId::AnchorBump(anchor_txid))
+            );
+            assert!(
+                sync_outcome
+                    .finalize_onchain_entries
+                    .contains(&ActivityId::ChannelClose(close_ch))
+            );
+
+            let close_outcome =
+                handle_node_event_phase1_with(&kv, &activity, &source, &close_ev, 101)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                close_outcome.finalize_onchain_entries,
+                vec![ActivityId::ChannelClose(close_ch)]
+            );
+
+            let ab = activity
+                .read_entry(ActivityId::AnchorBump(anchor_txid))
+                .await
+                .unwrap()
+                .expect("ab_ written");
+            let cc = activity
+                .read_entry(ActivityId::ChannelClose(close_ch))
+                .await
+                .unwrap()
+                .expect("cc_ written");
+            assert!(!ab.finalized);
+            assert!(!cc.finalized);
+
+            // Over-limit checkpoint folds old finalized rows without pruning unfinalized ab_ / cc_.
+            activity.run_checkpoint_step(max, 200).await.unwrap();
+            assert!(
+                activity
+                    .read_entry(ActivityId::AnchorBump(anchor_txid))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                activity
+                    .read_entry(ActivityId::ChannelClose(close_ch))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            let old_total = i128::try_from(old_count).unwrap() * 1_000;
+            let expected_total = old_total - 2_000_000 + (40_000_000 - 45_000_000);
+            let meta = activity.read_meta().await.unwrap();
+            let snap = activity.index_snapshot().await;
+            assert_eq!(meta.checkpoint_balance.0 + snap.settled_sum.0, old_total);
+
+            // Simulated crash replay before producer commit keeps total identical (zero double count).
+            let _ = handle_node_event_phase1_with(&kv, &activity, &source, &sync_ev, 210)
+                .await
+                .unwrap();
+            let _ = handle_node_event_phase1_with(&kv, &activity, &source, &close_ev, 211)
+                .await
+                .unwrap();
+            let meta_replay = activity.read_meta().await.unwrap();
+            let snap_replay = activity.index_snapshot().await;
+            assert_eq!(
+                meta_replay.checkpoint_balance.0 + snap_replay.settled_sum.0,
+                old_total
+            );
+
+            // Post-scan startup finalization defers while BDK committed_tx_statuses is None.
+            let balances = empty_balances();
+            assert_eq!(
+                finalize_committed_onchain_activity_with(
+                    &activity,
+                    &[],
+                    &balances,
+                    |_| true,
+                    |_| None
+                )
+                .await
+                .unwrap(),
+                StartupOnchainFinalization::Deferred
+            );
+            assert!(
+                !activity
+                    .read_entry(ActivityId::AnchorBump(anchor_txid))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .finalized
+            );
+            assert!(
+                !activity
+                    .read_entry(ActivityId::ChannelClose(close_ch))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .finalized
+            );
+
+            // Once BDK commits but ChannelManager has not yet persisted ChannelClosed, ab_
+            // finalizes while cc_ stays unfinalized and returns Deferred.
+            let committed_fn = |txids: &[Txid]| {
+                Some((
+                    110,
+                    txids
+                        .iter()
+                        .map(|&id| (id, source.tx_statuses.get(&id).cloned()))
+                        .collect(),
+                ))
+            };
+            assert_eq!(
+                finalize_committed_onchain_activity_with(
+                    &activity,
+                    &[],
+                    &balances,
+                    |_| false,
+                    committed_fn,
+                )
+                .await
+                .unwrap(),
+                StartupOnchainFinalization::Deferred
+            );
+            assert!(
+                activity
+                    .read_entry(ActivityId::AnchorBump(anchor_txid))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .finalized
+            );
+            assert!(
+                !activity
+                    .read_entry(ActivityId::ChannelClose(close_ch))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .finalized
+            );
+
+            // Once ChannelManager also commits ChannelClosed, cc_ finalizes cleanly and total stays exact.
+            assert_eq!(
+                finalize_committed_onchain_activity_with(
+                    &activity,
+                    &[],
+                    &balances,
+                    |id| id == close_ch,
+                    committed_fn,
+                )
+                .await
+                .unwrap(),
+                StartupOnchainFinalization::Completed
+            );
+            assert!(
+                activity
+                    .read_entry(ActivityId::ChannelClose(close_ch))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .finalized
+            );
+            let meta_after = activity.read_meta().await.unwrap();
+            let snap_after = activity.index_snapshot().await;
+            assert_eq!(
+                meta_after.checkpoint_balance.0 + snap_after.settled_sum.0,
+                expected_total
+            );
+        });
+    }
 }

@@ -467,8 +467,6 @@ pub enum RepairError {
     ActivityNode(#[source] NodeError),
     #[error("repairing open invoices: the clock is before the Unix epoch")]
     Clock(#[source] SystemTimeError),
-    #[error("acknowledging a replayed node event during startup repair")]
-    EventHandled(#[source] NodeError),
     #[error(transparent)]
     Kv(KvError),
     #[error("decoding legacy queued events during startup repair: {0}")]

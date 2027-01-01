@@ -1827,22 +1827,6 @@ pub(crate) async fn handle_event_phase1(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) async fn handle_event(
-    node: &Arc<Node>,
-    kv: &KvStore,
-    activity: &ActivityStore,
-    driver: &mut Driver,
-    event: &Event,
-) -> Result<Vec<SpliceInEvent>, SpliceInError> {
-    let mut events = Vec::new();
-    handle_event_phase1(node, kv, activity, driver.config.lsp, event, &mut events).await?;
-    if runs_driver(event) {
-        events.extend(drive(node, kv, activity, driver).await?);
-    }
-    Ok(events)
-}
-
 /// Applies queued splice-in events during exclusive startup replay before `Node::start` (spec 04).
 pub(crate) async fn replay_event(
     kv: &KvStore,
@@ -4186,5 +4170,546 @@ pub(crate) mod tests {
             find(ours(SpliceCandidateStatus::WaitingOnQuiescence, SPLICE_ID)),
             None
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests contribution backfill across both negotiation-failed and discarded races"
+    )]
+    fn drive_contribution_backfill_after_negotiation_failed_and_discarded_races() {
+        // Case 1: SpliceNegotiationFailed arrives before drive_with_activity stamps contribution.
+        let kv = KvStore::in_memory();
+        let activity = ActivityStore::new(kv.clone());
+        let mut last_hold = LastHold::default();
+        let uid = UserSpliceId(501);
+        let contrib = SpliceContribution {
+            parameters: SpliceParameters::In {
+                amount_sats: 49_500,
+            },
+            estimated_fee_sats: 500,
+            feerate_sat_per_kwu: 500,
+            user_splice_id: Some(uid),
+        };
+        block_on(async {
+            let kv_race = kv.clone();
+            let act_race = activity.clone();
+            let res = drive_with_activity(
+                &kv,
+                &activity,
+                config(),
+                due_snapshot(),
+                &mut last_hold,
+                || Ok(uid),
+                move |_, _, _, _, id| async move {
+                    let ev = on_splice_negotiation_failed_with(
+                        &kv_race,
+                        &act_race,
+                        Some(id),
+                        Some(&SpliceFailureReason::PeerDisconnected),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(matches!(ev, Some(SpliceInEvent::Failed { .. })));
+                    // Record was deleted and no activity row written yet since contribution was None.
+                    assert_eq!(kv_race.read_splice_in(id).await.unwrap(), None);
+                    assert_eq!(
+                        act_race
+                            .read_entry(ActivityId::SpliceIn(tender_core::activity::UserSpliceId(
+                                id.0
+                            )))
+                            .await
+                            .unwrap(),
+                        None
+                    );
+                    Ok(Ok(contrib))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, None);
+            assert_eq!(kv.read_splice_in(uid).await.unwrap(), None);
+            let entry = activity
+                .read_entry(ActivityId::SpliceIn(tender_core::activity::UserSpliceId(
+                    uid.0,
+                )))
+                .await
+                .unwrap()
+                .expect("failed row created via contribution backfill");
+            assert!(entry.finalized);
+            assert_eq!(
+                entry.kind,
+                ActivityKind::SpliceIn {
+                    added: Msat(49_500_000),
+                    confirmations: 0,
+                    fee: Msat(500_000),
+                    status: SpliceInActivityStatus::Failed,
+                    txid: None,
+                    user_splice_id: tender_core::activity::UserSpliceId(uid.0),
+                }
+            );
+        });
+
+        // Case 2: SpliceNegotiated + SpliceDiscarded arrive before drive_with_activity stamps contribution.
+        let kv2 = KvStore::in_memory();
+        let activity2 = ActivityStore::new(kv2.clone());
+        let mut last_hold2 = LastHold::default();
+        let uid2 = UserSpliceId(502);
+        let contrib2 = SpliceContribution {
+            parameters: SpliceParameters::In {
+                amount_sats: 49_400,
+            },
+            estimated_fee_sats: 600,
+            feerate_sat_per_kwu: 500,
+            user_splice_id: Some(uid2),
+        };
+        block_on(async {
+            let kv_race = kv2.clone();
+            let act_race = activity2.clone();
+            let res = drive_with_activity(
+                &kv2,
+                &activity2,
+                config(),
+                due_snapshot(),
+                &mut last_hold2,
+                || Ok(uid2),
+                move |_, _, _, _, id| async move {
+                    let _ = on_splice_negotiated_with(
+                        &kv_race,
+                        &act_race,
+                        Some(id),
+                        txid(0x52),
+                        None,
+                        None,
+                        100,
+                        |_| None,
+                    )
+                    .await
+                    .unwrap();
+                    let evs = on_splice_discarded_with(
+                        &kv_race,
+                        &act_race,
+                        Some(id),
+                        Some(txid(0x52)),
+                        SpliceDiscardReason::Conflicted,
+                        100,
+                        |_| SignedTxView::unseen(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(evs.len(), 1);
+                    assert_eq!(kv_race.read_splice_in(id).await.unwrap(), None);
+                    Ok(Ok(contrib2))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, None);
+            assert_eq!(kv2.read_splice_in(uid2).await.unwrap(), None);
+            let entry = activity2
+                .read_entry(ActivityId::SpliceIn(tender_core::activity::UserSpliceId(
+                    uid2.0,
+                )))
+                .await
+                .unwrap()
+                .expect("discarded row backfilled");
+            assert!(entry.finalized);
+            assert_eq!(
+                entry.kind,
+                ActivityKind::SpliceIn {
+                    added: Msat(49_400_000),
+                    confirmations: 0,
+                    fee: Msat(600_000),
+                    status: SpliceInActivityStatus::Conflicted,
+                    txid: Some(txid(0x52)),
+                    user_splice_id: tender_core::activity::UserSpliceId(uid2.0),
+                }
+            );
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests contribution backfill when Signed and zero-conf ChannelReady race ahead of drive"
+    )]
+    fn drive_contribution_backfill_after_signed_and_zero_conf_channel_ready_race() {
+        let kv = KvStore::in_memory();
+        let activity = ActivityStore::new(kv.clone());
+        let mut last_hold = LastHold::default();
+        let uid = UserSpliceId(503);
+        let contrib = SpliceContribution {
+            parameters: SpliceParameters::In {
+                amount_sats: 49_200,
+            },
+            estimated_fee_sats: 800,
+            feerate_sat_per_kwu: 500,
+            user_splice_id: Some(uid),
+        };
+        let whole_tx_delta = WalletTxDelta {
+            sent_sats: 50_000,
+            received_sats: 0,
+            fee_sats: Some(2_500),
+            is_canonical: true,
+        };
+        block_on(async {
+            let kv_race = kv.clone();
+            let act_race = activity.clone();
+            drive_with_activity(
+                &kv,
+                &activity,
+                config(),
+                due_snapshot(),
+                &mut last_hold,
+                || Ok(uid),
+                move |_, _, _, _, id| async move {
+                    // SpliceNegotiated arrives with channel no longer listing contribution,
+                    // followed immediately by zero-conf ChannelReady removing the record.
+                    let _ = on_splice_negotiated_with(
+                        &kv_race,
+                        &act_race,
+                        Some(id),
+                        txid(0x53),
+                        Some(OnchainTxStatus::Confirmed {
+                            block_hash: tender_ldk_engine::bitcoin::BlockHash::from_byte_array(
+                                [0x53; 32],
+                            ),
+                            confirmations: 2,
+                            height: 100,
+                        }),
+                        Some(whole_tx_delta),
+                        101,
+                        |_| None,
+                    )
+                    .await
+                    .unwrap();
+                    let mut ready_events = Vec::new();
+                    let mut ready_ambiguous = Vec::new();
+                    {
+                        let _guard = kv_race.splice_in_lock.lock().await;
+                        on_channel_ready_locked(
+                            &kv_race,
+                            &act_race,
+                            Some(txid(0x53)),
+                            |_| {
+                                (
+                                    Some(OnchainTxStatus::Confirmed {
+                                        block_hash:
+                                            tender_ldk_engine::bitcoin::BlockHash::from_byte_array(
+                                                [0x53; 32],
+                                            ),
+                                        confirmations: 2,
+                                        height: 100,
+                                    }),
+                                    Some(whole_tx_delta),
+                                    101,
+                                )
+                            },
+                            &mut ready_events,
+                            &mut ready_ambiguous,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        ready_events,
+                        vec![SpliceInEvent::Confirmed { txid: txid(0x53) }]
+                    );
+                    assert_eq!(kv_race.read_splice_in(id).await.unwrap(), None);
+                    Ok(Ok(contrib))
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(kv.read_splice_in(uid).await.unwrap(), None);
+            let entry = activity
+                .read_entry(ActivityId::SpliceIn(tender_core::activity::UserSpliceId(
+                    uid.0,
+                )))
+                .await
+                .unwrap()
+                .expect("confirmed row preserved and backfilled");
+            assert_eq!(
+                entry.kind,
+                ActivityKind::SpliceIn {
+                    added: Msat(49_200_000),
+                    confirmations: 2,
+                    fee: Msat(800_000),
+                    status: SpliceInActivityStatus::Confirmed,
+                    txid: Some(txid(0x53)),
+                    user_splice_id: tender_core::activity::UserSpliceId(uid.0),
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn splice_discarded_matches_txid_without_user_splice_id_and_skips_unmatched() {
+        let kv = KvStore::in_memory();
+        let activity = ActivityStore::new(kv.clone());
+        block_on(async {
+            signed_rounds(&kv, &activity, &[(0x61, 12_000)]).await;
+
+            // Unmatched txid-only discard must skip node view queries completely.
+            let mut unmatched_events = Vec::new();
+            let mut unmatched_ambiguous = Vec::new();
+            let mut queried = false;
+            {
+                let _guard = kv.splice_in_lock.lock().await;
+                on_splice_discarded_locked(
+                    &kv,
+                    &activity,
+                    None,
+                    Some(txid(0x99)),
+                    SpliceDiscardReason::Abandoned,
+                    |_| {
+                        queried = true;
+                        SignedViews::default()
+                    },
+                    &mut unmatched_events,
+                    &mut unmatched_ambiguous,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(!queried);
+            assert_eq!(unmatched_events, []);
+            assert_eq!(candidate_txids(&kv).await, vec![txid(0x61)]);
+
+            // Matched txid-only discard (user_splice_id: None) resolves the signed candidate.
+            let events = on_splice_discarded_with(
+                &kv,
+                &activity,
+                None,
+                Some(txid(0x61)),
+                SpliceDiscardReason::Abandoned,
+                100,
+                |_| SignedTxView::unseen(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                events,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Abandoned,
+                }]
+            );
+            assert_eq!(kv.read_splice_in(SPLICE_ID).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies both FailBefore read/remove and FailAfter remove on refused splice-in cleanup"
+    )]
+    fn refused_splice_in_cleanup_retries_after_transient_kv_error_and_clears_negotiating() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tender_ldk_engine::lightning::io;
+        use tender_ldk_engine::lightning::util::persist::{
+            KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
+            PaginatedListResponse,
+        };
+
+        use crate::kv::Memory;
+
+        struct CleanupFaultStore {
+            memory: Arc<Memory>,
+            fail_read: AtomicBool,
+            fail_remove_before: AtomicBool,
+            fail_remove_after: AtomicBool,
+        }
+
+        impl KVStoreSync for CleanupFaultStore {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                if s == crate::kv::SPLICE_INS_SECONDARY
+                    && self.fail_read.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "transient splice-in read failure",
+                    ));
+                }
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                if s == crate::kv::SPLICE_INS_SECONDARY
+                    && self.fail_remove_before.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "transient splice-in remove failure before delete",
+                    ));
+                }
+                let res = self.memory.remove(p, s, k, lazy);
+                if res.is_ok()
+                    && s == crate::kv::SPLICE_INS_SECONDARY
+                    && self.fail_remove_after.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "transient splice-in remove failure after delete",
+                    ));
+                }
+                res
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl PaginatedKVStoreSync for CleanupFaultStore {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        block_on(async {
+            // Case 1: SpliceContributionMismatch + transient read failure -> transient remove
+            // failure -> retry clears Negotiating and emits ContributionMismatch without stranding.
+            let store = Arc::new(CleanupFaultStore {
+                memory: Arc::new(Memory::default()),
+                fail_read: AtomicBool::new(false),
+                fail_remove_before: AtomicBool::new(false),
+                fail_remove_after: AtomicBool::new(false),
+            });
+            let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&store)));
+            let activity = ActivityStore::new(kv.clone());
+            let mut last_hold = LastHold::default();
+            let mut pending = None;
+            let uid = UserSpliceId(701);
+
+            let store_for_splice = Arc::clone(&store);
+            let err1 = drive_with_state(
+                &kv,
+                &activity,
+                config(),
+                due_snapshot(),
+                &mut last_hold,
+                &mut pending,
+                || Ok(uid),
+                move |_, _, _, _, _| {
+                    store_for_splice.fail_read.store(true, Ordering::SeqCst);
+                    async { Ok(Err(NodeError::SpliceContributionMismatch)) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err1, SpliceInError::Kv(KvError::Io { .. })));
+            assert!(pending.is_some());
+            assert!(matches!(
+                kv.read_splice_in(uid).await.unwrap(),
+                Some(SpliceInRecord {
+                    state: SpliceInRecordState::Negotiating,
+                    ..
+                })
+            ));
+
+            // Fail remove before delete on the second attempt; pending cleanup must stay armed.
+            store.fail_remove_before.store(true, Ordering::SeqCst);
+            let err2 = drive_with_state(
+                &kv,
+                &activity,
+                config(),
+                due_snapshot(),
+                &mut last_hold,
+                &mut pending,
+                || unreachable!("retry finishes pending refusal before allocating a new id"),
+                |_, _, _, _, _| async {
+                    unreachable!("retry finishes pending refusal without starting a new splice")
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err2, SpliceInError::Kv(KvError::Io { .. })));
+            assert!(pending.is_some());
+            assert!(kv.read_splice_in(uid).await.unwrap().is_some());
+
+            // Retry with store healthy: removes Negotiating, emits ContributionMismatch, clears Busy.
+            let ev = drive_with_state(
+                &kv,
+                &activity,
+                config(),
+                due_snapshot(),
+                &mut last_hold,
+                &mut pending,
+                || unreachable!("retry finishes pending refusal before allocating a new id"),
+                |_, _, _, _, _| async {
+                    unreachable!("retry finishes pending refusal without starting a new splice")
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                ev,
+                Some(SpliceInEvent::Failed {
+                    reason: SpliceInFailure::ContributionMismatch,
+                })
+            );
+            assert!(pending.is_none());
+            assert_eq!(kv.read_splice_in(uid).await.unwrap(), None);
+            assert!(matches!(
+                decide_on(&kv, config(), &due_snapshot(), &mut last_hold)
+                    .await
+                    .unwrap(),
+                Decided::Start(_)
+            ));
+
+            // Case 2: FailAfter delete during refusal cleanup -> retry sees record gone and still
+            // emits ContributionMismatch without stranding.
+            let uid2 = UserSpliceId(702);
+            let store_for_splice2 = Arc::clone(&store);
+            let err3 = drive_with_state(
+                &kv,
+                &activity,
+                config(),
+                due_snapshot(),
+                &mut last_hold,
+                &mut pending,
+                || Ok(uid2),
+                move |_, _, _, _, _| {
+                    store_for_splice2
+                        .fail_remove_after
+                        .store(true, Ordering::SeqCst);
+                    async { Ok(Err(NodeError::SpliceContributionMismatch)) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err3, SpliceInError::Kv(KvError::Io { .. })));
+            assert!(pending.is_some());
+            assert_eq!(kv.read_splice_in(uid2).await.unwrap(), None);
+
+            let ev2 = drive_with_state(
+                &kv,
+                &activity,
+                config(),
+                due_snapshot(),
+                &mut last_hold,
+                &mut pending,
+                || unreachable!("retry finishes pending refusal before allocating a new id"),
+                |_, _, _, _, _| async {
+                    unreachable!("retry finishes pending refusal without starting a new splice")
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                ev2,
+                Some(SpliceInEvent::Failed {
+                    reason: SpliceInFailure::ContributionMismatch,
+                })
+            );
+            assert!(pending.is_none());
+        });
     }
 }

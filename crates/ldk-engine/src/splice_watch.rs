@@ -1984,6 +1984,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn disabled_splice_watch_config_suppresses_wakeup() {
+        let store = SharedBarrierTestStore::new();
+        let mut config = crate::Config::default();
+        config.emit_splice_tx_status_changed_events = false;
+        let mut builder = crate::Builder::from_config(config);
+        builder.set_log_facade_logger();
+        let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+        let node = Arc::new(builder.build_with_store(entropy, store).unwrap());
+        let sink = crate::event::tests::RecordingEventSink::new();
+        node.set_event_sink(Arc::clone(&sink) as Arc<dyn EventSink>)
+            .unwrap();
+
+        let splice = spending(funding(), 1);
+        follow(&node, &splice, 1).unwrap();
+        let deferred = DeferredConfirm::new(Arc::clone(&node.splice_watch));
+        deferred.transactions_confirmed(&header(), &[(1, &splice)], 1);
+        node.runtime
+            .block_on(node.splice_watch.apply_confirm_ops())
+            .unwrap();
+        assert_eq!(sink.take_splice_watch_wakeups(), 0);
+    }
+
     /// While a sync persists a splice-watch update, `splice_tx_status` must not block behind the
     /// KV write or starve the only runtime worker.
     #[test]

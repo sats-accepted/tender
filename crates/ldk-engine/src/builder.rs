@@ -53,7 +53,6 @@ use crate::config::{
 use crate::connection::ConnectionManager;
 use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::entropy::NodeEntropy;
-use crate::event::EventQueue;
 use crate::fail_stop::{FailStop, FailStopCell, FailStopHandler};
 use crate::fee_estimator::OnchainFeeEstimator;
 use crate::gossip::GossipSource;
@@ -64,9 +63,8 @@ use crate::io::sqlite_store::SqliteStore;
 #[cfg(feature = "storage-sqlite")]
 use crate::io::utils::create_dir_all_private;
 use crate::io::utils::{
-    read_all_objects, read_event_queue, read_external_pathfinding_scores_from_cache,
-    read_n_objects, read_network_graph, read_node_metrics, read_output_sweeper, read_peer_info,
-    read_scorer,
+    read_all_objects, read_external_pathfinding_scores_from_cache, read_n_objects,
+    read_network_graph, read_node_metrics, read_output_sweeper, read_peer_info, read_scorer,
 };
 #[cfg(feature = "storage-vss")]
 use crate::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
@@ -1716,7 +1714,6 @@ fn build_with_store_internal(
         external_scores_res,
         channel_manager_bytes_res,
         sweeper_bytes_res,
-        event_queue_res,
         peer_info_res,
     ) = runtime.block_on(async move {
         tokio::join!(
@@ -1729,7 +1726,6 @@ fn build_with_store_internal(
                 CHANNEL_MANAGER_PERSISTENCE_KEY,
             ),
             output_sweeper_future,
-            read_event_queue(Arc::clone(&kv_store_ref), Arc::clone(&logger_ref)),
             read_peer_info(Arc::clone(&kv_store_ref), Arc::clone(&logger_ref)),
         )
     });
@@ -2024,17 +2020,6 @@ fn build_with_store_internal(
         &chain_monitor,
     )));
 
-    let event_queue = match event_queue_res {
-        Ok(event_queue) => Arc::new(event_queue),
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Arc::new(EventQueue::new(Arc::clone(&kv_store), Arc::clone(&logger)))
-            } else {
-                log_error!(logger, "Failed to read event queue from store: {}", e);
-                return Err(BuildError::ReadFailed);
-            }
-        }
-    };
     let event_sink: Arc<std::sync::OnceLock<Arc<dyn crate::EventSink>>> =
         Arc::new(std::sync::OnceLock::new());
     wallet.set_event_sink(Arc::clone(&event_sink));
@@ -2147,7 +2132,6 @@ fn build_with_store_internal(
         #[cfg(test)]
         tx_broadcaster,
         fee_estimator,
-        event_queue,
         event_sink,
         close_commit_state: Arc::new(crate::event::ChannelCloseCommitState::new()),
         channel_manager,

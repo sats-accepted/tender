@@ -27782,6 +27782,672 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wallet_sync_with_unfinished_sync_and_prepare_send_finishes_on_one_worker() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            struct PreparedReadingSink {
+                wallet: std::sync::Weak<Wallet>,
+                op_id: OnchainOperationId,
+                seen: std::sync::atomic::AtomicUsize,
+            }
+
+            impl crate::EventSink for PreparedReadingSink {
+                fn on_event<'a>(
+                    &'a self,
+                    _event: &'a Event,
+                    _delivery: crate::EventDelivery,
+                ) -> std::pin::Pin<
+                    Box<
+                        dyn Future<Output = Result<crate::EventCommit, crate::EventSinkError>>
+                            + Send
+                            + 'a,
+                    >,
+                > {
+                    Box::pin(async move {
+                        if let Some(wallet) = self.wallet.upgrade() {
+                            // Must not lock `wallet.persister` while `drain_unfinished_syncs` holds it.
+                            let _ = wallet.prepared_onchain_tx(self.op_id).await.unwrap();
+                        }
+                        self.seen.fetch_add(1, Ordering::SeqCst);
+                        Ok(crate::EventCommit::empty())
+                    })
+                }
+
+                fn on_splice_watch_changed(&self) {}
+            }
+
+            let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+            let config = Config {
+                emit_onchain_wallet_synced_events: true,
+                ..Default::default()
+            };
+            let wallet =
+                new_test_wallet_with_config(store, false, FailStopCell::new(None).0, config).await;
+            wallet.set_channel_liveness(TestLiveness::empty());
+            fund_confirmed_wallet(&wallet, 0x91).await;
+            let op_id = test_op_id(0x91, 0);
+            let sink = Arc::new(PreparedReadingSink {
+                wallet: Arc::downgrade(&wallet),
+                op_id,
+                seen: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let slot = Arc::new(std::sync::OnceLock::new());
+            let _ = slot.set(Arc::clone(&sink) as Arc<dyn crate::EventSink>);
+            wallet.set_event_sink(slot);
+
+            let incoming = wallet_paying_tx(&wallet, 0x92);
+            let update = confirming_update(&wallet, &incoming, 1);
+            let dest = external_address(&wallet, 91);
+            let (sync_res, send_res) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(
+                        wallet.apply_update(update),
+                        wallet.prepare_send_to_address(
+                            op_id,
+                            &dest,
+                            exact_send(20_000),
+                            None,
+                            Some(1)
+                        ),
+                    )
+                })
+                .await
+                .expect("1-worker runtime deadlocked");
+            sync_res.unwrap();
+            send_res.unwrap();
+            assert!(sink.seen.load(Ordering::SeqCst) >= 1);
+        });
+    }
+
+    #[tokio::test]
+    async fn concurrent_sends_with_pending_bump_sync_select_disjoint_inputs() {
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+        let (wallet, _sink) = new_reporting_wallet(&store).await;
+        wallet.set_channel_liveness(TestLiveness::empty());
+        let tx1 = fund_confirmed_wallet(&wallet, 0x93).await;
+        let tx2 = fund_confirmed_wallet(&wallet, 0x94).await;
+        let tx3 = fund_confirmed_wallet(&wallet, 0x95).await;
+        let bump_op = OutPoint::new(tx3.compute_txid(), 0);
+        let bump_tx = test_bump_tx(
+            &[bump_op],
+            &[OutPoint::new(Txid::from_byte_array([0x96; 32]), 0)],
+            50_000,
+        );
+        let (cp, ch) = test_counterparty_and_channel();
+        wallet.record_bump_broadcast(&[(
+            &bump_tx,
+            LdkTransactionType::Claim {
+                counterparty_node_id: cp,
+                channel_id: ch,
+            },
+        )]);
+
+        let dest1 = external_address(&wallet, 93);
+        let dest2 = external_address(&wallet, 94);
+        let op1 = test_op_id(0x93, 0);
+        let op2 = test_op_id(0x94, 0);
+        let (res1, res2) = tokio::join!(
+            wallet.prepare_send_to_address(op1, &dest1, exact_send(20_000), None, Some(1)),
+            wallet.prepare_send_to_address(op2, &dest2, exact_send(20_000), None, Some(1)),
+        );
+        let p1 = res1.unwrap();
+        let p2 = res2.unwrap();
+        assert_ne!(p1.txid, p2.txid);
+        let (inputs1, inputs2) = {
+            let inner = wallet.inner.lock().unwrap();
+            let tx_a = inner.get_tx(p1.txid).expect("prepared tx 1 in graph");
+            let tx_b = inner.get_tx(p2.txid).expect("prepared tx 2 in graph");
+            let i1: HashSet<OutPoint> = tx_a
+                .tx_node
+                .tx
+                .input
+                .iter()
+                .map(|i| i.previous_output)
+                .collect();
+            let i2: HashSet<OutPoint> = tx_b
+                .tx_node
+                .tx
+                .input
+                .iter()
+                .map(|i| i.previous_output)
+                .collect();
+            (i1, i2)
+        };
+        assert!(inputs1.is_disjoint(&inputs2));
+        assert!(!inputs1.contains(&bump_op));
+        assert!(!inputs2.contains(&bump_op));
+        let _ = (tx1, tx2);
+    }
+
+    #[tokio::test]
+    async fn unfinished_sync_commit_retains_across_persist_staged_failure() {
+        let fail_store =
+            FailSwitchStore::failing_only(crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE);
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+        let (wallet, sink) = new_reporting_wallet(&store).await;
+        fund_confirmed_wallet(&wallet, 0xa1).await;
+        sink.drain_events();
+        sink.drain_released_commits();
+
+        let incoming = wallet_paying_tx(&wallet, 0xa2);
+        let update = confirming_update(&wallet, &incoming, 1);
+
+        fail_store.fail_writes.store(true, Ordering::Release);
+        assert_eq!(
+            wallet.apply_update(update).await,
+            Err(Error::PersistenceFailed)
+        );
+        // Phase 1 delivered the sync event, while commit stayed staged until persist_staged succeeds.
+        assert_eq!(sink.drain_events().len(), 1);
+        assert!(sink.drain_released_commits().is_empty());
+
+        fail_store.fail_writes.store(false, Ordering::Release);
+        wallet
+            .drain_unfinished_syncs(&mut *wallet.persister.lock().await)
+            .await
+            .unwrap();
+        assert!(sink.drain_events().is_empty());
+        assert_eq!(sink.drain_released_commits().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unfinished_sync_conflict_discard_and_report_sync_failure_with_intervening_refill_releases_no_early_commits(
+    ) {
+        struct FailSecondDiscardSink {
+            fail_on_splice_id: std::sync::atomic::AtomicUsize,
+            fail_on_wallet_sync: std::sync::atomic::AtomicBool,
+            delivered: Mutex<Vec<Event>>,
+            released: Arc<Mutex<Vec<Event>>>,
+        }
+
+        impl crate::EventSink for FailSecondDiscardSink {
+            fn on_event<'a>(
+                &'a self,
+                event: &'a Event,
+                _delivery: crate::EventDelivery,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn Future<Output = Result<crate::EventCommit, crate::EventSinkError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let ev = event.clone();
+                let released = Arc::clone(&self.released);
+                let fail_id = self.fail_on_splice_id.load(Ordering::SeqCst);
+                let fail_sync = self.fail_on_wallet_sync.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if let Event::SpliceDiscarded {
+                        user_splice_id: Some(UserSpliceId(id)),
+                        ..
+                    } = ev
+                    {
+                        if fail_id != 0 && id as usize == fail_id {
+                            return Err(crate::EventSinkError::Transient("fail conflict B".into()));
+                        }
+                    }
+                    if matches!(ev, Event::OnchainWalletSynced { .. }) && fail_sync {
+                        return Err(crate::EventSinkError::Transient("fail report_sync".into()));
+                    }
+                    self.delivered.lock().unwrap().push(ev.clone());
+                    Ok(crate::EventCommit::new(move || {
+                        released.lock().unwrap().push(ev);
+                    }))
+                })
+            }
+
+            fn on_splice_watch_changed(&self) {}
+        }
+
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+        let config = Config {
+            emit_onchain_wallet_synced_events: true,
+            ..Default::default()
+        };
+        let wallet = new_test_wallet_with_config(
+            Arc::clone(&store),
+            false,
+            FailStopCell::new(None).0,
+            config.clone(),
+        )
+        .await;
+        let sink = Arc::new(FailSecondDiscardSink {
+            fail_on_splice_id: std::sync::atomic::AtomicUsize::new(22),
+            fail_on_wallet_sync: std::sync::atomic::AtomicBool::new(true),
+            delivered: Mutex::new(Vec::new()),
+            released: Arc::new(Mutex::new(Vec::new())),
+        });
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let _ = slot.set(Arc::clone(&sink) as Arc<dyn crate::EventSink>);
+        wallet.set_event_sink(slot);
+
+        let (tx_a, contrib_a) = splice_out_round(&wallet, 10, 500_000, 300);
+        let txid_a = tx_a.compute_txid();
+        let id_a = record_broadcast_rounds(
+            &wallet,
+            &tx_a,
+            &[(txid_a, Some(contrib_a.with_user_splice_id(21)))],
+        )
+        .await;
+        let (tx_b, contrib_b) = splice_out_round(&wallet, 11, 500_000, 300);
+        let txid_b = tx_b.compute_txid();
+        let id_b = record_broadcast_rounds(
+            &wallet,
+            &tx_b,
+            &[(txid_b, Some(contrib_b.with_user_splice_id(22)))],
+        )
+        .await;
+        insert_unconfirmed_tx(&wallet, tx_a.clone());
+        insert_unconfirmed_tx(&wallet, tx_b.clone());
+
+        let conflict_a = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: tx_a.input.clone(),
+            output: vec![TxOut {
+                value: Amount::from_sat(400_000),
+                script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x51; 20])),
+            }],
+        };
+        let conflict_b = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: tx_b.input.clone(),
+            output: vec![TxOut {
+                value: Amount::from_sat(400_000),
+                script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x52; 20])),
+            }],
+        };
+        let conflict_a_txid = conflict_a.compute_txid();
+        let conflict_b_txid = conflict_b.compute_txid();
+        insert_confirmed_tx(&wallet, conflict_a, 10);
+        insert_confirmed_tx(&wallet, conflict_b, 10);
+        {
+            let stores = wallet.payment_stores.lock().await;
+            for (id, txid, conflict) in [
+                (id_a, txid_a, conflict_a_txid),
+                (id_b, txid_b, conflict_b_txid),
+            ] {
+                stores
+                    .mutate_tracked_payment(&id, |existing| {
+                        let mut e = existing?.clone();
+                        e.merge_observed(txid, vec![conflict]);
+                        Some(e)
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let tip_update = Update {
+            chain: Some((11..=10 + ANTI_REORG_DELAY).fold(
+                wallet.inner.lock().unwrap().latest_checkpoint(),
+                |tip, h| tip.insert(block_id_at(h)),
+            )),
+            ..Default::default()
+        };
+        // Conflict B fails transiently; refill_address_pool runs in between and must release 0 commits.
+        assert_eq!(
+            wallet.apply_update(tip_update).await,
+            Err(Error::PersistenceFailed)
+        );
+        wallet.refill_address_pool().await.unwrap();
+        assert!(sink.released.lock().unwrap().is_empty());
+
+        // Clear conflict B fault while report_sync still fails transiently; refill still releases 0.
+        sink.fail_on_splice_id.store(0, Ordering::SeqCst);
+        assert_eq!(
+            wallet
+                .drain_unfinished_syncs(&mut *wallet.persister.lock().await)
+                .await,
+            Err(Error::PersistenceFailed)
+        );
+        wallet.refill_address_pool().await.unwrap();
+        assert!(sink.released.lock().unwrap().is_empty());
+
+        // Clear report_sync fault: drain succeeds and releases A, B, and sync commits once each.
+        sink.fail_on_wallet_sync.store(false, Ordering::SeqCst);
+        wallet
+            .drain_unfinished_syncs(&mut *wallet.persister.lock().await)
+            .await
+            .unwrap();
+        let released = std::mem::take(&mut *sink.released.lock().unwrap());
+        let discarded_ids: Vec<u128> = released
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::SpliceDiscarded {
+                    user_splice_id: Some(UserSpliceId(id)),
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(discarded_ids.len(), 2);
+        assert!(discarded_ids.contains(&21));
+        assert!(discarded_ids.contains(&22));
+
+        // Crash immediately after conflict delivery fails before tracker cleanup, then restart.
+        let crash_store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+        let w2 = new_test_wallet(Arc::clone(&crash_store), false).await;
+        let sink2 = Arc::new(FailSecondDiscardSink {
+            fail_on_splice_id: std::sync::atomic::AtomicUsize::new(23),
+            fail_on_wallet_sync: std::sync::atomic::AtomicBool::new(false),
+            delivered: Mutex::new(Vec::new()),
+            released: Arc::new(Mutex::new(Vec::new())),
+        });
+        let slot2 = Arc::new(std::sync::OnceLock::new());
+        let _ = slot2.set(Arc::clone(&sink2) as Arc<dyn crate::EventSink>);
+        w2.set_event_sink(slot2);
+        let (tx_c, contrib_c) = splice_out_round(&w2, 12, 500_000, 300);
+        let txid_c = tx_c.compute_txid();
+        let id_c = record_broadcast_rounds(
+            &w2,
+            &tx_c,
+            &[(txid_c, Some(contrib_c.with_user_splice_id(23)))],
+        )
+        .await;
+        insert_unconfirmed_tx(&w2, tx_c.clone());
+        let conflict_c = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: tx_c.input.clone(),
+            output: vec![TxOut {
+                value: Amount::from_sat(400_000),
+                script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x53; 20])),
+            }],
+        };
+        let conflict_c_txid = conflict_c.compute_txid();
+        insert_confirmed_tx(&w2, conflict_c, 10);
+        w2.apply_update(Update::default()).await.unwrap();
+        {
+            let stores = w2.payment_stores.lock().await;
+            stores
+                .mutate_tracked_payment(&id_c, |existing| {
+                    let mut e = existing?.clone();
+                    e.merge_observed(txid_c, vec![conflict_c_txid]);
+                    Some(e)
+                })
+                .await
+                .unwrap();
+        }
+        let tip_c = Update {
+            chain: Some(
+                (11..=10 + ANTI_REORG_DELAY)
+                    .fold(w2.inner.lock().unwrap().latest_checkpoint(), |tip, h| {
+                        tip.insert(block_id_at(h))
+                    }),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(w2.apply_update(tip_c).await, Err(Error::PersistenceFailed));
+        drop(w2);
+
+        let reloaded = reload_test_wallet_with_stores(crash_store).await;
+        let reloaded_sink = attach_event_sink(&reloaded);
+        let tip_reload = Update {
+            chain: Some((11..=10 + ANTI_REORG_DELAY).fold(
+                reloaded.inner.lock().unwrap().latest_checkpoint(),
+                |tip, h| tip.insert(block_id_at(h)),
+            )),
+            ..Default::default()
+        };
+        reloaded.apply_update(tip_reload).await.unwrap();
+        assert!(reloaded_sink.events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                Event::SpliceDiscarded {
+                    user_splice_id: Some(UserSpliceId(23)),
+                    ..
+                }
+            )
+        }));
+    }
+
+    async fn reload_test_wallet_with_stores(store: Arc<DynStore>) -> Arc<Wallet> {
+        let logger = Arc::new(Logger::new_log_facade());
+        let mut config = Config::default();
+        config.network = Network::Regtest;
+        let config = Arc::new(config);
+        let mut wallet_persister =
+            KVStoreWalletPersister::new(Arc::clone(&store), Arc::clone(&logger));
+        let secp_ctx = Secp256k1::new();
+        let (descriptor, keymap) = EXTERNAL_DESCRIPTOR
+            .into_wallet_descriptor(&secp_ctx, config.network.into())
+            .unwrap();
+        let (change_descriptor, change_keymap) = INTERNAL_DESCRIPTOR
+            .into_wallet_descriptor(&secp_ctx, config.network.into())
+            .unwrap();
+        let signers = [
+            SignersContainer::build(keymap, &descriptor, &secp_ctx),
+            SignersContainer::build(change_keymap, &change_descriptor, &secp_ctx),
+        ];
+        let bdk_wallet = BdkWallet::load()
+            .descriptor(KeychainKind::External, Some(descriptor))
+            .descriptor(KeychainKind::Internal, Some(change_descriptor))
+            .check_network(Network::Regtest)
+            .load_wallet_async(&mut wallet_persister)
+            .await
+            .unwrap()
+            .unwrap();
+        let fee_estimator = Arc::new(OnchainFeeEstimator::new());
+        let broadcaster = Arc::new(Broadcaster::new(Arc::clone(&logger)));
+        let node_metrics = Arc::new(PersistedNodeMetrics::new(NodeMetrics::default()));
+        let (chain_source, _) = ChainSource::new_esplora(
+            "http://localhost:1".to_string(),
+            HashMap::new(),
+            EsploraSyncConfig::default(),
+            Arc::clone(&fee_estimator),
+            Arc::clone(&broadcaster),
+            Arc::clone(&store),
+            Arc::clone(&config),
+            Arc::clone(&logger),
+            node_metrics,
+        )
+        .unwrap();
+        let payments = crate::io::utils::read_all_objects(
+            &*store,
+            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+            Arc::clone(&logger),
+        )
+        .await
+        .unwrap();
+        let tracked = crate::io::utils::read_all_objects(
+            &*store,
+            ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE,
+            ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE,
+            Arc::clone(&logger),
+        )
+        .await
+        .unwrap();
+        let facts = crate::io::utils::read_all_objects(
+            &*store,
+            CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
+            CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE,
+            Arc::clone(&logger),
+        )
+        .await
+        .unwrap();
+        let payment_store = Arc::new(PaymentStore::new(
+            payments,
+            KeepLeastRecentlyUsed::new(PAYMENT_CACHE_CAPACITY),
+            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            Arc::clone(&store),
+            Arc::clone(&logger),
+        ));
+        let payment_tracker = Arc::new(OnchainPaymentTracker::new(
+            tracked,
+            KeepAllEntries,
+            ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            Arc::clone(&store),
+            Arc::clone(&logger),
+        ));
+        let channel_tx_facts_store = Arc::new(ChannelTxFactsStore::new(
+            facts,
+            KeepLeastRecentlyUsed::new(CHANNEL_TX_FACTS_CACHE_CAPACITY),
+            CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            Arc::clone(&store),
+            Arc::clone(&logger),
+        ));
+        let runtime = Arc::new(Runtime::new(Arc::clone(&logger)).unwrap());
+        let persisted_pool_indices = persist::read_address_pool(&*store, &*logger).await.unwrap();
+        let unreported_rounds =
+            Wallet::unreported_rounds_at_start(&bdk_wallet, &channel_tx_facts_store)
+                .await
+                .unwrap();
+        let owners_store = input_owners::InputOwnersStore::new(Arc::clone(&store));
+        let locked: Vec<OutPoint> = bdk_wallet.list_locked_outpoints().collect();
+        let owners = owners_store.read(locked).await.unwrap();
+        Arc::new(Wallet::new(
+            bdk_wallet,
+            signers,
+            wallet_persister,
+            persisted_pool_indices,
+            broadcaster,
+            fee_estimator,
+            Arc::new(chain_source),
+            payment_store,
+            runtime,
+            config,
+            logger,
+            payment_tracker,
+            channel_tx_facts_store,
+            unreported_rounds,
+            OwnersState::new(owners_store, owners, FailStopCell::new(None).0),
+        ))
+    }
+
+    #[tokio::test]
+    async fn prepare_promoted_abandoned_round_survives_crash_before_delivery() {
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+        let wallet = new_test_wallet(Arc::clone(&store), false).await;
+        let _sink = attach_event_sink(&wallet);
+        let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
+        let (tx, contribution) = splice_out_round(&wallet, 30, 500_000, 300);
+        let txid = tx.compute_txid();
+        let candidates = splice_candidates(
+            counterparty_node_id,
+            channel_id,
+            &[(txid, Some(contribution.with_user_splice_id(30)))],
+        );
+        wallet
+            .record_signed_funding(&tx, &candidates)
+            .await
+            .unwrap();
+
+        // Prepare computes the abandoned discard without mutating disk; simulate crash before finish.
+        let promoted = Txid::from_byte_array([0xab; 32]);
+        let prepared = wallet
+            .prepare_promoted_splice_round_discards(channel_id, promoted, Some(&[promoted]))
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.events,
+            vec![Event::SpliceDiscarded {
+                channel_id,
+                txid: Some(txid),
+                reason: SpliceDiscardReason::Abandoned,
+                user_splice_id: Some(UserSpliceId(30)),
+            }]
+        );
+        drop(wallet);
+
+        // Reload and replay: the abandoned round is still on disk and produces the same discard.
+        let reloaded = reload_test_wallet_with_stores(store).await;
+        let replayed = reloaded
+            .prepare_promoted_splice_round_discards(channel_id, promoted, Some(&[promoted]))
+            .await
+            .unwrap();
+        assert_eq!(replayed.events, prepared.events);
+        reloaded.finish_discarded_entries(&replayed).await.unwrap();
+        let after = reloaded
+            .prepare_promoted_splice_round_discards(channel_id, promoted, Some(&[promoted]))
+            .await
+            .unwrap();
+        assert!(after.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prepare_closed_channel_planned_failed_survives_crash_and_tip_advance_before_delivery()
+    {
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+        let wallet = new_test_wallet(Arc::clone(&store), false).await;
+        let _sink = attach_event_sink(&wallet);
+        let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
+
+        // Both a broadcast round (planned Failed) and an awaiting-broadcast round (planned Abandoned).
+        let (tx_bcast, contrib_bcast) = splice_out_round(&wallet, 31, 500_000, 300);
+        let txid_bcast = tx_bcast.compute_txid();
+        let bcast_id = record_broadcast_rounds(
+            &wallet,
+            &tx_bcast,
+            &[(txid_bcast, Some(contrib_bcast.with_user_splice_id(31)))],
+        )
+        .await;
+
+        let (tx_aband, contrib_aband) = splice_out_round(&wallet, 32, 500_000, 300);
+        let txid_aband = tx_aband.compute_txid();
+        let aband_candidates = splice_candidates(
+            counterparty_node_id,
+            channel_id,
+            &[(txid_aband, Some(contrib_aband.with_user_splice_id(32)))],
+        );
+        wallet
+            .record_signed_funding(&tx_aband, &aband_candidates)
+            .await
+            .unwrap();
+
+        let prepared = wallet
+            .prepare_closed_channel_splice_round_discards(channel_id, &[], true)
+            .await
+            .unwrap();
+        assert_eq!(prepared.events.len(), 2);
+        // Disk still holds Pending + tracker intact before delivery/finish.
+        assert_eq!(
+            record_of(&wallet, &bcast_id).await.unwrap().status,
+            PaymentStatus::Pending
+        );
+        assert!(entry_of(&wallet, &bcast_id).await.is_some());
+        drop(wallet);
+
+        // Restart and advance the chain tip before LDK replays ChannelClosed.
+        let reloaded = reload_test_wallet_with_stores(store).await;
+        let _reloaded_sink = attach_event_sink(&reloaded);
+        let tip_update = Update {
+            chain: Some((1..=10).fold(
+                reloaded.inner.lock().unwrap().latest_checkpoint(),
+                |tip, h| tip.insert(block_id_at(h)),
+            )),
+            ..Default::default()
+        };
+        reloaded.apply_update(tip_update).await.unwrap();
+        assert_eq!(
+            record_of(&reloaded, &bcast_id).await.unwrap().status,
+            PaymentStatus::Pending
+        );
+        assert!(entry_of(&reloaded, &bcast_id).await.is_some());
+
+        let replayed = reloaded
+            .prepare_closed_channel_splice_round_discards(channel_id, &[], true)
+            .await
+            .unwrap();
+        assert_eq!(replayed.events.len(), 2);
+        reloaded.finish_discarded_entries(&replayed).await.unwrap();
+        assert_eq!(
+            record_of(&reloaded, &bcast_id).await.unwrap().status,
+            PaymentStatus::Failed
+        );
+        assert!(entry_of(&reloaded, &bcast_id).await.is_none());
+    }
+
     #[tokio::test]
     async fn committed_tx_statuses_returns_none_while_sync_unfinished_or_staged_persist_pending() {
         struct ToggleSink {

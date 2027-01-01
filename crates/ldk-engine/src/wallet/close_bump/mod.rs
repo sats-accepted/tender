@@ -2293,9 +2293,6 @@ impl CloseBumpExecutor {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{mpsc, Arc};
-    use std::time::Duration;
-
     use bitcoin::hashes::Hash;
     use bitcoin::{Network, OutPoint, Txid};
     use lightning::chain::channelmonitor::ConfirmedSpend;
@@ -2306,12 +2303,9 @@ mod tests {
     use crate::config::Config;
     use crate::entropy::NodeEntropy;
     use crate::event::tests::SharedBarrierTestStore;
-    use crate::event::Event;
     use crate::io::test_utils::random_storage_path;
     use crate::wallet::provenance::{ChannelLiveness, NodeChannelLiveness};
     use crate::Node;
-
-    const DEADLINE: Duration = Duration::from_secs(30);
 
     fn claim(vout: u32, claim_id: Option<u8>, kind: OpenBumpClaimKind) -> OpenBumpClaim {
         OpenBumpClaim {
@@ -2446,50 +2440,6 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-    }
-
-    #[test]
-    fn event_handled_async_yields_its_only_worker_with_the_blocking_pool_saturated() {
-        let runtime = single_threaded_runtime();
-        let store = SharedBarrierTestStore::new();
-        let node = Arc::new(node_over(store.clone(), &runtime));
-        let event = Event::SpliceNegotiationFailed {
-            channel_id: lightning::ln::types::ChannelId([1; 32]),
-            user_channel_id: crate::UserChannelId(1),
-            counterparty_node_id: node.node_id(),
-            reason: None,
-            parameters: None,
-            user_splice_id: None,
-        };
-        runtime.block_on(node.event_queue.add_event(event)).unwrap();
-
-        let (unblock, blocked) = mpsc::channel::<()>();
-        let (occupied, is_occupied) = mpsc::channel();
-        runtime.spawn_blocking(move || {
-            occupied.send(()).unwrap();
-            let _ = blocked.recv();
-        });
-        is_occupied.recv_timeout(DEADLINE).unwrap();
-
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        *store.event_write_barrier.lock().unwrap() =
-            Some((Arc::clone(&entered), Arc::clone(&release)));
-
-        let (report, outcome) = mpsc::channel();
-        let handling = Arc::clone(&node);
-        runtime.spawn(async move {
-            report.send(handling.event_handled_async().await).unwrap();
-        });
-        // Only runs if the pending write left the worker free.
-        runtime.spawn(async move {
-            entered.notified().await;
-            release.notify_one();
-        });
-
-        assert_eq!(outcome.recv_timeout(DEADLINE), Ok(Ok(())));
-        assert_eq!(node.next_event(), None);
-        unblock.send(()).unwrap();
     }
 
     #[test]
@@ -2694,7 +2644,9 @@ mod tests {
             }
         }
 
-        fn test_node_with_store<S>(store: S) -> Node
+        fn test_node_with_store_and_sink<S>(
+            store: S,
+        ) -> (Node, Arc<crate::event::tests::RecordingEventSink>)
         where
             S: lightning::util::persist::KVStore
                 + lightning::util::persist::PaginatedKVStore
@@ -2710,11 +2662,25 @@ mod tests {
             let node = builder
                 .build_with_store(NodeEntropy::from_seed_bytes([7; 64]), store)
                 .unwrap();
-            node.set_event_sink(crate::event::tests::EventQueueBridgeSink::new(Arc::clone(
-                &node.event_queue,
-            )))
-            .unwrap();
-            node
+            let sink = crate::event::tests::RecordingEventSink::new();
+            node.set_event_sink(Arc::clone(&sink) as Arc<dyn crate::EventSink>)
+                .unwrap();
+            (node, sink)
+        }
+
+        fn test_node_with_store<S>(store: S) -> Node
+        where
+            S: lightning::util::persist::KVStore
+                + lightning::util::persist::PaginatedKVStore
+                + Send
+                + Sync
+                + 'static,
+        {
+            test_node_with_store_and_sink(store).0
+        }
+
+        fn test_node_and_sink() -> (Node, Arc<crate::event::tests::RecordingEventSink>) {
+            test_node_with_store_and_sink(InMemoryStore::new())
         }
 
         fn test_node() -> Node {
@@ -3177,7 +3143,7 @@ mod tests {
 
         #[test]
         fn bump_sync_flushes_fifo_before_apply_update_block_connected_and_owned_locks() {
-            let node = test_node();
+            let (node, sink) = test_node_and_sink();
             let wallet = Arc::clone(&node.wallet);
             let u1 = set_confirmed_coin(&wallet, 0, 0x12, 50_000, 100);
             let anchor_op = OutPoint::new(Txid::from_byte_array([0xb1; 32]), 0);
@@ -3216,9 +3182,8 @@ mod tests {
                 ))));
             node.runtime.block_on(wallet.finish_bump_broadcast());
             let mut synced_events = Vec::new();
-            while let Some(ev) = node.next_event() {
+            while let Some(ev) = sink.next_event() {
                 synced_events.push(ev);
-                let _ = node.event_handled();
             }
             assert!(
                 synced_events.iter().any(|e| matches!(
@@ -3257,14 +3222,13 @@ mod tests {
                 .unwrap();
             assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
             let mut order = Vec::new();
-            while let Some(ev) = node.next_event() {
+            while let Some(ev) = sink.next_event() {
                 if let Event::OnchainWalletSynced {
                     txids, tip_height, ..
                 } = ev
                 {
                     order.push((txids, tip_height));
                 }
-                let _ = node.event_handled();
             }
             let t3_pos = order
                 .iter()
@@ -3288,14 +3252,13 @@ mod tests {
             wallet.block_connected(&block102, 102);
             assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
             let mut bc_order = Vec::new();
-            while let Some(ev) = node.next_event() {
+            while let Some(ev) = sink.next_event() {
                 if let Event::OnchainWalletSynced {
                     txids, tip_height, ..
                 } = ev
                 {
                     bc_order.push((txids, tip_height));
                 }
-                let _ = node.event_handled();
             }
             let t4_pos = bc_order
                 .iter()
@@ -3353,7 +3316,7 @@ mod tests {
         fn finish_bump_broadcast_swallows_store_error_and_retries_successfully() {
             let store = ToggleFailStore::new();
             let fail_flag = Arc::clone(&store.fail_writes);
-            let node = test_node_with_store(store);
+            let (node, sink) = test_node_with_store_and_sink(store);
             let wallet = Arc::clone(&node.wallet);
             let u1 = set_confirmed_coin(&wallet, 0, 0x13, 50_000, 100);
             let anchor_op = OutPoint::new(Txid::from_byte_array([0xc1; 32]), 0);
@@ -3383,11 +3346,10 @@ mod tests {
                 .block_on(wallet.persister.lock())
                 .has_unfinished_sync());
             let mut saw_t1 = false;
-            while let Some(ev) = node.next_event() {
+            while let Some(ev) = sink.next_event() {
                 if let Event::OnchainWalletSynced { txids, .. } = ev {
                     saw_t1 |= txids.contains(&t1_id);
                 }
-                let _ = node.event_handled();
             }
             assert!(saw_t1);
         }

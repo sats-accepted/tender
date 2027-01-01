@@ -2196,6 +2196,11 @@ impl Sends {
         accepted.insert(user_splice_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn accept_for_test(&self, user_splice_id: UserSpliceId) {
+        self.accept(user_splice_id);
+    }
+
     fn accepted_of(&self, send: &OnchainSend) -> Vec<UserSpliceId> {
         let accepted = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
         send.user_splice_ids()
@@ -4101,17 +4106,6 @@ pub(crate) async fn settle_open_sends_phase2(
         &oracle,
     )
     .await
-}
-
-/// Applies an event of the running `node`, which may be acknowledged only once this returns `Ok`.
-#[cfg(test)]
-pub(crate) async fn handle_event(
-    node: &Arc<Node>,
-    kv: &KvStore,
-    activity: &ActivityStore,
-    event: &Event,
-) -> Result<Vec<OnchainSendEvent>, SettleError> {
-    handle_event_with(kv, activity, event, &node_oracle(node)).await
 }
 
 #[cfg(test)]
@@ -10272,5 +10266,657 @@ pub(crate) mod tests {
             }),
         );
         assert_eq!(uncosted.effective_fee_rate(), named);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sets up two direct sends, injects a transient oracle failure on the second, and retries"
+    )]
+    fn phase2_settle_open_sends_preserves_first_send_events_and_broadcast_when_second_fails() {
+        let (_, kv) = store();
+        let activity = ActivityStore::new(kv.clone());
+        let id_a = OnchainSendId([0x11; 32]);
+        let id_b = OnchainSendId([0x22; 32]);
+        let send_a = OnchainSend {
+            attempt: direct_attempt(0),
+            next_direct_version: 1,
+            ..send(Recorded::Negotiating)
+        };
+        let send_b = OnchainSend {
+            attempt: direct_attempt(0),
+            next_direct_version: 1,
+            ..send(Recorded::Negotiating)
+        };
+        let op_a = direct_op(id_a, 0);
+        let op_b = direct_op(id_b, 0);
+        let prep_a = PreparedState::Found(PreparedOnchainTx {
+            txid: txid(0xa1),
+            amount_sats: 50_000,
+            fee_sats: 700,
+            feerate_sat_per_kwu: 500,
+        });
+        let prep_b = PreparedState::Found(PreparedOnchainTx {
+            txid: txid(0xb1),
+            amount_sats: 50_000,
+            fee_sats: 800,
+            feerate_sat_per_kwu: 500,
+        });
+
+        block_on(async {
+            let held_a = kv.onchain_sends.lock(id_a).await;
+            kv.write_onchain_send(&held_a, &send_a).await.unwrap();
+            kv.onchain_sends.set_open(&held_a, true);
+            drop(held_a);
+            let held_b = kv.onchain_sends.lock(id_b).await;
+            kv.write_onchain_send(&held_b, &send_b).await.unwrap();
+            kv.onchain_sends.set_open(&held_b, true);
+            drop(held_b);
+
+            // `onchain_sends.open()` iterates a HashSet; fault whichever send is visited second.
+            let open = kv.onchain_sends.open();
+            assert_eq!(open.len(), 2);
+            let (first_id, second_id) = (open[0], open[1]);
+            let (first_op, first_prep, first_txid, second_op, second_prep, second_txid) =
+                if first_id == id_a {
+                    (op_a, prep_a, txid(0xa1), op_b, prep_b, txid(0xb1))
+                } else {
+                    (op_b, prep_b, txid(0xb1), op_a, prep_a, txid(0xa1))
+                };
+
+            let ldk_fail_second = Ldk {
+                best_height: 100,
+                prepared: HashMap::from([
+                    (first_op, Ok(first_prep)),
+                    (second_op, Err(NodeError::PersistenceFailed)),
+                ]),
+                tx_statuses: HashMap::from([(
+                    first_txid,
+                    OnchainTxStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x99; 32]),
+                        confirmations: 2,
+                        height: 99,
+                    },
+                )]),
+                ..Ldk::default()
+            };
+            let mut out_events = Vec::new();
+            let mut out_broadcasts = Vec::new();
+            let err = kv
+                .settle_open_sends_with(
+                    &activity,
+                    None,
+                    Queued::SinceTheStart,
+                    Some(&mut out_events),
+                    Some(&mut out_broadcasts),
+                    &ldk_fail_second.oracle(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SettleError::Prepared { id, .. } if id == second_id));
+            assert_eq!(
+                out_events,
+                vec![OnchainSendEvent::Confirmed {
+                    id: first_id,
+                    txid: first_txid,
+                }]
+            );
+            assert_eq!(out_broadcasts, vec![(first_id, first_op)]);
+
+            // Retry with the second send succeeding: the first is not re-emitted and the second settles cleanly.
+            let ldk_ok = Ldk {
+                best_height: 100,
+                prepared: HashMap::from([(first_op, Ok(first_prep)), (second_op, Ok(second_prep))]),
+                tx_statuses: HashMap::from([
+                    (
+                        first_txid,
+                        OnchainTxStatus::Confirmed {
+                            block_hash: BlockHash::from_byte_array([0x99; 32]),
+                            confirmations: 2,
+                            height: 99,
+                        },
+                    ),
+                    (
+                        second_txid,
+                        OnchainTxStatus::Confirmed {
+                            block_hash: BlockHash::from_byte_array([0x99; 32]),
+                            confirmations: 2,
+                            height: 99,
+                        },
+                    ),
+                ]),
+                ..Ldk::default()
+            };
+            let mut retry_events = Vec::new();
+            let mut retry_broadcasts = Vec::new();
+            kv.settle_open_sends_with(
+                &activity,
+                None,
+                Queued::SinceTheStart,
+                Some(&mut retry_events),
+                Some(&mut retry_broadcasts),
+                &ldk_ok.oracle(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                retry_events,
+                vec![OnchainSendEvent::Confirmed {
+                    id: second_id,
+                    txid: second_txid,
+                }]
+            );
+            assert_eq!(retry_broadcasts, vec![(second_id, second_op)]);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers write_onchain_send and record_send_activity failures with report fencing"
+    )]
+    fn splice_negotiation_failed_fences_report_and_retains_events_across_activity_failure() {
+        struct FailSecondaryWrites {
+            memory: Arc<Memory>,
+            fail_secondary: &'static str,
+            armed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl tender_ldk_engine::lightning::util::persist::KVStoreSync for FailSecondaryWrites {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                if s == self.fail_secondary && self.armed.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(io::ErrorKind::Other, "injected write error"));
+                }
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSync for FailSecondaryWrites {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<tender_ldk_engine::lightning::util::persist::PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        // Case A: write_onchain_send fails while LDK still lists the pending splice.
+        // Because kv.onchain_sends.report() is fenced until commit release, an intervening
+        // Observe::OutsideLoop / settle_open_sends call must leave the send Negotiating.
+        let memory_a = Arc::new(Memory::default());
+        let armed_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kv_a =
+            KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailSecondaryWrites {
+                memory: Arc::clone(&memory_a),
+                fail_secondary: ONCHAIN_PAYMENTS_SECONDARY,
+                armed: Arc::clone(&armed_a),
+            })));
+        let activity_a = ActivityStore::new(kv_a.clone());
+        let ldk_pending = Ldk::with_pending(&[FIRST]);
+        block_on(async {
+            let held = kv_a.onchain_sends.lock(ID).await;
+            kv_a.write_onchain_send(&held, &send(Recorded::Negotiating))
+                .await
+                .unwrap();
+            kv_a.onchain_sends.set_open(&held, true);
+            kv_a.onchain_sends.accept(FIRST);
+
+            let ended = Ended {
+                user_splice_id: FIRST,
+                why: OnchainSendFailure::PeerDisconnected,
+            };
+            armed_a.store(true, Ordering::SeqCst);
+            let mut out_events = Vec::new();
+            let mut out_broadcasts = Vec::new();
+            let err = kv_a
+                .settle_held_send_with(
+                    &activity_a,
+                    &held,
+                    send(Recorded::Negotiating),
+                    Some(EndedAttempt::Splice(ended)),
+                    Queued::SinceTheStart,
+                    Observe::Collect(&mut out_events),
+                    BroadcastMode::Defer(&mut out_broadcasts),
+                    &ldk_pending.oracle(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SettleError::Kv(_)));
+            assert_eq!(kv_a.onchain_sends.reported(&held), []);
+            drop(held);
+
+            armed_a.store(false, Ordering::SeqCst);
+            let mut outside_events = Vec::new();
+            kv_a.settle_open_sends_with(
+                &activity_a,
+                None,
+                Queued::SinceTheStart,
+                Some(&mut outside_events),
+                None,
+                &ldk_pending.oracle(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outside_events, []);
+            assert_eq!(
+                kv_a.onchain_send(ID).await.unwrap().unwrap().recorded,
+                Recorded::Negotiating
+            );
+        });
+
+        // Case B: write_onchain_send succeeds (persisting Failed) then record_send_activity fails.
+        // Outgoing OnchainSendEvent::Failed is still captured for retry, and report() stays fenced.
+        let memory_b = Arc::new(Memory::default());
+        let armed_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kv_b =
+            KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailSecondaryWrites {
+                memory: Arc::clone(&memory_b),
+                fail_secondary: crate::kv::ACTIVITY_SECONDARY,
+                armed: Arc::clone(&armed_b),
+            })));
+        let activity_b = ActivityStore::new(kv_b.clone());
+        let ldk_gone = Ldk::default();
+        block_on(async {
+            let held = kv_b.onchain_sends.lock(ID).await;
+            kv_b.write_onchain_send(&held, &send(Recorded::Negotiating))
+                .await
+                .unwrap();
+            kv_b.onchain_sends.set_open(&held, true);
+            kv_b.onchain_sends.accept(FIRST);
+
+            let ended = Ended {
+                user_splice_id: FIRST,
+                why: OnchainSendFailure::PeerDisconnected,
+            };
+            armed_b.store(true, Ordering::SeqCst);
+            let mut out_events = Vec::new();
+            let mut out_broadcasts = Vec::new();
+            let err = kv_b
+                .settle_held_send_with(
+                    &activity_b,
+                    &held,
+                    send(Recorded::Negotiating),
+                    Some(EndedAttempt::Splice(ended)),
+                    Queued::SinceTheStart,
+                    Observe::Collect(&mut out_events),
+                    BroadcastMode::Defer(&mut out_broadcasts),
+                    &ldk_gone.oracle(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SettleError::Activity { .. }));
+            assert_eq!(
+                out_events,
+                vec![OnchainSendEvent::Failed {
+                    id: ID,
+                    reason: OnchainSendFailure::PeerDisconnected,
+                }]
+            );
+            assert_eq!(kv_b.onchain_sends.reported(&held), []);
+            drop(held);
+
+            // An intervening settle_open_sends while activity still fails produces no duplicate Failed.
+            armed_b.store(false, Ordering::SeqCst);
+            let mut intervening = Vec::new();
+            kv_b.settle_open_sends_with(
+                &activity_b,
+                None,
+                Queued::SinceTheStart,
+                Some(&mut intervening),
+                None,
+                &ldk_gone.oracle(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(intervening, []);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies deferred broadcast capture across activity failure in both Phase 1 and Phase 2"
+    )]
+    fn suppressed_direct_broadcast_captured_before_activity_failure_in_both_phases() {
+        struct FailActivityWrites {
+            memory: Arc<Memory>,
+            fail: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl tender_ldk_engine::lightning::util::persist::KVStoreSync for FailActivityWrites {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                if s == crate::kv::ACTIVITY_SECONDARY && self.fail.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(io::ErrorKind::Other, "activity fail"));
+                }
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSync for FailActivityWrites {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<tender_ldk_engine::lightning::util::persist::PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        let memory = Arc::new(Memory::default());
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailActivityWrites {
+            memory: Arc::clone(&memory),
+            fail: Arc::clone(&fail),
+        })));
+        let activity = ActivityStore::new(kv.clone());
+
+        let id_phase1 = OnchainSendId([0x31; 32]);
+        let id_phase2 = OnchainSendId([0x32; 32]);
+        let op1 = direct_op(id_phase1, 0);
+        let op2 = direct_op(id_phase2, 1);
+        let prep1 = PreparedState::Found(PreparedOnchainTx {
+            txid: txid(0xd1),
+            amount_sats: 50_000,
+            fee_sats: 700,
+            feerate_sat_per_kwu: 500,
+        });
+        let prep2 = PreparedState::Found(PreparedOnchainTx {
+            txid: txid(0xd2),
+            amount_sats: 50_000,
+            fee_sats: 900,
+            feerate_sat_per_kwu: 800,
+        });
+        let direct_negotiating = OnchainSend {
+            attempt: direct_attempt(0),
+            next_direct_version: 1,
+            ..send(Recorded::Negotiating)
+        };
+        let direct_bump_pending = built_direct_send(0, 2, &[7], Some(1), None);
+        let ldk = Ldk {
+            best_height: 100,
+            prepared: HashMap::from([(op1, Ok(prep1)), (op2, Ok(prep2))]),
+            ..Ldk::default()
+        };
+
+        block_on(async {
+            // Phase 1 path: change_asked_send_with consumes pending_direct_op_id in KV, then
+            // record_send_activity fails transiently — (id, op1) must already be in out_broadcasts.
+            let held1 = kv.onchain_sends.lock(id_phase1).await;
+            kv.write_onchain_send(&held1, &direct_negotiating)
+                .await
+                .unwrap();
+            let mut p1_events = Vec::new();
+            let mut p1_broadcasts = Vec::new();
+            let err1 = kv
+                .settle_held_send_with(
+                    &activity,
+                    &held1,
+                    direct_negotiating,
+                    None,
+                    Queued::SinceTheStart,
+                    Observe::Collect(&mut p1_events),
+                    BroadcastMode::Defer(&mut p1_broadcasts),
+                    &ldk.oracle(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err1, SettleError::Activity { .. }));
+            assert_eq!(p1_broadcasts, vec![(id_phase1, op1)]);
+            assert_eq!(
+                kv.onchain_send(id_phase1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pending_direct_op_id(id_phase1),
+                None
+            );
+            drop(held1);
+
+            // Phase 2 path: settle_open_sends_with consumes pending_direct_bump in KV, then
+            // record_send_activity fails transiently — (id, op2) must already be in out_broadcasts.
+            let held2 = kv.onchain_sends.lock(id_phase2).await;
+            kv.write_onchain_send(&held2, &direct_bump_pending)
+                .await
+                .unwrap();
+            kv.onchain_sends.set_open(&held2, true);
+            drop(held2);
+            let mut p2_events = Vec::new();
+            let mut p2_broadcasts = Vec::new();
+            let err2 = kv
+                .settle_open_sends_with(
+                    &activity,
+                    None,
+                    Queued::SinceTheStart,
+                    Some(&mut p2_events),
+                    Some(&mut p2_broadcasts),
+                    &ldk.oracle(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err2, SettleError::Activity { .. }));
+            assert_eq!(p2_broadcasts, vec![(id_phase2, op2)]);
+            assert_eq!(
+                kv.onchain_send(id_phase2)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pending_direct_bump(),
+                None
+            );
+        });
+    }
+
+    pub(crate) fn send_with_splice(splice_id: UserSpliceId) -> OnchainSend {
+        OnchainSend {
+            attempt: attempt(splice_id),
+            ..send(Recorded::Negotiating)
+        }
+    }
+
+    pub(crate) fn direct_send_with_replaced_splice(
+        replaced_splice: UserSpliceId,
+        direct_version: u32,
+    ) -> OnchainSend {
+        OnchainSend {
+            attempt: direct_attempt(direct_version),
+            next_direct_version: direct_version + 1,
+            replaced: vec![replaced_splice],
+            ..send(Recorded::Negotiating)
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "includes inline write-counting KV wrapper alongside Phase 1 and Phase 2 assertions"
+    )]
+    fn single_attempt_splice_negotiation_failed_phase1_writes_failed_activity_once_and_closes_send()
+    {
+        struct CountingActivityWrites {
+            memory: Arc<Memory>,
+            key: String,
+            writes: Arc<AtomicUsize>,
+        }
+
+        impl tender_ldk_engine::lightning::util::persist::KVStoreSync for CountingActivityWrites {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                if s == crate::kv::ACTIVITY_SECONDARY && k == self.key {
+                    self.writes.fetch_add(1, Ordering::SeqCst);
+                }
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSync for CountingActivityWrites {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<tender_ldk_engine::lightning::util::persist::PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        let memory = Arc::new(Memory::default());
+        let writes = Arc::new(AtomicUsize::new(0));
+        let key = ActivityId::OnchainSend(ID).to_string();
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(
+            CountingActivityWrites {
+                memory: Arc::clone(&memory),
+                key,
+                writes: Arc::clone(&writes),
+            },
+        )));
+        let activity = ActivityStore::new(kv.clone());
+        // Simulate Phase 1 while `SpliceNegotiationFailed` is still in `ChannelManager::pending_events`.
+        let ldk_pending = Ldk {
+            pending: vec![FIRST],
+            ..Ldk::default()
+        };
+
+        block_on(async {
+            let held = kv.onchain_sends.lock(ID).await;
+            kv.write_onchain_send(&held, &send(Recorded::Negotiating))
+                .await
+                .unwrap();
+            kv.onchain_sends.set_open(&held, true);
+            kv.onchain_sends.accept(FIRST);
+
+            let ended = Ended {
+                user_splice_id: FIRST,
+                why: OnchainSendFailure::PeerDisconnected,
+            };
+            let mut out_events = Vec::new();
+            let mut out_broadcasts = Vec::new();
+            let (settled, _) = kv
+                .settle_held_send_with(
+                    &activity,
+                    &held,
+                    send(Recorded::Negotiating),
+                    Some(EndedAttempt::Splice(ended)),
+                    Queued::SinceTheStart,
+                    Observe::Collect(&mut out_events),
+                    BroadcastMode::Defer(&mut out_broadcasts),
+                    &ldk_pending.oracle(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                settled.recorded,
+                Recorded::Failed(OnchainSendFailure::PeerDisconnected)
+            );
+            assert_eq!(
+                out_events,
+                vec![OnchainSendEvent::Failed {
+                    id: ID,
+                    reason: OnchainSendFailure::PeerDisconnected,
+                }]
+            );
+            assert!(!kv.onchain_sends.is_open(&held));
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+            let entry = activity
+                .read_entry(ActivityId::OnchainSend(ID))
+                .await
+                .unwrap()
+                .expect("os_<id> written in Phase 1");
+            assert!(entry.finalized);
+            assert!(matches!(
+                entry.kind,
+                ActivityKind::OnchainSend {
+                    status: OnchainSendActivityStatus::Failed,
+                    ..
+                }
+            ));
+            drop(held);
+
+            // Phase 2 settle_open_sends does zero additional KV writes for the closed send.
+            let mut phase2_events = Vec::new();
+            let ldk_drained = Ldk::default();
+            kv.settle_open_sends_with(
+                &activity,
+                None,
+                Queued::SinceTheStart,
+                Some(&mut phase2_events),
+                None,
+                &ldk_drained.oracle(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(phase2_events, []);
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn splice_event_for_older_send_does_not_block_on_newer_sends_lock() {
+        let (_, kv) = store();
+        let older_id = OnchainSendId([0x41; 32]);
+        let newer_id = OnchainSendId([0x42; 32]);
+        let older_splice = UserSpliceId(41);
+        let newer_splice = UserSpliceId(42);
+        let older_send = OnchainSend {
+            attempt: attempt(older_splice),
+            ..send(Recorded::Negotiating)
+        };
+        let newer_send = OnchainSend {
+            attempt: attempt(newer_splice),
+            ..send(Recorded::Negotiating)
+        };
+        block_on(async {
+            {
+                let h = kv.onchain_sends.lock(older_id).await;
+                kv.write_onchain_send(&h, &older_send).await.unwrap();
+                kv.onchain_sends.set_open(&h, true);
+            }
+            let newer_lock = kv.onchain_sends.lock(newer_id).await;
+            kv.write_onchain_send(&newer_lock, &newer_send)
+                .await
+                .unwrap();
+            kv.onchain_sends.set_open(&newer_lock, true);
+
+            // While newer_lock is held, locating older_splice must not block on newer_id's lock.
+            let owner = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                kv.onchain_send_of(older_splice),
+            )
+            .await
+            .expect("onchain_send_of blocked on unrelated newer SendLock")
+            .unwrap();
+            assert!(matches!(owner, Owner::Send(held, _) if held.id == older_id));
+            drop(newer_lock);
+        });
     }
 }

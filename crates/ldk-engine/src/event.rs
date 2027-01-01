@@ -7,8 +7,7 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Poll, Waker};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -36,8 +35,9 @@ use lightning::routing::gossip::NodeId;
 use lightning::sign::{EntropySource, SpendableOutputDescriptor};
 use lightning::util::config::{ChannelConfigOverrides, ChannelConfigUpdate};
 use lightning::util::errors::APIError;
-use lightning::util::persist::KVStore;
-use lightning::util::ser::{CollectionLength, Readable, ReadableArgs, Writeable, Writer};
+#[cfg(test)]
+use lightning::util::ser::Writer;
+use lightning::util::ser::{CollectionLength, Readable, Writeable};
 use lightning::{
     impl_writeable_tlv_based, impl_writeable_tlv_based_enum,
     impl_writeable_tlv_based_enum_upgradable,
@@ -52,10 +52,6 @@ use crate::data_store::{DataStoreUpdateResult, UpdatableObject};
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::fee_estimator::ConfirmationTarget;
 use crate::inbound_channel_policy::check_inbound_channel;
-use crate::io::{
-    EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-    EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-};
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger, Logger};
 use crate::payment::attempt::{
@@ -71,7 +67,7 @@ use crate::payment::PaymentMetadata;
 use crate::runtime::Runtime;
 use crate::splice_watch::{round_to_follow, SpliceWatch, Unsignable};
 use crate::types::{
-    ChainMonitor, CustomTlvRecord, DynStore, KeysManager, OnionMessenger, PaymentStore, Sweeper,
+    ChainMonitor, CustomTlvRecord, KeysManager, OnionMessenger, PaymentStore, Sweeper,
     TombstoneStore, UserSpliceId, Wallet,
 };
 use crate::wallet::provenance::{ChannelOutputRole, ChannelTxFacts, FactsRecordOutcome};
@@ -621,7 +617,42 @@ pub enum Event {
     },
 }
 
-impl_writeable_tlv_based_enum!(Event,
+macro_rules! impl_readable_event_tlv_enum {
+    ($st: ident,
+        $(($variant_id: expr, $variant_name: ident) =>
+            {$(($type: expr, $field: ident, $fieldty: tt)),* $(,)*}
+        ),* $(,)?
+    ) => {
+        #[cfg(test)]
+        lightning::_impl_writeable_tlv_based_enum_common!($st,
+            $(($variant_id, $variant_name) => {$(($type, $field, $fieldty)),*}),*
+            ;;);
+
+        impl lightning::util::ser::Readable for $st {
+            #[allow(unused_mut)]
+            fn read<R: lightning::io::Read>(
+                mut reader: &mut R,
+            ) -> Result<Self, lightning::ln::msgs::DecodeError> {
+                let id: u8 = lightning::util::ser::Readable::read(reader)?;
+                match id {
+                    $($variant_id => {
+                        let mut f = || {
+                            Ok(lightning::_decode_and_build!(
+                                reader,
+                                $st::$variant_name,
+                                {$(($type, $field, $fieldty)),*}
+                            ))
+                        };
+                        f()
+                    }),*
+                    _ => Err(lightning::ln::msgs::DecodeError::UnknownRequiredFeature),
+                }
+            }
+        }
+    };
+}
+
+impl_readable_event_tlv_enum!(Event,
     (0, PaymentSuccessful) => {
         (0, payment_hash, required),
         (1, fee_paid_msat, option),
@@ -930,290 +961,6 @@ pub(crate) fn is_already_claimed(stored: &StoredPaymentDetails, claim_id: Paymen
         && stored.emitted_claim_ids.contains(&claim_id)
 }
 
-#[allow(dead_code)]
-#[derive(Debug)]
-pub(crate) enum EventQueueCommitError<E> {
-    AfterPersist(E),
-    PersistQueue(Error),
-}
-
-pub struct EventQueue<L: Deref>
-where
-    L::Target: LdkLogger,
-{
-    queue: Arc<Mutex<VecDeque<Event>>>,
-    /// Serializes `add_event` / `event_handled` end-to-end (snapshot compute -> persist ->
-    /// in-memory commit) so that in-memory state is only ever advanced after its snapshot
-    /// has been durably persisted, and so that persistence submissions happen in the same
-    /// order as the logical queue mutations. This is what makes failed enqueues/acks leave
-    /// memory intact and keeps built-in store write-version allocation strictly ordered.
-    operation_lock: tokio::sync::Mutex<()>,
-    /// Claims whose `after_persist` failed in this process after their event was already persisted
-    /// (either freshly pushed or loaded from disk and hit on the skip branch), so replays skip
-    /// re-queuing even after `event_handled()` until `after_persist` succeeds.
-    published_in_process_claims: Mutex<HashSet<PaymentId>>,
-    waker: Arc<Mutex<Option<Waker>>>,
-    kv_store: Arc<DynStore>,
-    logger: L,
-}
-
-impl<L: Deref> EventQueue<L>
-where
-    L::Target: LdkLogger,
-{
-    pub(crate) fn new(kv_store: Arc<DynStore>, logger: L) -> Self {
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let waker = Arc::new(Mutex::new(None));
-        Self {
-            queue,
-            operation_lock: tokio::sync::Mutex::new(()),
-            published_in_process_claims: Mutex::new(HashSet::new()),
-            waker,
-            kv_store,
-            logger,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn clear_published_claim(&self, claim_id: &PaymentId) {
-        self.published_in_process_claims
-            .lock()
-            .expect("lock")
-            .remove(claim_id);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn add_event(&self, event: Event) -> Result<(), Error> {
-        self.add_events(std::iter::once(event)).await
-    }
-
-    /// Persists `event` (unless already published for `claim_id` in this process or queued for that
-    /// claim, where a queued event without one matches only if `payment_id == claim_id`), runs
-    /// `after_persist`, then publishes to memory and wakes waiters once persisted even if
-    /// `after_persist` fails.
-    #[allow(dead_code)]
-    pub(crate) async fn add_event_then<F, Fut, E>(
-        &self,
-        event: Event,
-        claim_id: PaymentId,
-        after_persist: F,
-    ) -> Result<(), EventQueueCommitError<E>>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(), E>>,
-    {
-        let _guard = self.operation_lock.lock().await;
-
-        let in_process = self
-            .published_in_process_claims
-            .lock()
-            .expect("lock")
-            .contains(&claim_id);
-        let next_queue = if in_process {
-            None
-        } else {
-            let locked_queue = self.queue.lock().expect("lock");
-            let in_queue_exact = matches!(
-                &event,
-                Event::PaymentReceived {
-                    payment_id,
-                    payment_hash,
-                    amount_msat,
-                    claim_id: event_claim_id,
-                    ..
-                } if locked_queue.iter().any(|queued| matches!(
-                    queued,
-                    Event::PaymentReceived {
-                        payment_id: q_id,
-                        payment_hash: q_hash,
-                        amount_msat: q_amt,
-                        claim_id: q_claim_id,
-                        ..
-                    } if match (event_claim_id, q_claim_id) {
-                        (Some(event_claim_id), Some(q_claim_id)) => q_claim_id == event_claim_id,
-                        _ => {
-                            *payment_id == claim_id
-                                && q_id == payment_id
-                                && q_hash == payment_hash
-                                && q_amt == amount_msat
-                        },
-                    }
-                ))
-            );
-            if in_queue_exact {
-                None
-            } else {
-                let mut next = locked_queue.clone();
-                next.push_back(event);
-                Some(next)
-            }
-        };
-
-        if let Some(next_queue) = next_queue {
-            let data = EventQueueSerWrapper(&next_queue).encode();
-            self.persist_queue(data)
-                .await
-                .map_err(EventQueueCommitError::PersistQueue)?;
-            let after_result = after_persist().await;
-
-            // Publish in memory once persisted even on `after_persist` failure: an ambiguous store
-            // error may have committed `Succeeded`, so leaving memory behind disk would drop `event`.
-            *self.queue.lock().expect("lock") = next_queue;
-            if after_result.is_err() {
-                self.published_in_process_claims
-                    .lock()
-                    .expect("lock")
-                    .insert(claim_id);
-            } else {
-                self.published_in_process_claims
-                    .lock()
-                    .expect("lock")
-                    .remove(&claim_id);
-            }
-            if let Some(waker) = self.waker.lock().expect("lock").take() {
-                waker.wake();
-            }
-            after_result.map_err(EventQueueCommitError::AfterPersist)
-        } else {
-            let after_result = after_persist().await;
-            if after_result.is_err() {
-                self.published_in_process_claims
-                    .lock()
-                    .expect("lock")
-                    .insert(claim_id);
-            } else {
-                self.published_in_process_claims
-                    .lock()
-                    .expect("lock")
-                    .remove(&claim_id);
-            }
-            after_result.map_err(EventQueueCommitError::AfterPersist)
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn add_events(
-        &self,
-        events: impl IntoIterator<Item = Event>,
-    ) -> Result<(), Error> {
-        let events: Vec<Event> = events.into_iter().collect();
-        if events.is_empty() {
-            return Ok(());
-        }
-        let _guard = self.operation_lock.lock().await;
-
-        // 1. Compute the next state without mutating live memory yet.
-        let next_queue = {
-            let locked_queue = self.queue.lock().expect("lock");
-            let mut next = locked_queue.clone();
-            next.extend(events);
-            next
-        };
-        let data = EventQueueSerWrapper(&next_queue).encode();
-
-        // 2. Persist the *computed* snapshot BEFORE making it visible in memory. On failure
-        //    the in-memory queue is left untouched, so a retry (e.g. an LDK `ReplayEvent`)
-        //    performs the same logical operation and cannot duplicate the event.
-        self.persist_queue(data).await?;
-
-        // 3. Commit the in-memory mutation only now that persistence succeeded.
-        *self.queue.lock().expect("lock") = next_queue;
-
-        // 4. Wake any waiter (safe to do after commit).
-        if let Some(waker) = self.waker.lock().expect("lock").take() {
-            waker.wake();
-        }
-        Ok(())
-    }
-
-    pub(crate) fn next_event(&self) -> Option<Event> {
-        let locked_queue = self.queue.lock().expect("lock");
-        locked_queue.front().cloned()
-    }
-
-    pub(crate) async fn next_event_async(&self) -> Event {
-        EventFuture {
-            event_queue: Arc::clone(&self.queue),
-            waker: Arc::clone(&self.waker),
-        }
-        .await
-    }
-
-    pub(crate) async fn event_handled(&self) -> Result<(), Error> {
-        let _guard = self.operation_lock.lock().await;
-
-        // 1. Compute the next state without mutating live memory yet.
-        let next_queue = {
-            let locked_queue = self.queue.lock().expect("lock");
-            let mut next = locked_queue.clone();
-            next.pop_front();
-            next
-        };
-        let data = EventQueueSerWrapper(&next_queue).encode();
-
-        // 2. Persist the *computed* snapshot BEFORE mutating memory. On failure the front
-        //    event stays put in memory, so a user retry drops only that same front event
-        //    (no silent skip of a different event).
-        self.persist_queue(data).await?;
-
-        // 3. Commit the in-memory mutation only now that persistence succeeded.
-        *self.queue.lock().expect("lock") = next_queue;
-
-        // 4. Wake any waiter (safe to do after commit).
-        if let Some(waker) = self.waker.lock().expect("lock").take() {
-            waker.wake();
-        }
-        Ok(())
-    }
-
-    async fn persist_queue(&self, encoded_queue: Vec<u8>) -> Result<(), Error> {
-        KVStore::write(
-            &*self.kv_store,
-            EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_KEY,
-            encoded_queue,
-        )
-        .await
-        .map_err(|e| {
-            log_error!(
-                self.logger,
-                "Write for key {}/{}/{} failed due to: {}",
-                EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-                EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-                EVENT_QUEUE_PERSISTENCE_KEY,
-                e
-            );
-            Error::PersistenceFailed
-        })?;
-        Ok(())
-    }
-}
-
-impl<L: Deref> ReadableArgs<(Arc<DynStore>, L)> for EventQueue<L>
-where
-    L::Target: LdkLogger,
-{
-    #[inline]
-    fn read<R: lightning::io::Read>(
-        reader: &mut R,
-        args: (Arc<DynStore>, L),
-    ) -> Result<Self, lightning::ln::msgs::DecodeError> {
-        let (kv_store, logger) = args;
-        let read_queue: EventQueueDeserWrapper = Readable::read(reader)?;
-        let queue = Arc::new(Mutex::new(read_queue.0));
-        let waker = Arc::new(Mutex::new(None));
-        Ok(Self {
-            queue,
-            operation_lock: tokio::sync::Mutex::new(()),
-            published_in_process_claims: Mutex::new(HashSet::new()),
-            waker,
-            kv_store,
-            logger,
-        })
-    }
-}
-
 struct EventQueueDeserWrapper(VecDeque<Event>);
 
 impl Readable for EventQueueDeserWrapper {
@@ -1229,8 +976,10 @@ impl Readable for EventQueueDeserWrapper {
     }
 }
 
+#[cfg(test)]
 struct EventQueueSerWrapper<'a>(&'a VecDeque<Event>);
 
+#[cfg(test)]
 impl Writeable for EventQueueSerWrapper<'_> {
     fn write<W: Writer>(&self, writer: &mut W) -> Result<(), lightning::io::Error> {
         CollectionLength(self.0.len() as u64).write(writer)?;
@@ -1238,27 +987,6 @@ impl Writeable for EventQueueSerWrapper<'_> {
             e.write(writer)?;
         }
         Ok(())
-    }
-}
-
-struct EventFuture {
-    event_queue: Arc<Mutex<VecDeque<Event>>>,
-    waker: Arc<Mutex<Option<Waker>>>,
-}
-
-impl Future for EventFuture {
-    type Output = Event;
-
-    fn poll(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        if let Some(event) = self.event_queue.lock().expect("lock").front() {
-            Poll::Ready(event.clone())
-        } else {
-            *self.waker.lock().expect("lock") = Some(cx.waker().clone());
-            Poll::Pending
-        }
     }
 }
 
@@ -4987,16 +4715,12 @@ fn direct_outpoints(outputs: &[SpendableOutputDescriptor]) -> Vec<(Txid, u32)> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::{HashMap, VecDeque};
-    use std::pin::Pin;
     use std::str::FromStr;
-    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use lightning::ln::outbound_payment::RecipientOnionFields;
-    use lightning::util::persist::{
-        MigratableKVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
-    };
+    use lightning::util::persist::KVStore;
     use lightning::util::test_utils::TestLogger;
     use lightning_types::payment::PaymentSecret;
 
@@ -5005,7 +4729,6 @@ pub(crate) mod tests {
     use crate::entropy::NodeEntropy;
     use crate::io::test_utils::InMemoryStore;
     use crate::payment::store::LSPS2Parameters;
-    use crate::types::DynStoreWrapper;
 
     fn htlc_locator(channel_byte: u8) -> HTLCLocator {
         HTLCLocator {
@@ -5250,8 +4973,10 @@ pub(crate) mod tests {
 
     pub(crate) struct RecordingEventSink {
         pub(crate) events: Mutex<VecDeque<Event>>,
+        pub(crate) released_commits: Arc<Mutex<Vec<Event>>>,
         pub(crate) splice_watch_wakeups: std::sync::atomic::AtomicUsize,
         pub(crate) fail_transient: std::sync::atomic::AtomicBool,
+        pub(crate) fail_transient_after_record: std::sync::atomic::AtomicBool,
         pub(crate) fail_permanent: std::sync::atomic::AtomicBool,
         pub(crate) on_event_gate:
             Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -5261,8 +4986,10 @@ pub(crate) mod tests {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 events: Mutex::new(VecDeque::new()),
+                released_commits: Arc::new(Mutex::new(Vec::new())),
                 splice_watch_wakeups: std::sync::atomic::AtomicUsize::new(0),
                 fail_transient: std::sync::atomic::AtomicBool::new(false),
+                fail_transient_after_record: std::sync::atomic::AtomicBool::new(false),
                 fail_permanent: std::sync::atomic::AtomicBool::new(false),
                 on_event_gate: Mutex::new(None),
             })
@@ -5280,6 +5007,18 @@ pub(crate) mod tests {
 
         pub(crate) fn next_event(&self) -> Option<Event> {
             self.events.lock().expect("lock").pop_front()
+        }
+
+        pub(crate) fn drain_events(&self) -> Vec<Event> {
+            self.events.lock().expect("lock").drain(..).collect()
+        }
+
+        pub(crate) fn drain_released_commits(&self) -> Vec<Event> {
+            self.released_commits
+                .lock()
+                .expect("lock")
+                .drain(..)
+                .collect()
         }
 
         pub(crate) fn take_splice_watch_wakeups(&self) -> usize {
@@ -5314,62 +5053,19 @@ pub(crate) mod tests {
                     return Err(EventSinkError::Permanent("injected permanent".into()));
                 }
                 self.events.lock().expect("lock").push_back(event.clone());
-                Ok(EventCommit::empty())
-            })
-        }
-
-        fn on_splice_watch_changed(&self) {
-            self.splice_watch_wakeups
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    /// Test-only bridge forwarding `EventSink::on_event` into `Node`'s legacy `EventQueue`
-    /// while `EventQueue` remains in the crate for legacy unit tests.
-    pub(crate) struct EventQueueBridgeSink {
-        queue: Arc<EventQueue<Arc<Logger>>>,
-        splice_watch_wakeups: std::sync::atomic::AtomicUsize,
-    }
-
-    impl EventQueueBridgeSink {
-        pub(crate) fn new(queue: Arc<EventQueue<Arc<Logger>>>) -> Arc<Self> {
-            Arc::new(Self {
-                queue,
-                splice_watch_wakeups: std::sync::atomic::AtomicUsize::new(0),
-            })
-        }
-    }
-
-    impl EventSink for EventQueueBridgeSink {
-        fn on_event<'a>(
-            &'a self,
-            event: &'a Event,
-            _delivery: EventDelivery,
-        ) -> Pin<Box<dyn Future<Output = Result<EventCommit, EventSinkError>> + Send + 'a>>
-        {
-            Box::pin(async move {
-                let res = match event {
-                    Event::PaymentReceived {
-                        payment_id,
-                        claim_id,
-                        ..
-                    } => self
-                        .queue
-                        .add_event_then(event.clone(), claim_id.unwrap_or(*payment_id), || async {
-                            Ok::<(), Error>(())
-                        })
-                        .await
-                        .map_err(|e| format!("{e:?}")),
-                    _ => self
-                        .queue
-                        .add_event(event.clone())
-                        .await
-                        .map_err(|e| e.to_string()),
-                };
-                match res {
-                    Ok(()) => Ok(EventCommit::empty()),
-                    Err(msg) => Err(EventSinkError::Transient(msg)),
+                if self
+                    .fail_transient_after_record
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(EventSinkError::Transient(
+                        "injected transient after record".into(),
+                    ));
                 }
+                let released_commits = Arc::clone(&self.released_commits);
+                let committed = event.clone();
+                Ok(EventCommit::new(move || {
+                    released_commits.lock().expect("lock").push(committed);
+                }))
             })
         }
 
@@ -5379,17 +5075,27 @@ pub(crate) mod tests {
         }
     }
 
-    fn test_node_and_event_handler() -> (crate::Node, EventHandler<Arc<Logger>>) {
+    fn test_node_and_event_handler_with_sink() -> (
+        crate::Node,
+        EventHandler<Arc<Logger>>,
+        Arc<RecordingEventSink>,
+    ) {
         let mut builder = NodeBuilder::from_config(Config::default());
         builder.set_log_facade_logger();
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
         let node = builder
             .build_with_store(entropy, InMemoryStore::new())
             .unwrap();
-        node.set_event_sink(EventQueueBridgeSink::new(Arc::clone(&node.event_queue)))
+        let sink = RecordingEventSink::new();
+        node.set_event_sink(Arc::clone(&sink) as Arc<dyn EventSink>)
             .unwrap();
 
         let event_handler = event_handler_for(&node);
+        (node, event_handler, sink)
+    }
+
+    fn test_node_and_event_handler() -> (crate::Node, EventHandler<Arc<Logger>>) {
+        let (node, event_handler, _) = test_node_and_event_handler_with_sink();
         (node, event_handler)
     }
 
@@ -5406,7 +5112,7 @@ pub(crate) mod tests {
         }
         .encode();
 
-        let (node, event_handler) = test_node_and_event_handler();
+        let (node, event_handler, sink) = test_node_and_event_handler_with_sink();
 
         // Each payment awaits a manual claim, so that one passing the fee check is surfaced as
         // claimable without `ChannelManager` having to know its HTLCs.
@@ -5480,10 +5186,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .unwrap()
                     .status;
-                let queued_event = node.event_queue.next_event();
-                if queued_event.is_some() {
-                    node.event_queue.event_handled().await.unwrap();
-                }
+                let queued_event = sink.next_event();
                 (status, queued_event)
             });
 
@@ -5519,44 +5222,6 @@ pub(crate) mod tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn event_queue_persistence() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(Arc::clone(&store), Arc::clone(&logger)));
-        assert_eq!(event_queue.next_event(), None);
-
-        let expected_event = Event::ChannelReady {
-            channel_id: ChannelId([23u8; 32]),
-            user_channel_id: UserChannelId(2323),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-        event_queue.add_event(expected_event.clone()).await.unwrap();
-
-        // Check we get the expected event and that it is returned until we mark it handled.
-        for _ in 0..5 {
-            assert_eq!(event_queue.next_event_async().await, expected_event);
-            assert_eq!(event_queue.next_event(), Some(expected_event.clone()));
-        }
-
-        // Check we can read back what we persisted.
-        let persisted_bytes = KVStore::read(
-            &*store,
-            EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_KEY,
-        )
-        .await
-        .unwrap();
-        let deser_event_queue =
-            EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
-        assert_eq!(deser_event_queue.next_event_async().await, expected_event);
-
-        event_queue.event_handled().await.unwrap();
-        assert_eq!(event_queue.next_event(), None);
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5618,8 +5283,6 @@ pub(crate) mod tests {
 
     #[test]
     fn event_queue_reads_legacy_channel_closed_with_counterparty() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
         let counterparty_node_id = PublicKey::from_str(
             "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
         )
@@ -5634,25 +5297,22 @@ pub(crate) mod tests {
         };
         let persisted_bytes = encode_legacy_event_queue(legacy_event);
 
-        let event_queue =
-            EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+        let events = decode_legacy_event_queue(&persisted_bytes).unwrap();
         assert_eq!(
-            event_queue.next_event(),
-            Some(Event::ChannelClosed {
+            events,
+            vec![Event::ChannelClosed {
                 channel_id,
                 user_channel_id,
                 counterparty_node_id,
                 reason: None,
                 last_local_balance_msat: None,
                 channel_funding_txo: None,
-            })
+            }]
         );
     }
 
     #[test]
     fn event_queue_rejects_legacy_channel_closed_without_counterparty() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
         let legacy_event = LegacyEvent::ChannelClosed {
             channel_id: ChannelId([42u8; 32]),
             user_channel_id: UserChannelId(4242),
@@ -5661,14 +5321,12 @@ pub(crate) mod tests {
         };
         let persisted_bytes = encode_legacy_event_queue(legacy_event);
 
-        let res = EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger));
+        let res = decode_legacy_event_queue(&persisted_bytes);
         assert!(res.is_err());
     }
 
     #[test]
     fn event_queue_reads_legacy_splice_negotiation_failed() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
         let counterparty_node_id = PublicKey::from_str(
             "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
         )
@@ -5682,27 +5340,22 @@ pub(crate) mod tests {
         };
         let persisted_bytes = encode_legacy_event_queue(legacy_event);
 
-        let event_queue =
-            EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+        let events = decode_legacy_event_queue(&persisted_bytes).unwrap();
         assert_eq!(
-            event_queue.next_event(),
-            Some(Event::SpliceNegotiationFailed {
+            events,
+            vec![Event::SpliceNegotiationFailed {
                 channel_id,
                 user_channel_id,
                 counterparty_node_id,
                 reason: None,
                 parameters: None,
                 user_splice_id: None,
-            })
+            }]
         );
     }
 
-    #[tokio::test]
-    async fn splice_negotiated_round_trips_user_splice_id() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(Arc::clone(&store), Arc::clone(&logger)));
-
+    #[test]
+    fn splice_negotiated_round_trips_user_splice_id() {
         let expected_event = Event::SpliceNegotiated {
             channel_id: ChannelId([42u8; 32]),
             user_channel_id: UserChannelId(4242),
@@ -5719,27 +5372,16 @@ pub(crate) mod tests {
             },
             user_splice_id: Some(UserSpliceId(7)),
         };
-        event_queue.add_event(expected_event.clone()).await.unwrap();
-
-        let persisted_bytes = KVStore::read(
-            &*store,
-            EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_KEY,
-        )
-        .await
-        .unwrap();
-        let deser_event_queue =
-            EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
-        assert_eq!(deser_event_queue.next_event(), Some(expected_event));
+        let queue = VecDeque::from([expected_event.clone()]);
+        let persisted_bytes = EventQueueSerWrapper(&queue).encode();
+        assert_eq!(
+            decode_legacy_event_queue(&persisted_bytes).unwrap(),
+            vec![expected_event]
+        );
     }
 
-    #[tokio::test]
-    async fn splice_negotiation_failed_round_trips_reason_and_parameters() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(Arc::clone(&store), Arc::clone(&logger)));
-
+    #[test]
+    fn splice_negotiation_failed_round_trips_reason_and_parameters() {
         let expected_event = Event::SpliceNegotiationFailed {
             channel_id: ChannelId([42u8; 32]),
             user_channel_id: UserChannelId(4242),
@@ -5758,29 +5400,19 @@ pub(crate) mod tests {
             }),
             user_splice_id: Some(UserSpliceId(7)),
         };
-        event_queue.add_event(expected_event.clone()).await.unwrap();
-
-        let persisted_bytes = KVStore::read(
-            &*store,
-            EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_KEY,
-        )
-        .await
-        .unwrap();
-        let deser_event_queue =
-            EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
-        assert_eq!(deser_event_queue.next_event(), Some(expected_event));
+        let queue = VecDeque::from([expected_event.clone()]);
+        let persisted_bytes = EventQueueSerWrapper(&queue).encode();
+        assert_eq!(
+            decode_legacy_event_queue(&persisted_bytes).unwrap(),
+            vec![expected_event]
+        );
     }
 
-    #[tokio::test]
-    async fn splice_discarded_round_trips_all_reasons_and_optional_fields() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = EventQueue::new(Arc::clone(&store), Arc::clone(&logger));
+    #[test]
+    fn splice_discarded_round_trips_all_reasons_and_optional_fields() {
         let channel_id = ChannelId([9u8; 32]);
         let txid = bitcoin::hashes::Hash::from_byte_array([0x42; 32]);
-        let events = [
+        let events = vec![
             Event::SpliceDiscarded {
                 channel_id,
                 txid: Some(txid),
@@ -5806,25 +5438,9 @@ pub(crate) mod tests {
                 user_splice_id: Some(UserSpliceId(3)),
             },
         ];
-        for event in &events {
-            event_queue.add_event(event.clone()).await.unwrap();
-        }
-
-        let persisted_bytes = KVStore::read(
-            &*store,
-            EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_KEY,
-        )
-        .await
-        .unwrap();
-        let deser_event_queue =
-            EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
-        for expected in events {
-            assert_eq!(deser_event_queue.next_event(), Some(expected));
-            deser_event_queue.event_handled().await.unwrap();
-        }
-        assert_eq!(deser_event_queue.next_event(), None);
+        let queue: VecDeque<Event> = events.iter().cloned().collect();
+        let persisted_bytes = EventQueueSerWrapper(&queue).encode();
+        assert_eq!(decode_legacy_event_queue(&persisted_bytes).unwrap(), events);
     }
 
     #[test]
@@ -5868,8 +5484,6 @@ pub(crate) mod tests {
 
     #[test]
     fn event_queue_defaults_legacy_missing_forwarded_amount() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
         let prev_htlcs = vec![HTLCLocator {
             channel_id: ChannelId([1; 32]),
             amount_msat: None,
@@ -5900,10 +5514,9 @@ pub(crate) mod tests {
         };
         let persisted_bytes = encode_legacy_event_queue(legacy_event);
 
-        let event_queue =
-            EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+        let events = decode_legacy_event_queue(&persisted_bytes).unwrap();
         assert_eq!(
-            event_queue.next_event().unwrap().encode(),
+            events[0].encode(),
             expected_event.encode(),
             "legacy forwarded amount should normalize to zero"
         );
@@ -5911,8 +5524,6 @@ pub(crate) mod tests {
 
     #[test]
     fn event_queue_reads_legacy_multi_htlc_forward() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
         let prev_htlcs = vec![htlc_locator(1), htlc_locator(2)];
         let next_htlcs = vec![htlc_locator(3)];
         let legacy_event = LegacyEvent::PaymentForwarded {
@@ -5925,18 +5536,17 @@ pub(crate) mod tests {
         };
         let persisted_bytes = encode_legacy_event_queue(legacy_event);
 
-        let event_queue =
-            EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+        let events = decode_legacy_event_queue(&persisted_bytes).unwrap();
         assert_eq!(
-            event_queue.next_event(),
-            Some(Event::PaymentForwarded {
+            events,
+            vec![Event::PaymentForwarded {
                 prev_htlcs,
                 next_htlcs,
                 total_fee_earned_msat: Some(200),
                 skimmed_fee_msat: None,
                 claim_from_onchain_tx: false,
                 outbound_amount_forwarded_msat: 800,
-            })
+            }]
         );
     }
 
@@ -5952,578 +5562,6 @@ pub(crate) mod tests {
         };
 
         assert_eq!(Event::read(&mut &event.encode()[..]).unwrap(), event);
-    }
-
-    /// A `KVStore` wrapper used by the failure-path tests. It delegates to an
-    /// `InMemoryStore` for the actual storage, but can be configured to fail the next
-    /// `N` writes with an `io::Error`. This lets us deterministically exercise the
-    /// "persist fails" branches of `add_event` / `event_handled` without touching real
-    /// IO.
-    struct FaultingStore {
-        /// Wrapped store, held behind an `Arc` so we can move a clone into the boxed future
-        /// that is only constructed after the fail decision is made.
-        inner: Arc<InMemoryStore>,
-        /// Number of writes that should still fail before the next success.
-        fail_writes: Arc<Mutex<usize>>,
-        /// Every successfully-applied write payload, captured in application order.
-        applied_writes: Arc<Mutex<Vec<Vec<u8>>>>,
-        /// When set, the next write signals `started` and applies only after `release`.
-        gate: Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
-    }
-
-    impl FaultingStore {
-        fn new() -> Self {
-            Self {
-                inner: Arc::new(InMemoryStore::new()),
-                fail_writes: Arc::new(Mutex::new(0)),
-                applied_writes: Arc::new(Mutex::new(Vec::new())),
-                gate: Arc::new(Mutex::new(None)),
-            }
-        }
-
-        /// Hold the next write pending: returns (started, release).
-        fn gate_next_write(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
-            let started = Arc::new(tokio::sync::Notify::new());
-            let release = Arc::new(tokio::sync::Notify::new());
-            *self.gate.lock().unwrap() = Some((Arc::clone(&started), Arc::clone(&release)));
-            (started, release)
-        }
-
-        /// Cause the next `n` writes to fail before succeeding.
-        fn fail_next_writes(&self, n: usize) {
-            *self.fail_writes.lock().unwrap() = n;
-        }
-    }
-
-    impl KVStore for FaultingStore {
-        fn read(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-            key: &str,
-        ) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send {
-            let fut = KVStore::read(&*self.inner, primary_namespace, secondary_namespace, key);
-            async move { fut.await }
-        }
-
-        fn write(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-            key: &str,
-            buf: Vec<u8>,
-        ) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
-            // Delegate to `write_async` so the eager-vs-lazy `write` application behavior of the
-            // inner store does not mask our fault injection. `write_async` applies the inner write
-            // only after the (synchronous) fail decision, which is exactly how the built-in stores
-            // allocate their write version at the top of `write()` before any async work.
-            crate::types::DynStoreTrait::write_async(
-                self,
-                primary_namespace,
-                secondary_namespace,
-                key,
-                buf,
-            )
-        }
-
-        fn remove(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-            key: &str,
-            lazy: bool,
-        ) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
-            let fut = KVStore::remove(
-                &*self.inner,
-                primary_namespace,
-                secondary_namespace,
-                key,
-                lazy,
-            );
-            async move { fut.await }
-        }
-
-        fn list(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-        ) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send
-        {
-            let fut = KVStore::list(&*self.inner, primary_namespace, secondary_namespace);
-            async move { fut.await }
-        }
-    }
-
-    impl PaginatedKVStore for FaultingStore {
-        fn list_paginated(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-            page_token: Option<PageToken>,
-        ) -> impl Future<Output = Result<PaginatedListResponse, lightning::io::Error>> + 'static + Send
-        {
-            let fut = PaginatedKVStore::list_paginated(
-                &*self.inner,
-                primary_namespace,
-                secondary_namespace,
-                page_token,
-            );
-            async move { fut.await }
-        }
-    }
-
-    impl MigratableKVStore for FaultingStore {
-        fn list_all_keys(
-            &self,
-        ) -> impl Future<Output = Result<Vec<(String, String, String)>, lightning::io::Error>>
-               + 'static
-               + Send {
-            let fut = MigratableKVStore::list_all_keys(&*self.inner);
-            async move { fut.await }
-        }
-    }
-
-    // Allow `FaultingStore` to be used directly as an `Arc<DynStore>` (the type the
-    // `EventQueue` is constructed with) by bridging it to the object-safe `DynStoreTrait`.
-    impl crate::types::DynStoreTrait for FaultingStore {
-        fn read_async(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-            key: &str,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static>>
-        {
-            Box::pin(KVStore::read(
-                &*self.inner,
-                primary_namespace,
-                secondary_namespace,
-                key,
-            ))
-        }
-
-        fn write_async(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-            key: &str,
-            buf: Vec<u8>,
-        ) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send + 'static>>
-        {
-            // Decide synchronously whether this write should fail, mirroring how the built-in
-            // stores allocate their write version at the top of `write()` before any async work.
-            let should_fail = {
-                let mut pending = self.fail_writes.lock().unwrap();
-                if *pending > 0 {
-                    *pending -= 1;
-                    true
-                } else {
-                    false
-                }
-            };
-            let applied_writes = Arc::clone(&self.applied_writes);
-            let gate = self.gate.lock().unwrap().take();
-            // Owned copies so the boxed future is `'static`. Crucially, we defer the inner
-            // `write` call until *inside* the async block, after the fail decision: `InMemoryStore`
-            // applies its effect synchronously at `write()` call time, so an eager call would
-            // apply the bytes even on a fault-injected failure. Deferring keeps the failure
-            // honest — a failing write never touches the inner store.
-            let inner = Arc::clone(&self.inner);
-            let primary_namespace = primary_namespace.to_string();
-            let secondary_namespace = secondary_namespace.to_string();
-            let key = key.to_string();
-            Box::pin(async move {
-                if should_fail {
-                    return Err(lightning::io::Error::new(
-                        lightning::io::ErrorKind::Other,
-                        "injected write failure",
-                    ));
-                }
-                if let Some((started, release)) = gate {
-                    started.notify_one();
-                    release.notified().await;
-                }
-                let res = KVStore::write(
-                    &*inner,
-                    &primary_namespace,
-                    &secondary_namespace,
-                    &key,
-                    buf.clone(),
-                )
-                .await;
-                if res.is_ok() {
-                    applied_writes.lock().unwrap().push(buf);
-                }
-                res
-            })
-        }
-
-        fn remove_async(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-            key: &str,
-            lazy: bool,
-        ) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send + 'static>>
-        {
-            Box::pin(KVStore::remove(
-                &*self.inner,
-                primary_namespace,
-                secondary_namespace,
-                key,
-                lazy,
-            ))
-        }
-
-        fn list_async(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, lightning::io::Error>> + Send + 'static>>
-        {
-            Box::pin(KVStore::list(
-                &*self.inner,
-                primary_namespace,
-                secondary_namespace,
-            ))
-        }
-
-        fn list_paginated_async(
-            &self,
-            primary_namespace: &str,
-            secondary_namespace: &str,
-            page_token: Option<PageToken>,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<PaginatedListResponse, lightning::io::Error>>
-                    + Send
-                    + 'static,
-            >,
-        > {
-            Box::pin(PaginatedKVStore::list_paginated(
-                &*self.inner,
-                primary_namespace,
-                secondary_namespace,
-                page_token,
-            ))
-        }
-    }
-
-    fn decode_event_queue(bytes: &[u8]) -> VecDeque<Event> {
-        use lightning::util::ser::Readable;
-        EventQueueDeserWrapper::read(&mut &bytes[..]).unwrap().0
-    }
-
-    async fn persisted_event_queue(store: &FaultingStore) -> VecDeque<Event> {
-        let bytes = lightning::util::persist::KVStore::read(
-            store,
-            EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_KEY,
-        )
-        .await
-        .unwrap();
-        decode_event_queue(&bytes)
-    }
-
-    /// Regression for failure mode 1: a failed enqueue must not leave the event in
-    /// memory, so the LDK `ReplayEvent` retry enqueues exactly one copy.
-    #[tokio::test]
-    async fn event_queue_failed_enqueue_no_duplicate_on_replay() {
-        let store = Arc::new(FaultingStore::new());
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(
-            Arc::clone(&store) as Arc<DynStore>,
-            Arc::clone(&logger),
-        ));
-
-        let event = Event::ChannelReady {
-            channel_id: ChannelId([23u8; 32]),
-            user_channel_id: UserChannelId(2323),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-
-        // First write fails: add_event must return Err and keep the queue empty in memory.
-        store.fail_next_writes(1);
-        assert!(event_queue.add_event(event.clone()).await.is_err());
-        assert_eq!(
-            event_queue.next_event(),
-            None,
-            "event must not be in memory on failed enqueue"
-        );
-
-        // Simulating the LDK ReplayEvent path: a retry enqueue that now succeeds.
-        event_queue.add_event(event.clone()).await.unwrap();
-
-        // Exactly one copy persisted and in memory.
-        let persisted = persisted_event_queue(&store).await;
-        assert_eq!(persisted.len(), 1, "no duplicate persisted after replay");
-        assert_eq!(event_queue.next_event(), Some(event.clone()));
-        assert_eq!(event_queue.next_event_async().await, event);
-    }
-
-    /// Regression for failure mode 2: a failed ack must keep the front event in memory
-    /// (not silently drop it / skip to the next event).
-    #[tokio::test]
-    async fn event_queue_failed_ack_keeps_front_event() {
-        let store = Arc::new(FaultingStore::new());
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(
-            Arc::clone(&store) as Arc<DynStore>,
-            Arc::clone(&logger),
-        ));
-
-        let a = Event::ChannelReady {
-            channel_id: ChannelId([1u8; 32]),
-            user_channel_id: UserChannelId(1),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-        let b = Event::ChannelReady {
-            channel_id: ChannelId([2u8; 32]),
-            user_channel_id: UserChannelId(2),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-
-        event_queue.add_event(a.clone()).await.unwrap();
-        event_queue.add_event(b.clone()).await.unwrap();
-        assert_eq!(event_queue.next_event(), Some(a.clone()));
-
-        // First ack write fails: front event must remain A in memory and persisted.
-        store.fail_next_writes(1);
-        assert!(event_queue.event_handled().await.is_err());
-        assert_eq!(
-            event_queue.next_event(),
-            Some(a.clone()),
-            "front event must survive failed ack"
-        );
-        let persisted = persisted_event_queue(&store).await;
-        assert_eq!(persisted.len(), 2);
-        assert_eq!(persisted.front(), Some(&a));
-
-        // Retry ack succeeds: now the front is B and persisted is [B].
-        event_queue.event_handled().await.unwrap();
-        assert_eq!(event_queue.next_event(), Some(b.clone()));
-        let persisted = persisted_event_queue(&store).await;
-        assert_eq!(persisted.len(), 1);
-        assert_eq!(persisted.front(), Some(&b));
-    }
-
-    /// Stress the `operation_lock`'s mutual exclusion under concurrent load: 200 tasks race
-    /// to add-then-ack an event, and because every enqueue/ack is fully serialized behind
-    /// the lock (snapshot compute -> persist -> in-memory commit), no update is lost and the
-    /// persisted snapshot always ends up equal to the in-memory queue. This exercises the
-    /// lock itself under contention (no panics, no gaps, no duplicates); the failure-mode-3/4
-    /// ordering property is closed structurally by this same serialization.
-    #[tokio::test]
-    async fn event_queue_concurrent_enqueue_and_ack_ordered() {
-        let store = Arc::new(FaultingStore::new());
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(
-            Arc::clone(&store) as Arc<DynStore>,
-            Arc::clone(&logger),
-        ));
-
-        const N: u16 = 200;
-        let mut tasks = Vec::new();
-        for i in 0..N {
-            let eq = Arc::clone(&event_queue);
-            tasks.push(tokio::spawn(async move {
-                let event = Event::ChannelReady {
-                    channel_id: ChannelId([(i & 0xff) as u8; 32]),
-                    user_channel_id: UserChannelId(i as u128),
-                    counterparty_node_id: None,
-                    funding_txo: None,
-                };
-                eq.add_event(event).await.unwrap();
-                // Immediately ack the just-added event. Because the operation is serialized
-                // end-to-end, the in-memory queue and the persisted snapshot stay consistent.
-                let _ = eq.next_event();
-                eq.event_handled().await.unwrap();
-            }));
-        }
-        for t in tasks {
-            t.await.unwrap();
-        }
-
-        // The queue should be empty and the persisted snapshot should too (every enqueue was
-        // acked exactly once). No event was duplicated or skipped.
-        assert_eq!(event_queue.next_event(), None);
-        let persisted = persisted_event_queue(&store).await;
-        assert_eq!(
-            persisted.len(),
-            0,
-            "persisted snapshot must match in-memory queue"
-        );
-
-        // Applied writes must form a consistent sequence: each persisted snapshot's length
-        // tracks the net enqueue/ack count, so the final applied write is the empty queue.
-        let applied = store.applied_writes.lock().unwrap();
-        let last = applied.last().expect("at least one write applied");
-        assert_eq!(decode_event_queue(last).len(), 0);
-    }
-
-    /// Regression for failure mode 4 (restart resurrection): when the in-memory and
-    /// persisted states diverge only via transient write failures, reading the persisted
-    /// bytes back must restore exactly the last successfully committed state — no
-    /// resurrected already-acked events and no missing newer events.
-    #[tokio::test]
-    async fn event_queue_restart_resurrection() {
-        let store = Arc::new(FaultingStore::new());
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(
-            Arc::clone(&store) as Arc<DynStore>,
-            Arc::clone(&logger),
-        ));
-
-        let a = Event::ChannelReady {
-            channel_id: ChannelId([1u8; 32]),
-            user_channel_id: UserChannelId(1),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-        let b = Event::ChannelReady {
-            channel_id: ChannelId([2u8; 32]),
-            user_channel_id: UserChannelId(2),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-
-        event_queue.add_event(a.clone()).await.unwrap();
-        event_queue.add_event(b.clone()).await.unwrap();
-
-        // Ack `a`, but force that ack's write to fail: in-memory + persisted both keep [a, b].
-        store.fail_next_writes(1);
-        assert!(event_queue.event_handled().await.is_err());
-
-        // Now read back from the persisted bytes (simulating a restart).
-        let persisted_bytes = lightning::util::persist::KVStore::read(
-            &*store,
-            EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-            EVENT_QUEUE_PERSISTENCE_KEY,
-        )
-        .await
-        .unwrap();
-        let restored = EventQueue::read(
-            &mut &persisted_bytes[..],
-            (Arc::clone(&store) as Arc<DynStore>, Arc::clone(&logger)),
-        )
-        .unwrap();
-
-        // The persisted state never dropped `a`, so it is correctly restored as the front.
-        assert_eq!(restored.next_event(), Some(a.clone()));
-        assert_eq!(restored.next_event_async().await, a);
-    }
-
-    /// An older snapshot's write completing after a newer one's must not win: enqueue `b`
-    /// with its write held pending, ack `a` meanwhile, then let `b`'s write land.
-    #[tokio::test]
-    async fn event_queue_stale_write_does_not_overwrite_newer() {
-        let store = Arc::new(FaultingStore::new());
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(
-            Arc::clone(&store) as Arc<DynStore>,
-            Arc::clone(&logger),
-        ));
-        let a = Event::ChannelReady {
-            channel_id: ChannelId([1u8; 32]),
-            user_channel_id: UserChannelId(1),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-        let b = Event::ChannelReady {
-            channel_id: ChannelId([2u8; 32]),
-            user_channel_id: UserChannelId(2),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-        event_queue.add_event(a.clone()).await.unwrap();
-
-        let (started, release) = store.gate_next_write();
-        let eq = Arc::clone(&event_queue);
-        let add_b = tokio::spawn(async move { eq.add_event(b).await });
-        started.notified().await;
-
-        let eq = Arc::clone(&event_queue);
-        let ack_a = tokio::spawn(async move { eq.event_handled().await });
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        release.notify_one();
-        add_b.await.unwrap().unwrap();
-        ack_a.await.unwrap().unwrap();
-
-        let persisted = persisted_event_queue(&store).await;
-        assert_eq!(persisted.len(), 1, "persisted {:?}", persisted);
-        assert_eq!(event_queue.next_event(), persisted.front().cloned());
-    }
-
-    #[tokio::test]
-    async fn event_queue_concurrency() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let logger = Arc::new(TestLogger::new());
-        let event_queue = Arc::new(EventQueue::new(Arc::clone(&store), Arc::clone(&logger)));
-        assert_eq!(event_queue.next_event(), None);
-
-        let expected_event = Event::ChannelReady {
-            channel_id: ChannelId([23u8; 32]),
-            user_channel_id: UserChannelId(2323),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-
-        // Check `next_event_async` won't return if the queue is empty and always rather timeout.
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                // Timeout
-            }
-            _ = event_queue.next_event_async() => {
-                panic!();
-            }
-        }
-
-        assert_eq!(event_queue.next_event(), None);
-        // Check we get the expected number of events when polling/enqueuing concurrently.
-        let enqueued_events = AtomicU16::new(0);
-        let received_events = AtomicU16::new(0);
-        let mut delayed_enqueue = false;
-
-        for _ in 0..25 {
-            event_queue.add_event(expected_event.clone()).await.unwrap();
-            enqueued_events.fetch_add(1, Ordering::SeqCst);
-        }
-
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(10)), if !delayed_enqueue => {
-                    event_queue.add_event(expected_event.clone()).await.unwrap();
-                    enqueued_events.fetch_add(1, Ordering::SeqCst);
-                    delayed_enqueue = true;
-                }
-                e = event_queue.next_event_async() => {
-                    assert_eq!(e, expected_event);
-                    event_queue.event_handled().await.unwrap();
-                    received_events.fetch_add(1, Ordering::SeqCst);
-
-                    event_queue.add_event(expected_event.clone()).await.unwrap();
-                    enqueued_events.fetch_add(1, Ordering::SeqCst);
-                }
-                e = event_queue.next_event_async() => {
-                    assert_eq!(e, expected_event);
-                    event_queue.event_handled().await.unwrap();
-                    received_events.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-
-            if delayed_enqueue
-                && received_events.load(Ordering::SeqCst) == enqueued_events.load(Ordering::SeqCst)
-            {
-                break;
-            }
-        }
-        assert_eq!(event_queue.next_event(), None);
     }
 
     /// A `StaticOutput` pays a script of this wallet's own, so the sweeper is told to leave it
@@ -6623,12 +5661,8 @@ pub(crate) mod tests {
         gates: Gates,
         fail_index_writes: Arc<std::sync::atomic::AtomicBool>,
         fail_index_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
-        pub(crate) fail_event_writes: Arc<std::sync::atomic::AtomicBool>,
-        pub(crate) fail_event_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
         fail_payment_writes: Arc<std::sync::atomic::AtomicBool>,
         fail_payment_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
-        pub(crate) event_write_barrier:
-            Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
         index_write_barrier:
             Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
         payment_write_barrier:
@@ -6658,13 +5692,10 @@ pub(crate) mod tests {
                 gates: Arc::new(Mutex::new(HashMap::new())),
                 fail_index_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_index_writes_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                fail_event_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                fail_event_writes_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_payment_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_payment_writes_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(
                     false,
                 )),
-                event_write_barrier: Arc::new(Mutex::new(None)),
                 index_write_barrier: Arc::new(Mutex::new(None)),
                 payment_write_barrier: Arc::new(Mutex::new(None)),
                 payment_write_error: Arc::new(Mutex::new(lightning::io::ErrorKind::Other)),
@@ -6755,9 +5786,6 @@ pub(crate) mod tests {
             self.fail_index_writes.store(false, Ordering::SeqCst);
             self.fail_index_writes_after_commit
                 .store(false, Ordering::SeqCst);
-            self.fail_event_writes.store(false, Ordering::SeqCst);
-            self.fail_event_writes_after_commit
-                .store(false, Ordering::SeqCst);
             self.fail_payment_writes.store(false, Ordering::SeqCst);
             self.fail_payment_writes_after_commit
                 .store(false, Ordering::SeqCst);
@@ -6815,21 +5843,16 @@ pub(crate) mod tests {
         ) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
             let is_index =
                 primary_namespace == crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE;
-            let is_events = primary_namespace == EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE
-                && secondary_namespace == EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE
-                && key == EVENT_QUEUE_PERSISTENCE_KEY;
             let is_payments =
                 primary_namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
             let is_tombstones = primary_namespace
                 == crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE;
 
             let fail_before = (is_index && self.fail_index_writes.load(Ordering::SeqCst))
-                || (is_events && self.fail_event_writes.load(Ordering::SeqCst))
                 || (is_payments && self.fail_payment_writes.load(Ordering::SeqCst))
                 || (is_tombstones && self.fail_tombstone_writes.load(Ordering::SeqCst));
             let fail_after = (is_index
                 && self.fail_index_writes_after_commit.load(Ordering::SeqCst))
-                || (is_events && self.fail_event_writes_after_commit.load(Ordering::SeqCst))
                 || (is_payments && self.fail_payment_writes_after_commit.load(Ordering::SeqCst))
                 || (is_tombstones
                     && self
@@ -6842,8 +5865,6 @@ pub(crate) mod tests {
                 gate
             } else if is_tombstones {
                 self.tombstone_write_barrier.lock().expect("lock").take()
-            } else if is_events {
-                self.event_write_barrier.lock().expect("lock").take()
             } else if is_index {
                 self.index_write_barrier.lock().expect("lock").take()
             } else if is_payments {
@@ -6964,7 +5985,18 @@ pub(crate) mod tests {
     fn node_and_event_handler_with_store(
         store: SharedBarrierTestStore,
     ) -> (crate::Node, EventHandler<Arc<Logger>>) {
-        node_and_event_handler_with_hooks(store, None, None)
+        let (node, handler, _) = node_and_event_handler_with_store_and_sink(store);
+        (node, handler)
+    }
+
+    fn node_and_event_handler_with_store_and_sink(
+        store: SharedBarrierTestStore,
+    ) -> (
+        crate::Node,
+        EventHandler<Arc<Logger>>,
+        Arc<RecordingEventSink>,
+    ) {
+        node_and_event_handler_with_hooks_and_sink(store, None, None)
     }
 
     fn node_and_event_handler_with_hooks(
@@ -6972,6 +6004,20 @@ pub(crate) mod tests {
         fail_stop_handler: Option<Box<dyn Fn(&crate::FailStop) + Send + Sync>>,
         log_writer: Option<Arc<dyn crate::logger::LogWriter>>,
     ) -> (crate::Node, EventHandler<Arc<Logger>>) {
+        let (node, handler, _) =
+            node_and_event_handler_with_hooks_and_sink(store, fail_stop_handler, log_writer);
+        (node, handler)
+    }
+
+    fn node_and_event_handler_with_hooks_and_sink(
+        store: SharedBarrierTestStore,
+        fail_stop_handler: Option<Box<dyn Fn(&crate::FailStop) + Send + Sync>>,
+        log_writer: Option<Arc<dyn crate::logger::LogWriter>>,
+    ) -> (
+        crate::Node,
+        EventHandler<Arc<Logger>>,
+        Arc<RecordingEventSink>,
+    ) {
         let mut config = Config::default();
         config.network = bitcoin::Network::Regtest;
         let mut builder = crate::Builder::from_config(config);
@@ -6988,10 +6034,11 @@ pub(crate) mod tests {
         }
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
         let node = builder.build_with_store(entropy, store).unwrap();
-        node.set_event_sink(EventQueueBridgeSink::new(Arc::clone(&node.event_queue)))
+        let sink = RecordingEventSink::new();
+        node.set_event_sink(Arc::clone(&sink) as Arc<dyn EventSink>)
             .unwrap();
         let event_handler = event_handler_for(&node);
-        (node, event_handler)
+        (node, event_handler, sink)
     }
 
     /// An event handler over `node`'s own stores, as the node's background processor uses.
@@ -7687,7 +6734,7 @@ pub(crate) mod tests {
         use lightning::chain::chaininterface::{ChannelFunding, FundingPurpose};
 
         let store = SharedBarrierTestStore::new();
-        let (node, event_handler) = node_and_event_handler_with_store(store);
+        let (node, event_handler, sink) = node_and_event_handler_with_store_and_sink(store);
         let channel_id = ChannelId([0x41; 32]);
         let counterparty_node_id = PublicKey::from_str(
             "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
@@ -7771,7 +6818,7 @@ pub(crate) mod tests {
             event_handler.handle_event(failure).await.unwrap();
         });
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::SpliceNegotiationFailed {
                 channel_id,
                 user_channel_id: UserChannelId(7),
@@ -7783,8 +6830,7 @@ pub(crate) mod tests {
                 user_splice_id: None,
             })
         );
-        node.event_handled().unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
         // FundingInfo::OutPoint and FundingInfo::Tx still emit SpliceDiscarded(Abandoned).
         let (_tx_outpoint, txid_outpoint) = record_round(0x22, 43);
@@ -7804,7 +6850,7 @@ pub(crate) mod tests {
                 .unwrap();
         });
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::SpliceDiscarded {
                 channel_id,
                 txid: Some(txid_outpoint),
@@ -7812,8 +6858,7 @@ pub(crate) mod tests {
                 user_splice_id: Some(UserSpliceId(43)),
             })
         );
-        node.event_handled().unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
         let (tx_full, txid_full) = record_round(0x33, 44);
         node.runtime.block_on(async {
@@ -7829,7 +6874,7 @@ pub(crate) mod tests {
                 .unwrap();
         });
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::SpliceDiscarded {
                 channel_id,
                 txid: Some(txid_full),
@@ -7837,15 +6882,14 @@ pub(crate) mod tests {
                 user_splice_id: Some(UserSpliceId(44)),
             })
         );
-        node.event_handled().unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
     }
 
     /// A failure that could not be handled was saved all the same, so it waits for no other write.
     #[test]
     fn a_splice_failure_is_held_back_once_however_often_its_handling_fails() {
         let store = SharedBarrierTestStore::new();
-        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+        let (node, event_handler, sink) = node_and_event_handler_with_store_and_sink(store);
         let failure = LdkEvent::SpliceNegotiationFailed {
             channel_id: ChannelId([1; 32]),
             user_channel_id: 7,
@@ -7857,25 +6901,24 @@ pub(crate) mod tests {
             node.runtime
                 .block_on(event_handler.handle_event(failure.clone()))
         };
-        store.fail_event_writes.store(true, Ordering::SeqCst);
+        sink.fail_transient.store(true, Ordering::SeqCst);
         assert!(handle().is_err(), "held back");
-        assert!(handle().is_err(), "the event queue cannot be written");
-        store.reset_faults();
-        assert_eq!(node.next_event(), None);
+        assert!(handle().is_err(), "the sink failed transiently");
+        sink.fail_transient.store(false, Ordering::SeqCst);
+        assert_eq!(sink.next_event(), None);
         handle().expect("held back again");
         assert!(matches!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::SpliceNegotiationFailed { .. })
         ));
-        node.event_handled().unwrap();
         assert!(handle().is_err(), "the next one waits for its own write");
     }
 
     /// LDK writes its channel manager between two offers of an event.
     #[test]
     fn each_splice_failure_is_handled_when_ldk_offers_it_again() {
-        let (node, event_handler) =
-            node_and_event_handler_with_store(SharedBarrierTestStore::new());
+        let (node, event_handler, sink) =
+            node_and_event_handler_with_store_and_sink(SharedBarrierTestStore::new());
         let failure = |byte: u8| LdkEvent::SpliceNegotiationFailed {
             channel_id: ChannelId([byte; 32]),
             user_channel_id: 7,
@@ -7891,14 +6934,11 @@ pub(crate) mod tests {
                     .runtime
                     .block_on(event_handler.handle_event(failure(byte)));
                 assert_eq!(handled.is_ok(), expected.is_some());
-                let reported = node.next_event().map(|event| match event {
+                let reported = sink.next_event().map(|event| match event {
                     Event::SpliceNegotiationFailed { channel_id, .. } => channel_id,
                     event => panic!("{event:?}"),
                 });
                 assert_eq!(reported, expected);
-                if reported.is_some() {
-                    node.event_handled().unwrap();
-                }
             }
         }
     }
@@ -8112,7 +7152,7 @@ pub(crate) mod tests {
         use lightning::offers::offer::OfferId;
 
         let store = SharedBarrierTestStore::new();
-        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+        let (node, event_handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
 
         let preimage = PaymentPreimage([0x91; 32]);
         let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
@@ -8141,7 +7181,7 @@ pub(crate) mod tests {
             .block_on(event_handler.handle_event(ev.clone()))
             .unwrap();
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id,
                 payment_hash: hash,
@@ -8155,12 +7195,11 @@ pub(crate) mod tests {
             node.payment(&payment_id).unwrap().unwrap().status,
             PaymentStatus::Succeeded
         );
-        node.event_handled().unwrap();
 
         node.runtime
             .block_on(event_handler.handle_event(ev.clone()))
             .unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
         let secp = Secp256k1::new();
         let payer_signing_pubkey =
@@ -8196,7 +7235,7 @@ pub(crate) mod tests {
             .block_on(event_handler.handle_event(b12_offer_ev.clone()))
             .unwrap();
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: b12_offer_id,
                 payment_hash: b12_offer_hash,
@@ -8206,11 +7245,10 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        node.event_handled().unwrap();
         node.runtime
             .block_on(event_handler.handle_event(b12_offer_ev.clone()))
             .unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
         let b12_refund_preimage = PaymentPreimage([0x98; 32]);
         let b12_refund_hash = PaymentHash(Sha256::hash(&b12_refund_preimage.0).to_byte_array());
@@ -8235,7 +7273,7 @@ pub(crate) mod tests {
             .block_on(event_handler.handle_event(b12_refund_ev.clone()))
             .unwrap();
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: b12_refund_id,
                 payment_hash: b12_refund_hash,
@@ -8245,11 +7283,10 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        node.event_handled().unwrap();
         node.runtime
             .block_on(event_handler.handle_event(b12_refund_ev.clone()))
             .unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
         let spont_preimage = PaymentPreimage([0x9b; 32]);
         let spont_hash = PaymentHash(Sha256::hash(&spont_preimage.0).to_byte_array());
@@ -8268,7 +7305,7 @@ pub(crate) mod tests {
             .block_on(event_handler.handle_event(spont_ev.clone()))
             .unwrap();
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: spont_id,
                 payment_hash: spont_hash,
@@ -8278,11 +7315,10 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        node.event_handled().unwrap();
         node.runtime
             .block_on(event_handler.handle_event(spont_ev.clone()))
             .unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
         // Keysend arriving on a legacy BOLT11 hash must not re-emit on restart.
         let keysend_preimage = PaymentPreimage([0x9d; 32]);
@@ -8318,7 +7354,7 @@ pub(crate) mod tests {
             .block_on(event_handler.handle_event(keysend_on_b11_ev.clone()))
             .unwrap();
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: legacy_b11_id,
                 payment_hash: keysend_hash,
@@ -8328,16 +7364,16 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        node.event_handled().unwrap();
 
-        let (restarted, restarted_handler) = node_and_event_handler_with_store(store);
+        let (restarted, restarted_handler, restarted_sink) =
+            node_and_event_handler_with_store_and_sink(store);
         for replay in [ev, b12_offer_ev, b12_refund_ev, spont_ev, keysend_on_b11_ev] {
             restarted
                 .runtime
                 .block_on(restarted_handler.handle_event(replay))
                 .unwrap();
         }
-        assert_eq!(restarted.next_event(), None);
+        assert_eq!(restarted_sink.next_event(), None);
     }
 
     #[test]
@@ -8389,13 +7425,13 @@ pub(crate) mod tests {
             counterparty_skimmed_fee_msat: Some(0),
         };
 
-        let (upgraded, upgraded_handler) = node_and_event_handler_with_store(store.clone());
+        let (upgraded, upgraded_handler, upgraded_sink) =
+            node_and_event_handler_with_store_and_sink(store.clone());
         upgraded
             .runtime
             .block_on(upgraded_handler.handle_event(ev.clone()))
             .unwrap();
-        assert_eq!(upgraded.next_event(), Some(expected.clone()));
-        upgraded.event_handled().unwrap();
+        assert_eq!(upgraded_sink.next_event(), Some(expected.clone()));
         assert_eq!(
             upgraded
                 .payment_store
@@ -8405,12 +7441,13 @@ pub(crate) mod tests {
             vec![payment_id]
         );
 
-        let (upgraded2, upgraded2_handler) = node_and_event_handler_with_store(store.clone());
+        let (upgraded2, upgraded2_handler, upgraded2_sink) =
+            node_and_event_handler_with_store_and_sink(store.clone());
         upgraded2
             .runtime
             .block_on(upgraded2_handler.handle_event(ev.clone()))
             .unwrap();
-        assert_eq!(upgraded2.next_event(), None);
+        assert_eq!(upgraded2_sink.next_event(), None);
 
         // Simulate downgrade: old binary reads (ignoring odd TLV) and writes back (dropping TLV).
         let raw = node
@@ -8433,20 +7470,21 @@ pub(crate) mod tests {
             ))
             .unwrap();
 
-        let (reupgraded, reupgraded_handler) = node_and_event_handler_with_store(store.clone());
+        let (reupgraded, reupgraded_handler, reupgraded_sink) =
+            node_and_event_handler_with_store_and_sink(store.clone());
         reupgraded
             .runtime
             .block_on(reupgraded_handler.handle_event(ev.clone()))
             .unwrap();
-        assert_eq!(reupgraded.next_event(), Some(expected));
-        reupgraded.event_handled().unwrap();
+        assert_eq!(reupgraded_sink.next_event(), Some(expected));
 
-        let (reupgraded2, reupgraded2_handler) = node_and_event_handler_with_store(store);
+        let (reupgraded2, reupgraded2_handler, reupgraded2_sink) =
+            node_and_event_handler_with_store_and_sink(store);
         reupgraded2
             .runtime
             .block_on(reupgraded2_handler.handle_event(ev))
             .unwrap();
-        assert_eq!(reupgraded2.next_event(), None);
+        assert_eq!(reupgraded2_sink.next_event(), None);
     }
 
     trait AwaitStoredExt {
@@ -8465,7 +7503,7 @@ pub(crate) mod tests {
         use bitcoin::hashes::Hash;
 
         let store = SharedBarrierTestStore::new();
-        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+        let (node, event_handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
 
         let preimage = PaymentPreimage([0xb8; 32]);
         let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
@@ -8499,7 +7537,7 @@ pub(crate) mod tests {
             counterparty_skimmed_fee_msat: Some(0),
         };
 
-        // (a) Unacked replays leave 1 copy in memory and on disk.
+        // Repeated in-process replays while payment_store fails deliver once and retain the commit.
         store.fail_payment_writes.store(true, Ordering::SeqCst);
         for _ in 0..3 {
             assert!(node
@@ -8507,90 +7545,43 @@ pub(crate) mod tests {
                 .block_on(event_handler.handle_event(ev.clone()))
                 .is_err());
         }
-        assert_eq!(node.event_queue.queue.lock().expect("lock").len(), 1);
-        let persisted = node
-            .runtime
-            .block_on(KVStore::read(
-                &store,
-                EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
-                EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
-                EVENT_QUEUE_PERSISTENCE_KEY,
-            ))
-            .unwrap();
-        let decoded = EventQueueDeserWrapper::read(&mut &persisted[..]).unwrap();
-        assert_eq!(decoded.0.len(), 1);
-        assert_eq!(decoded.0.front(), Some(&expected));
+        assert_eq!(sink.drain_events(), vec![expected.clone()]);
+        event_handler.drain_pending_batch_commits();
+        assert!(sink.drain_released_commits().is_empty());
 
-        // (b) Host acks between replays while payment_store still fails: 0 further copies in this process.
-        assert_eq!(node.next_event(), Some(expected.clone()));
-        node.event_handled().unwrap();
-        assert_eq!(node.next_event(), None);
-        for _ in 0..3 {
-            assert!(node
-                .runtime
-                .block_on(event_handler.handle_event(ev.clone()))
-                .is_err());
-            assert_eq!(node.next_event(), None);
-        }
-
-        // (d) Store still down across crash + reload after host acked: 1 copy in new process, 0 after ack.
-        let (restarted, restarted_handler) = node_and_event_handler_with_store(store.clone());
-        assert_eq!(restarted.next_event(), None);
-        assert!(restarted
-            .runtime
-            .block_on(restarted_handler.handle_event(ev.clone()))
-            .is_err());
-        assert_eq!(restarted.next_event(), Some(expected.clone()));
-        restarted.event_handled().unwrap();
+        // Across crash + reload while store is still down, the new process delivers once and
+        // retains its commit across subsequent in-process replays until payment_store succeeds.
+        let (restarted, restarted_handler, restarted_sink) =
+            node_and_event_handler_with_store_and_sink(store.clone());
         for _ in 0..3 {
             assert!(restarted
                 .runtime
                 .block_on(restarted_handler.handle_event(ev.clone()))
                 .is_err());
-            assert_eq!(restarted.next_event(), None);
         }
-
-        // (c) Post-crash loaded queue failing after_persist arms published_in_process_claims so acking
-        // does not re-queue a second copy in that process.
-        let (restarted2, restarted2_handler) = node_and_event_handler_with_store(store.clone());
-        assert!(restarted2
-            .runtime
-            .block_on(restarted2_handler.handle_event(ev.clone()))
-            .is_err());
-        let (restarted3, restarted3_handler) = node_and_event_handler_with_store(store.clone());
-        assert_eq!(restarted3.next_event(), Some(expected.clone()));
-        assert!(restarted3
-            .runtime
-            .block_on(restarted3_handler.handle_event(ev.clone()))
-            .is_err());
-        assert_eq!(restarted3.event_queue.queue.lock().expect("lock").len(), 1);
-        restarted3.event_handled().unwrap();
-        for _ in 0..2 {
-            assert!(restarted3
-                .runtime
-                .block_on(restarted3_handler.handle_event(ev.clone()))
-                .is_err());
-            assert_eq!(restarted3.next_event(), None);
-        }
+        assert_eq!(restarted_sink.drain_events(), vec![expected.clone()]);
+        restarted_handler.drain_pending_batch_commits();
+        assert!(restarted_sink.drain_released_commits().is_empty());
 
         store.fail_payment_writes.store(false, Ordering::SeqCst);
-        restarted3
+        restarted
             .runtime
-            .block_on(restarted3_handler.handle_event(ev.clone()))
+            .block_on(restarted_handler.handle_event(ev.clone()))
             .unwrap();
         assert_eq!(
-            restarted3.payment(&payment_id).unwrap().unwrap().status,
+            restarted.payment(&payment_id).unwrap().unwrap().status,
             PaymentStatus::Succeeded
         );
-        assert!(restarted3
-            .event_queue
-            .published_in_process_claims
+        assert!(restarted_handler
+            .pending_claim_commits
             .lock()
             .expect("lock")
             .is_empty());
-        assert_eq!(restarted3.next_event(), None);
+        assert!(restarted_sink.drain_events().is_empty());
+        restarted_handler.drain_pending_batch_commits();
+        assert_eq!(restarted_sink.drain_released_commits(), vec![expected]);
 
-        // Legacy fallback: host acking between failing replays also pushes 0 further copies.
+        // Legacy fallback: failing replays also invoke the sink once in-process and release on commit.
         let legacy_preimage = PaymentPreimage([0xbb; 32]);
         let legacy_hash = PaymentHash(Sha256::hash(&legacy_preimage.0).to_byte_array());
         let legacy_secret = PaymentSecret([0xbc; 32]);
@@ -8598,9 +7589,9 @@ pub(crate) mod tests {
         let legacy_claim_id = PaymentId([0xbd; 32]);
         assert_ne!(legacy_claim_id, legacy_id);
 
-        restarted3
+        restarted
             .runtime
-            .block_on(restarted3.payment_store.insert(PaymentDetails::new(
+            .block_on(restarted.payment_store.insert(PaymentDetails::new(
                 legacy_id,
                 PaymentKind::Bolt11 {
                     hash: legacy_hash,
@@ -8632,35 +7623,35 @@ pub(crate) mod tests {
         };
 
         store.fail_payment_writes.store(true, Ordering::SeqCst);
-        assert!(restarted3
-            .runtime
-            .block_on(restarted3_handler.handle_event(legacy_ev.clone()))
-            .is_err());
-        assert_eq!(restarted3.next_event(), Some(legacy_expected));
-        restarted3.event_handled().unwrap();
         for _ in 0..3 {
-            assert!(restarted3
+            assert!(restarted
                 .runtime
-                .block_on(restarted3_handler.handle_event(legacy_ev.clone()))
+                .block_on(restarted_handler.handle_event(legacy_ev.clone()))
                 .is_err());
-            assert_eq!(restarted3.next_event(), None);
         }
+        assert_eq!(restarted_sink.drain_events(), vec![legacy_expected.clone()]);
+        restarted_handler.drain_pending_batch_commits();
+        assert!(restarted_sink.drain_released_commits().is_empty());
         store.fail_payment_writes.store(false, Ordering::SeqCst);
-        restarted3
+        restarted
             .runtime
-            .block_on(restarted3_handler.handle_event(legacy_ev.clone()))
+            .block_on(restarted_handler.handle_event(legacy_ev))
             .unwrap();
         assert_eq!(
-            restarted3.payment(&legacy_id).unwrap().unwrap().status,
+            restarted.payment(&legacy_id).unwrap().unwrap().status,
             PaymentStatus::Succeeded
         );
-        assert!(restarted3
-            .event_queue
-            .published_in_process_claims
+        assert!(restarted_handler
+            .pending_claim_commits
             .lock()
             .expect("lock")
             .is_empty());
-        assert_eq!(restarted3.next_event(), None);
+        assert!(restarted_sink.drain_events().is_empty());
+        restarted_handler.drain_pending_batch_commits();
+        assert_eq!(
+            restarted_sink.drain_released_commits(),
+            vec![legacy_expected]
+        );
     }
 
     #[test]
@@ -8670,7 +7661,7 @@ pub(crate) mod tests {
 
         // (a) Cached-Pending update commits remotely then errors; process stays alive and recovers.
         let store = SharedBarrierTestStore::new();
-        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+        let (node, event_handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
 
         let preimage = PaymentPreimage([0xb1; 32]);
         let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
@@ -8715,20 +7706,23 @@ pub(crate) mod tests {
             .fail_payment_writes_after_commit
             .store(false, Ordering::SeqCst);
 
-        assert_eq!(node.next_event(), Some(expected.clone()));
-        node.event_handled().unwrap();
+        assert_eq!(sink.next_event(), Some(expected.clone()));
+        event_handler.drain_pending_batch_commits();
+        assert!(sink.drain_released_commits().is_empty());
         node.runtime
-            .block_on(event_handler.handle_event(ev.clone()))
+            .block_on(event_handler.handle_event(ev))
             .unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
         assert!(event_handler
             .pending_claim_commits
             .lock()
             .expect("lock")
             .is_empty());
+        event_handler.drain_pending_batch_commits();
+        assert_eq!(sink.drain_released_commits(), vec![expected]);
 
         // (b1) Cache-miss (insert_stored on absent record) commits remotely then errors; replay
-        // reads committed record from store, skips, and clears pending_claim_commits.
+        // reads committed record from store, skips, and releases pending_claim_commits.
         let miss_preimage = PaymentPreimage([0xb5; 32]);
         let miss_hash = PaymentHash(Sha256::hash(&miss_preimage.0).to_byte_array());
         let miss_secret = PaymentSecret([0xb6; 32]);
@@ -8772,12 +7766,13 @@ pub(crate) mod tests {
             .lock()
             .expect("lock")
             .is_empty());
-        assert_eq!(node.next_event(), Some(miss_expected));
-        node.event_handled().unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), Some(miss_expected.clone()));
+        assert_eq!(sink.next_event(), None);
+        event_handler.drain_pending_batch_commits();
+        assert_eq!(sink.drain_released_commits(), vec![miss_expected]);
 
         // (b2) Cached-Pending update commits remotely then errors, then the LRU entry is evicted
-        // before replay; replay reads committed record from KV, skips, and clears
+        // before replay; replay reads committed record from KV, skips, and releases
         // pending_claim_commits.
         let evict_preimage = PaymentPreimage([0xb8; 32]);
         let evict_hash = PaymentHash(Sha256::hash(&evict_preimage.0).to_byte_array());
@@ -8857,12 +7852,13 @@ pub(crate) mod tests {
             .lock()
             .expect("lock")
             .is_empty());
-        assert_eq!(node.next_event(), Some(evict_expected));
-        node.event_handled().unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), Some(evict_expected.clone()));
+        assert_eq!(sink.next_event(), None);
+        event_handler.drain_pending_batch_commits();
+        assert_eq!(sink.drain_released_commits(), vec![evict_expected]);
 
-        // (c) Ambiguous payment_store error + subsequent add_event before crash + reload preserves
-        // PaymentReceived ahead of the later event.
+        // (c) Ambiguous payment_store error commits Succeeded + emitted_claim_id; restart sees the
+        // committed claim and skips re-emitting.
         let crash_preimage = PaymentPreimage([0xbe; 32]);
         let crash_hash = PaymentHash(Sha256::hash(&crash_preimage.0).to_byte_array());
         let crash_secret = PaymentSecret([0xbf; 32]);
@@ -8893,18 +7889,10 @@ pub(crate) mod tests {
         store
             .fail_payment_writes_after_commit
             .store(false, Ordering::SeqCst);
+        assert_eq!(sink.next_event(), Some(crash_expected));
 
-        let other_event = Event::ChannelReady {
-            channel_id: ChannelId([0xb4; 32]),
-            user_channel_id: UserChannelId(1),
-            counterparty_node_id: None,
-            funding_txo: None,
-        };
-        node.runtime
-            .block_on(node.event_queue.add_event(other_event.clone()))
-            .unwrap();
-
-        let (restarted, restarted_handler) = node_and_event_handler_with_store(store);
+        let (restarted, restarted_handler, restarted_sink) =
+            node_and_event_handler_with_store_and_sink(store);
         assert_eq!(
             restarted.payment(&crash_id).unwrap().unwrap().status,
             PaymentStatus::Succeeded
@@ -8913,11 +7901,7 @@ pub(crate) mod tests {
             .runtime
             .block_on(restarted_handler.handle_event(crash_ev))
             .unwrap();
-        assert_eq!(restarted.next_event(), Some(crash_expected));
-        restarted.event_handled().unwrap();
-        assert_eq!(restarted.next_event(), Some(other_event));
-        restarted.event_handled().unwrap();
-        assert_eq!(restarted.next_event(), None);
+        assert_eq!(restarted_sink.next_event(), None);
     }
 
     #[test]
@@ -8933,212 +7917,163 @@ pub(crate) mod tests {
         #[derive(Clone, Copy, Debug)]
         enum Target {
             Index,
-            Events,
             Payments,
+            Sink,
         }
         #[derive(Clone, Copy, Debug)]
         enum Fault {
-            BeforeCommit,
             AfterCommit,
+            BeforeCommit,
             CrashAfterCommit,
-        }
-        #[derive(Clone, Copy, Debug)]
-        enum AckTiming {
-            BeforeReplay,
-            AfterReplay,
         }
 
         let mut seed = 1u8;
         for shape in [Shape::Normal, Shape::Legacy] {
-            for target in [Target::Index, Target::Events, Target::Payments] {
+            for target in [Target::Index, Target::Sink, Target::Payments] {
                 for fault in [
                     Fault::BeforeCommit,
                     Fault::AfterCommit,
                     Fault::CrashAfterCommit,
                 ] {
-                    for ack in [AckTiming::BeforeReplay, AckTiming::AfterReplay] {
-                        seed = seed.wrapping_add(1);
-                        let store = SharedBarrierTestStore::new();
-                        let (node, handler) = node_and_event_handler_with_store(store.clone());
+                    seed = seed.wrapping_add(1);
+                    let store = SharedBarrierTestStore::new();
+                    let (node, handler, sink) =
+                        node_and_event_handler_with_store_and_sink(store.clone());
 
-                        let preimage = PaymentPreimage([seed; 32]);
-                        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
-                        let secret = PaymentSecret([seed.wrapping_add(100); 32]);
-                        let claim_id = PaymentId([seed.wrapping_add(200); 32]);
-                        let legacy_id = PaymentId(hash.0);
-                        assert_ne!(claim_id, legacy_id);
-                        let amount_msat = 80_000;
+                    let preimage = PaymentPreimage([seed; 32]);
+                    let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+                    let secret = PaymentSecret([seed.wrapping_add(100); 32]);
+                    let claim_id = PaymentId([seed.wrapping_add(200); 32]);
+                    let legacy_id = PaymentId(hash.0);
+                    assert_ne!(claim_id, legacy_id);
+                    let amount_msat = 80_000;
 
-                        let target_payment_id = match shape {
-                            Shape::Normal => claim_id,
-                            Shape::Legacy => {
-                                node.runtime
-                                    .block_on(node.payment_store.insert(PaymentDetails::new(
-                                        legacy_id,
-                                        PaymentKind::Bolt11 {
-                                            hash,
-                                            preimage: None,
-                                            secret: Some(secret),
-                                            counterparty_skimmed_fee_msat: None,
-                                        },
-                                        Some(amount_msat),
-                                        None,
-                                        PaymentDirection::Inbound,
-                                        PaymentStatus::Pending,
-                                    )))
-                                    .unwrap();
-                                legacy_id
-                            }
-                        };
-
-                        let ev = bolt11_claimed_event(
-                            claim_id,
-                            hash,
-                            Some(preimage),
-                            secret,
-                            amount_msat,
-                        );
-                        let expected = Event::PaymentReceived {
-                            payment_id: target_payment_id,
-                            payment_hash: hash,
-                            amount_msat,
-                            custom_records: Vec::new(),
-                            claim_id: Some(claim_id),
-                            counterparty_skimmed_fee_msat: Some(0),
-                        };
-
-                        match (target, fault) {
-                            (Target::Index, Fault::BeforeCommit) => {
-                                store.fail_index_writes.store(true, Ordering::SeqCst);
-                            }
-                            (Target::Index, Fault::AfterCommit | Fault::CrashAfterCommit) => {
-                                store
-                                    .fail_index_writes_after_commit
-                                    .store(true, Ordering::SeqCst);
-                            }
-                            (Target::Events, Fault::BeforeCommit) => {
-                                store.fail_event_writes.store(true, Ordering::SeqCst);
-                            }
-                            (Target::Events, Fault::AfterCommit | Fault::CrashAfterCommit) => {
-                                store
-                                    .fail_event_writes_after_commit
-                                    .store(true, Ordering::SeqCst);
-                            }
-                            (Target::Payments, Fault::BeforeCommit) => {
-                                store.fail_payment_writes.store(true, Ordering::SeqCst);
-                            }
-                            (Target::Payments, Fault::AfterCommit | Fault::CrashAfterCommit) => {
-                                store
-                                    .fail_payment_writes_after_commit
-                                    .store(true, Ordering::SeqCst);
-                            }
-                        }
-
-                        assert!(
+                    let target_payment_id = match shape {
+                        Shape::Normal => claim_id,
+                        Shape::Legacy => {
                             node.runtime
-                                .block_on(handler.handle_event(ev.clone()))
-                                .is_err(),
-                            "case {:?}/{:?}/{:?}/{:?}",
-                            shape,
-                            target,
-                            fault,
-                            ack
-                        );
-                        store.reset_faults();
-
-                        let mut delivered = 0usize;
-                        let (active_node, active_handler) = match fault {
-                            Fault::CrashAfterCommit => {
-                                node_and_event_handler_with_store(store.clone())
-                            }
-                            Fault::BeforeCommit | Fault::AfterCommit => (node, handler),
-                        };
-
-                        if matches!(ack, AckTiming::BeforeReplay) {
-                            while let Some(got) = active_node.next_event() {
-                                assert_eq!(got, expected);
-                                delivered += 1;
-                                active_node.event_handled().unwrap();
-                            }
+                                .block_on(node.payment_store.insert(PaymentDetails::new(
+                                    legacy_id,
+                                    PaymentKind::Bolt11 {
+                                        hash,
+                                        preimage: None,
+                                        secret: Some(secret),
+                                        counterparty_skimmed_fee_msat: None,
+                                    },
+                                    Some(amount_msat),
+                                    None,
+                                    PaymentDirection::Inbound,
+                                    PaymentStatus::Pending,
+                                )))
+                                .unwrap();
+                            legacy_id
                         }
+                    };
 
-                        active_node
-                            .runtime
-                            .block_on(active_handler.handle_event(ev.clone()))
-                            .unwrap();
-                        while let Some(got) = active_node.next_event() {
-                            assert_eq!(got, expected);
-                            delivered += 1;
-                            active_node.event_handled().unwrap();
+                    let ev =
+                        bolt11_claimed_event(claim_id, hash, Some(preimage), secret, amount_msat);
+                    let expected = Event::PaymentReceived {
+                        payment_id: target_payment_id,
+                        payment_hash: hash,
+                        amount_msat,
+                        custom_records: Vec::new(),
+                        claim_id: Some(claim_id),
+                        counterparty_skimmed_fee_msat: Some(0),
+                    };
+
+                    match (target, fault) {
+                        (Target::Index, Fault::BeforeCommit) => {
+                            store.fail_index_writes.store(true, Ordering::SeqCst);
                         }
-
-                        let expected_delivered = match (shape, target, fault, ack) {
-                            (
-                                _,
-                                Target::Events,
-                                Fault::CrashAfterCommit,
-                                AckTiming::BeforeReplay,
-                            ) => 2,
-                            _ => 1,
-                        };
-                        assert_eq!(
-                            delivered, expected_delivered,
-                            "case {:?}/{:?}/{:?}/{:?}: delivered {} (expected {})",
-                            shape, target, fault, ack, delivered, expected_delivered
-                        );
-
-                        let stored = active_node
-                            .payment_store
-                            .get_stored(&target_payment_id)
-                            .await_sync(&active_node.runtime);
-                        assert_eq!(stored.details.status, PaymentStatus::Succeeded);
-                        assert!(stored.emitted_claim_ids.contains(&claim_id));
-
-                        let (restarted, restarted_handler) =
-                            node_and_event_handler_with_store(store);
-                        restarted
-                            .runtime
-                            .block_on(restarted_handler.handle_event(ev))
-                            .unwrap();
-                        assert_eq!(restarted.next_event(), None);
+                        (Target::Index, Fault::AfterCommit | Fault::CrashAfterCommit) => {
+                            store
+                                .fail_index_writes_after_commit
+                                .store(true, Ordering::SeqCst);
+                        }
+                        (Target::Sink, Fault::BeforeCommit) => {
+                            sink.fail_transient.store(true, Ordering::SeqCst);
+                        }
+                        (Target::Sink, Fault::AfterCommit | Fault::CrashAfterCommit) => {
+                            sink.fail_transient_after_record
+                                .store(true, Ordering::SeqCst);
+                        }
+                        (Target::Payments, Fault::BeforeCommit) => {
+                            store.fail_payment_writes.store(true, Ordering::SeqCst);
+                        }
+                        (Target::Payments, Fault::AfterCommit | Fault::CrashAfterCommit) => {
+                            store
+                                .fail_payment_writes_after_commit
+                                .store(true, Ordering::SeqCst);
+                        }
                     }
+
+                    assert!(
+                        node.runtime
+                            .block_on(handler.handle_event(ev.clone()))
+                            .is_err(),
+                        "case {:?}/{:?}/{:?}",
+                        shape,
+                        target,
+                        fault
+                    );
+                    store.reset_faults();
+                    sink.fail_transient.store(false, Ordering::SeqCst);
+                    sink.fail_transient_after_record
+                        .store(false, Ordering::SeqCst);
+
+                    let mut delivered = sink.drain_events();
+                    let (active_node, active_handler, active_sink) = match fault {
+                        Fault::CrashAfterCommit => {
+                            node_and_event_handler_with_store_and_sink(store.clone())
+                        }
+                        Fault::BeforeCommit | Fault::AfterCommit => (node, handler, sink),
+                    };
+
+                    active_node
+                        .runtime
+                        .block_on(active_handler.handle_event(ev.clone()))
+                        .unwrap();
+                    delivered.extend(active_sink.drain_events());
+                    for got in &delivered {
+                        assert_eq!(got, &expected);
+                    }
+
+                    let expected_delivered = match (target, fault) {
+                        // Sink persisted the event before failing transiently: retry replays it
+                        // idempotently into the sink.
+                        (Target::Sink, Fault::AfterCommit | Fault::CrashAfterCommit) => 2,
+                        // Payment store failed after commit before crash: initial process
+                        // delivered once and committed Succeeded, so restarted process skips.
+                        _ => 1,
+                    };
+                    assert_eq!(
+                        delivered.len(),
+                        expected_delivered,
+                        "case {:?}/{:?}/{:?}: delivered {} (expected {})",
+                        shape,
+                        target,
+                        fault,
+                        delivered.len(),
+                        expected_delivered
+                    );
+
+                    let stored = active_node
+                        .payment_store
+                        .get_stored(&target_payment_id)
+                        .await_sync(&active_node.runtime);
+                    assert_eq!(stored.details.status, PaymentStatus::Succeeded);
+                    assert!(stored.emitted_claim_ids.contains(&claim_id));
+
+                    let (restarted, restarted_handler, restarted_sink) =
+                        node_and_event_handler_with_store_and_sink(store);
+                    restarted
+                        .runtime
+                        .block_on(restarted_handler.handle_event(ev))
+                        .unwrap();
+                    assert_eq!(restarted_sink.next_event(), None);
                 }
             }
         }
-
-        // Crash during event_handled() ack write: queue replays unacked event, claim skips (2 copies).
-        let store = SharedBarrierTestStore::new();
-        let (node, handler) = node_and_event_handler_with_store(store.clone());
-        let preimage = PaymentPreimage([0xe1; 32]);
-        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
-        let secret = PaymentSecret([0xe2; 32]);
-        let payment_id = PaymentId([0xe3; 32]);
-        let amount_msat = 55_000;
-        let ev = bolt11_claimed_event(payment_id, hash, Some(preimage), secret, amount_msat);
-        let expected = Event::PaymentReceived {
-            payment_id,
-            payment_hash: hash,
-            amount_msat,
-            custom_records: Vec::new(),
-            claim_id: Some(payment_id),
-            counterparty_skimmed_fee_msat: Some(0),
-        };
-        node.runtime
-            .block_on(handler.handle_event(ev.clone()))
-            .unwrap();
-        assert_eq!(node.next_event(), Some(expected.clone()));
-        store.fail_event_writes.store(true, Ordering::SeqCst);
-        assert!(node.event_handled().is_err());
-        store.fail_event_writes.store(false, Ordering::SeqCst);
-
-        let (restarted, restarted_handler) = node_and_event_handler_with_store(store);
-        restarted
-            .runtime
-            .block_on(restarted_handler.handle_event(ev))
-            .unwrap();
-        assert_eq!(restarted.next_event(), Some(expected));
-        restarted.event_handled().unwrap();
-        assert_eq!(restarted.next_event(), None);
     }
 
     #[test]
@@ -9147,7 +8082,7 @@ pub(crate) mod tests {
         use bitcoin::hashes::Hash;
 
         let store = SharedBarrierTestStore::new();
-        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+        let (node, event_handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
 
         let preimage = PaymentPreimage([0xc1; 32]);
         let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
@@ -9188,7 +8123,7 @@ pub(crate) mod tests {
             .block_on(event_handler.handle_event(legacy_none_ev.clone()))
             .unwrap();
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: legacy_id,
                 payment_hash: hash,
@@ -9198,18 +8133,17 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        node.event_handled().unwrap();
         node.runtime
             .block_on(event_handler.handle_event(legacy_none_ev))
             .unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
         let legacy_same_id_ev =
             bolt11_claimed_event(legacy_id, hash, Some(preimage), secret, amount_msat);
         node.runtime
             .block_on(event_handler.handle_event(legacy_same_id_ev))
             .unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
         let first_claim_id = PaymentId([0xd1; 32]);
         assert_ne!(first_claim_id, legacy_id);
@@ -9219,7 +8153,7 @@ pub(crate) mod tests {
             .block_on(event_handler.handle_event(first_ev.clone()))
             .unwrap();
 
-        // Same-amount repeat while first_ev is still unhandled in EventQueue must not be suppressed.
+        // Same-amount repeat must not be suppressed.
         let second_claim_id = PaymentId([0xd2; 32]);
         assert_ne!(second_claim_id, legacy_id);
         assert_ne!(second_claim_id, first_claim_id);
@@ -9243,7 +8177,7 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: legacy_id,
                 payment_hash: hash,
@@ -9253,9 +8187,8 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        node.event_handled().unwrap();
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: legacy_id,
                 payment_hash: hash,
@@ -9265,9 +8198,8 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        node.event_handled().unwrap();
         assert_eq!(
-            node.next_event(),
+            sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: legacy_id,
                 payment_hash: hash,
@@ -9277,10 +8209,10 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        node.event_handled().unwrap();
-        assert_eq!(node.next_event(), None);
+        assert_eq!(sink.next_event(), None);
 
-        let (restarted, restarted_handler) = node_and_event_handler_with_store(store.clone());
+        let (restarted, restarted_handler, restarted_sink) =
+            node_and_event_handler_with_store_and_sink(store.clone());
         restarted
             .runtime
             .block_on(restarted_handler.handle_event(first_ev))
@@ -9293,7 +8225,7 @@ pub(crate) mod tests {
             .runtime
             .block_on(restarted_handler.handle_event(third_ev))
             .unwrap();
-        assert_eq!(restarted.next_event(), None);
+        assert_eq!(restarted_sink.next_event(), None);
 
         restarted.remove_payment(&legacy_id).unwrap();
         assert_eq!(restarted.payment(&legacy_id).unwrap(), None);
@@ -9346,7 +8278,7 @@ pub(crate) mod tests {
             PaymentStatus::Succeeded,
         );
         assert_eq!(
-            restarted.next_event(),
+            restarted_sink.next_event(),
             Some(Event::PaymentReceived {
                 payment_id: pending_legacy_id,
                 payment_hash: pending_hash,
@@ -9356,48 +8288,14 @@ pub(crate) mod tests {
                 counterparty_skimmed_fee_msat: Some(0),
             }),
         );
-        restarted.event_handled().unwrap();
 
-        let (restarted2, restarted2_handler) = node_and_event_handler_with_store(store);
+        let (restarted2, restarted2_handler, restarted2_sink) =
+            node_and_event_handler_with_store_and_sink(store);
         restarted2
             .runtime
             .block_on(restarted2_handler.handle_event(pending_ev))
             .unwrap();
-        assert_eq!(restarted2.next_event(), None);
-
-        let repeat = |claim_id: Option<PaymentId>| Event::PaymentReceived {
-            payment_id: legacy_id,
-            payment_hash: hash,
-            amount_msat,
-            custom_records: Vec::new(),
-            claim_id,
-            counterparty_skimmed_fee_msat: Some(0),
-        };
-        let commit = |claim_id: PaymentId| {
-            restarted2
-                .runtime
-                .block_on(restarted2.event_queue.add_event_then(
-                    repeat(Some(claim_id)),
-                    claim_id,
-                    || async { Ok::<(), Error>(()) },
-                ))
-                .unwrap()
-        };
-        let fifth_claim_id = PaymentId([0xd5; 32]);
-        let sixth_claim_id = PaymentId([0xd6; 32]);
-        restarted2
-            .runtime
-            .block_on(restarted2.event_queue.add_event(repeat(None)))
-            .unwrap();
-        commit(legacy_id);
-        commit(fifth_claim_id);
-        commit(fifth_claim_id);
-        commit(sixth_claim_id);
-        for claim_id in [None, Some(fifth_claim_id), Some(sixth_claim_id)] {
-            assert_eq!(restarted2.next_event(), Some(repeat(claim_id)));
-            restarted2.event_handled().unwrap();
-        }
-        assert_eq!(restarted2.next_event(), None);
+        assert_eq!(restarted2_sink.next_event(), None);
     }
 
     #[test]
@@ -9406,7 +8304,7 @@ pub(crate) mod tests {
         use bitcoin::hashes::Hash;
 
         let store = SharedBarrierTestStore::new();
-        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+        let (node, event_handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
         let node = Arc::new(node);
         let event_handler = Arc::new(event_handler);
 
@@ -9457,11 +8355,11 @@ pub(crate) mod tests {
         remove_thread.join().unwrap();
         assert!(remove_done.load(Ordering::SeqCst));
         assert_eq!(node.payment(&payment_id).unwrap(), None);
-        assert_eq!(node.next_event(), Some(expected.clone()));
-        node.event_handled().unwrap();
+        assert_eq!(sink.next_event(), Some(expected.clone()));
 
         // Replay after remove_payment recreates the record and re-emits PaymentReceived.
-        let (restarted, restarted_handler) = node_and_event_handler_with_store(store);
+        let (restarted, restarted_handler, restarted_sink) =
+            node_and_event_handler_with_store_and_sink(store);
         restarted
             .runtime
             .block_on(restarted_handler.handle_event(ev))
@@ -9470,9 +8368,8 @@ pub(crate) mod tests {
             restarted.payment(&payment_id).unwrap().unwrap().status,
             PaymentStatus::Succeeded
         );
-        assert_eq!(restarted.next_event(), Some(expected));
-        restarted.event_handled().unwrap();
-        assert_eq!(restarted.next_event(), None);
+        assert_eq!(restarted_sink.next_event(), Some(expected));
+        assert_eq!(restarted_sink.next_event(), None);
     }
 
     mod tombstones {
@@ -9569,8 +8466,8 @@ pub(crate) mod tests {
             }
         }
 
-        fn no_events(node: &crate::Node) -> bool {
-            node.event_queue.next_event().is_none()
+        fn no_events(sink: &RecordingEventSink) -> bool {
+            sink.next_event().is_none()
         }
 
         #[test]
@@ -9767,7 +8664,7 @@ pub(crate) mod tests {
         fn an_event_of_a_removed_send_changes_and_emits_nothing() {
             for attempt in [0, 1] {
                 let store = SharedBarrierTestStore::new();
-                let (node, handler) = node_and_event_handler_with_store(store.clone());
+                let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
                 seed(
                     &node,
                     PaymentDirection::Outbound,
@@ -9785,14 +8682,14 @@ pub(crate) mod tests {
                     .unwrap();
                 assert_eq!(node.payment(&record_id()).unwrap(), None);
                 assert_eq!(node.payment(&handoff).unwrap(), None);
-                assert!(no_events(&node));
+                assert!(no_events(&sink));
             }
         }
 
         #[test]
         fn a_queued_failure_of_a_removed_attempt_never_binds_the_next_one() {
             let store = SharedBarrierTestStore::new();
-            let (node, handler) = node_and_event_handler_with_store(store.clone());
+            let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
             seed(
                 &node,
                 PaymentDirection::Outbound,
@@ -9819,7 +8716,7 @@ pub(crate) mod tests {
                 (stored.attempt, stored.details.status),
                 (Some(1), PaymentStatus::Pending)
             );
-            assert!(no_events(&node));
+            assert!(no_events(&sink));
         }
 
         #[test]
@@ -9829,7 +8726,7 @@ pub(crate) mod tests {
                 (PaymentStatus::Failed, failed(attempt_id(&hash(), 1))),
             ] {
                 let store = SharedBarrierTestStore::new();
-                let (node, handler) = node_and_event_handler_with_store(store.clone());
+                let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
                 seed(&node, PaymentDirection::Outbound, status, Some(1));
                 let (located, release) = (
                     Arc::new(tokio::sync::Notify::new()),
@@ -9857,7 +8754,7 @@ pub(crate) mod tests {
                 assert!(handled.is_ok());
                 assert_eq!(removed, Ok(()));
                 assert_eq!(node.payment(&record_id()).unwrap(), None);
-                assert!(no_events(&node), "{:?}", status);
+                assert!(no_events(&sink), "{:?}", status);
             }
         }
 
@@ -9943,29 +8840,29 @@ pub(crate) mod tests {
             drop(node);
 
             // A new build reads the tombstone from the KV store.
-            let (node, handler) = node_and_event_handler_with_store(store.clone());
+            let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
             store.fail_tombstone_reads.store(true, Ordering::SeqCst);
             let event = sent(attempt_id(&hash(), 1));
             assert!(node
                 .runtime
                 .block_on(handler.handle_event(event.clone()))
                 .is_err());
-            assert!(no_events(&node));
+            assert!(no_events(&sink));
 
             store.reset_faults();
             node.runtime.block_on(handler.handle_event(event)).unwrap();
-            assert!(no_events(&node));
+            assert!(no_events(&sink));
             assert_eq!(node.payment(&record_id()).unwrap(), None);
         }
 
         #[test]
         fn a_success_with_no_record_and_no_tombstone_emits_as_before() {
             let store = SharedBarrierTestStore::new();
-            let (node, handler) = node_and_event_handler_with_store(store.clone());
+            let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
             node.runtime
                 .block_on(handler.handle_event(sent(record_id())))
                 .unwrap();
-            match node.event_queue.next_event() {
+            match sink.next_event() {
                 Some(Event::PaymentSuccessful { payment_id, .. }) => {
                     assert_eq!(payment_id, record_id())
                 }
@@ -10146,15 +9043,8 @@ pub(crate) mod tests {
             }
         }
 
-        fn events(node: &crate::Node) -> Vec<Event> {
-            std::iter::from_fn(|| {
-                let event = node.event_queue.next_event()?;
-                node.runtime
-                    .block_on(node.event_queue.event_handled())
-                    .unwrap();
-                Some(event)
-            })
-            .collect()
+        fn events(sink: &RecordingEventSink) -> Vec<Event> {
+            sink.drain_events()
         }
 
         #[test]
@@ -10300,7 +9190,8 @@ pub(crate) mod tests {
         fn a_lost_record_is_rebuilt_with_the_invoices_amount() {
             for (amount, written) in [(Some(INVOICE_MSAT), Some(INVOICE_MSAT)), (None, None)] {
                 let store = SharedBarrierTestStore::new();
-                let (node, handler) = node_and_event_handler_with_store(store.clone());
+                let (node, handler, sink) =
+                    node_and_event_handler_with_store_and_sink(store.clone());
                 assert_eq!(
                     reserve_with(&node, amount, vec![fulfilled(record_id())]),
                     Ok(ReserveOutcome::Repaired { attempt: 0 })
@@ -10323,7 +9214,7 @@ pub(crate) mod tests {
                     .block_on(handler.handle_event(sent(record_id())))
                     .unwrap();
                 assert!(matches!(
-                    events(&node).as_slice(),
+                    events(&sink).as_slice(),
                     [Event::PaymentSuccessful { payment_id, .. }] if *payment_id == record_id()
                 ));
             }
@@ -10359,7 +9250,8 @@ pub(crate) mod tests {
                 ),
             ] {
                 let store = SharedBarrierTestStore::new();
-                let (node, handler) = node_and_event_handler_with_store(store.clone());
+                let (node, handler, sink) =
+                    node_and_event_handler_with_store_and_sink(store.clone());
                 seed(&node, PaymentStatus::Failed, None);
                 store.fail(PAYMENTS, KvCall::Write, fault);
                 assert_eq!(
@@ -10380,7 +9272,7 @@ pub(crate) mod tests {
                     .block_on(handler.handle_event(failed(record_id())));
                 assert!(late.is_err());
                 assert_eq!(summary(&store), (Some(left), None));
-                assert!(events(&node).is_empty());
+                assert!(events(&sink).is_empty());
             }
         }
 
@@ -10408,7 +9300,7 @@ pub(crate) mod tests {
         #[test]
         fn a_payment_sent_whose_entry_removal_fails_completes_and_fail_stops() {
             let store = SharedBarrierTestStore::new();
-            let (node, handler) = node_and_event_handler_with_store(store.clone());
+            let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
             assert_eq!(
                 reserve(&node, vec![]),
                 Ok(ReserveOutcome::Reserved { attempt: 1 })
@@ -10423,14 +9315,14 @@ pub(crate) mod tests {
                 summary(&store),
                 (Some((Some(1), PaymentStatus::Succeeded, Some(7))), Some(1))
             );
-            assert_eq!(events(&node).len(), 1);
+            assert_eq!(events(&sink).len(), 1);
         }
 
         #[test]
         fn a_failure_ends_only_its_own_attempts_reservation() {
             let id = record_id();
             let store = SharedBarrierTestStore::new();
-            let (node, handler) = node_and_event_handler_with_store(store.clone());
+            let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
             assert_eq!(
                 reserve(&node, vec![]),
                 Ok(ReserveOutcome::Reserved { attempt: 1 })
@@ -10442,7 +9334,7 @@ pub(crate) mod tests {
                 summary(&store),
                 (Some((Some(1), PaymentStatus::Failed, None)), None)
             );
-            assert_eq!(events(&node).len(), 1);
+            assert_eq!(events(&sink).len(), 1);
 
             // The next attempt's entry outlives a late failure and a stale end for attempt 1.
             assert_eq!(
@@ -10464,7 +9356,7 @@ pub(crate) mod tests {
                 summary(&store),
                 (Some((Some(2), PaymentStatus::Pending, None)), Some(2))
             );
-            assert!(events(&node).is_empty());
+            assert!(events(&sink).is_empty());
 
             // The hand-off's duplicate leaves the record Pending, and ends only that attempt.
             let still = node.payment_store.end_reservation(
@@ -10484,17 +9376,17 @@ pub(crate) mod tests {
         #[test]
         fn a_failure_whose_publish_fails_is_emitted_on_its_replay() {
             let store = SharedBarrierTestStore::new();
-            let (node, handler) = node_and_event_handler_with_store(store.clone());
+            let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
             assert_eq!(
                 reserve(&node, vec![]),
                 Ok(ReserveOutcome::Reserved { attempt: 1 })
             );
-            store.fail_event_writes.store(true, Ordering::SeqCst);
+            sink.fail_transient.store(true, Ordering::SeqCst);
             let first = node
                 .runtime
                 .block_on(handler.handle_event(failed(attempt_id(&hash(), 1))));
             assert!(first.is_err());
-            store.reset_faults();
+            sink.fail_transient.store(false, Ordering::SeqCst);
             assert_eq!(
                 summary(&store),
                 (Some((Some(1), PaymentStatus::Failed, None)), Some(1))
@@ -10508,7 +9400,7 @@ pub(crate) mod tests {
                 (Some((Some(1), PaymentStatus::Failed, None)), None)
             );
             assert!(matches!(
-                events(&node).as_slice(),
+                events(&sink).as_slice(),
                 [Event::PaymentFailed { payment_id, .. }] if *payment_id == record_id()
             ));
         }
@@ -10601,25 +9493,21 @@ pub(crate) mod tests {
             (record.attempt, record.details.status, record.failure_reason)
         }
 
-        fn emitted_reasons(node: &crate::Node) -> Vec<Option<PaymentFailureReason>> {
-            std::iter::from_fn(|| {
-                let event = node.event_queue.next_event()?;
-                node.runtime
-                    .block_on(node.event_queue.event_handled())
-                    .unwrap();
-                Some(event)
-            })
-            .filter_map(|event| match event {
-                Event::PaymentFailed { reason, .. } => Some(reason),
-                _ => None,
-            })
-            .collect()
+        fn emitted_reasons(sink: &RecordingEventSink) -> Vec<Option<PaymentFailureReason>> {
+            sink.drain_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::PaymentFailed { reason, .. } => Some(reason),
+                    _ => None,
+                })
+                .collect()
         }
 
         #[test]
         fn a_failure_of_an_attempt_the_build_failed_records_ldks_reason() {
             let store = SharedBarrierTestStore::new();
-            let (node, handler) = node_and_event_handler_with_hooks(store.clone(), None, None);
+            let (node, handler, sink) =
+                node_and_event_handler_with_hooks_and_sink(store.clone(), None, None);
             seed(&node, PaymentStatus::Failed, Some(0), 5_000, None);
             assert_eq!(failure(&node), Some(FailureProvenance::Recorded(None)));
 
@@ -10634,7 +9522,7 @@ pub(crate) mod tests {
                 persisted(&store),
                 (Some(0), PaymentStatus::Failed, Some(NO_ROUTE))
             );
-            assert_eq!(emitted_reasons(&node), vec![Some(NO_ROUTE)]);
+            assert_eq!(emitted_reasons(&sink), vec![Some(NO_ROUTE)]);
         }
 
         #[test]
@@ -10768,8 +9656,8 @@ pub(crate) mod tests {
                     lightning::io::ErrorKind::TimedOut,
                 ] {
                     let store = SharedBarrierTestStore::new();
-                    let (node, handler) =
-                        node_and_event_handler_with_hooks(store.clone(), None, None);
+                    let (node, handler, sink) =
+                        node_and_event_handler_with_hooks_and_sink(store.clone(), None, None);
                     seed(&node, PaymentStatus::Failed, Some(0), 5_000, None);
                     *store.payment_write_error.lock().unwrap() = kind;
                     let flag = if after_commit {
@@ -10797,7 +9685,7 @@ pub(crate) mod tests {
                         .block_on(handler.handle_event(failed(0, NO_ROUTE)))
                         .is_err());
                     assert_eq!(persisted(&store), (Some(0), PaymentStatus::Failed, landed));
-                    assert_eq!(emitted_reasons(&node), Vec::new());
+                    assert_eq!(emitted_reasons(&sink), Vec::new());
                 }
             }
         }
@@ -11213,38 +10101,31 @@ pub(crate) mod tests {
                 .unwrap()
         }
 
-        fn take_events(node: &crate::Node) -> Vec<Event> {
-            node.runtime.block_on(async {
-                let mut events = Vec::new();
-                while let Some(event) = node.event_queue.next_event() {
-                    events.push(event);
-                    node.event_queue.event_handled().await.unwrap();
-                }
-                events
-            })
+        fn take_events(sink: &RecordingEventSink) -> Vec<Event> {
+            sink.drain_events()
         }
 
         #[test]
         fn an_attempt_after_the_first_binds_its_events_to_the_record() {
-            let (node, handler) = test_node_and_event_handler();
+            let (node, handler, sink) = test_node_and_event_handler_with_sink();
             seed_attempt(&node, PaymentStatus::Pending, Some(1));
 
             handle(&node, &handler, sent(attempt_id(&hash(), 1)));
             let stored = record(&node);
             assert_eq!(stored.details.status, PaymentStatus::Succeeded);
             assert_eq!(stored.attempt, Some(1));
-            match take_events(&node).as_slice() {
+            match take_events(&sink).as_slice() {
                 [Event::PaymentSuccessful { payment_id, .. }] => {
                     assert_eq!(*payment_id, PaymentId(hash().0))
                 }
                 other => panic!("expected one PaymentSuccessful, got {:?}", other),
             }
 
-            let (node, handler) = test_node_and_event_handler();
+            let (node, handler, sink) = test_node_and_event_handler_with_sink();
             seed_attempt(&node, PaymentStatus::Pending, Some(1));
             handle(&node, &handler, failed(attempt_id(&hash(), 1)));
             assert_eq!(record(&node).details.status, PaymentStatus::Failed);
-            match take_events(&node).as_slice() {
+            match take_events(&sink).as_slice() {
                 [Event::PaymentFailed { payment_id, .. }] => {
                     assert_eq!(*payment_id, PaymentId(hash().0))
                 }
@@ -11254,7 +10135,7 @@ pub(crate) mod tests {
 
         #[test]
         fn a_replayed_failure_of_an_earlier_attempt_never_releases_the_next() {
-            let (node, handler) = test_node_and_event_handler();
+            let (node, handler, sink) = test_node_and_event_handler_with_sink();
             seed_attempt(&node, PaymentStatus::Pending, Some(1));
 
             handle(&node, &handler, failed(attempt_id(&hash(), 0)));
@@ -11263,7 +10144,7 @@ pub(crate) mod tests {
                 (stored.details.status, stored.attempt),
                 (PaymentStatus::Pending, Some(1))
             );
-            assert!(take_events(&node).is_empty());
+            assert!(take_events(&sink).is_empty());
             assert_eq!(
                 next_attempt(Some(&stored), None, FIRST_NUMBERED_ATTEMPT),
                 Err(SendRefusal::InFlightOrSucceeded {
@@ -11278,20 +10159,20 @@ pub(crate) mod tests {
 
         #[test]
         fn a_record_from_older_code_binds_its_failure_as_attempt_zero() {
-            let (node, handler) = test_node_and_event_handler();
+            let (node, handler, sink) = test_node_and_event_handler_with_sink();
             seed_attempt(&node, PaymentStatus::Pending, None);
 
             handle(&node, &handler, failed(PaymentId(hash().0)));
             assert_eq!(record(&node).details.status, PaymentStatus::Failed);
             assert!(matches!(
-                take_events(&node).as_slice(),
+                take_events(&sink).as_slice(),
                 [Event::PaymentFailed { .. }]
             ));
         }
 
         #[test]
         fn an_outbound_event_never_changes_an_inbound_record_under_its_id() {
-            let (node, handler) = test_node_and_event_handler();
+            let (node, handler, sink) = test_node_and_event_handler_with_sink();
             let inbound = StoredPaymentDetails::new_unemitted(bolt11_details(
                 PaymentDirection::Inbound,
                 PaymentStatus::Pending,
@@ -11302,7 +10183,7 @@ pub(crate) mod tests {
             handle(&node, &handler, failed(PaymentId(hash().0)));
             handle(&node, &handler, sent(PaymentId(hash().0)));
             assert_eq!(record(&node), inbound);
-            assert!(take_events(&node).is_empty());
+            assert!(take_events(&sink).is_empty());
         }
 
         #[test]
@@ -11325,5 +10206,612 @@ pub(crate) mod tests {
             assert_eq!(by_hash.status, PaymentStatus::Pending);
             assert_eq!(node.payment(&attempt_id(&hash(), 1)).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn payment_claimed_revalidates_hash_barrier_after_concurrent_remove_payment() {
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let store = SharedBarrierTestStore::new();
+        let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
+        let node = Arc::new(node);
+        let handler = Arc::new(handler);
+
+        let preimage = PaymentPreimage([0xd1; 32]);
+        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+        let secret = PaymentSecret([0xd2; 32]);
+        let payment_id = PaymentId([0xd3; 32]);
+        assert_ne!(payment_id.0, hash.0);
+        let amount_msat = 60_000;
+
+        node.runtime
+            .block_on(node.payment_store.insert(PaymentDetails::new(
+                payment_id,
+                PaymentKind::Bolt11 {
+                    hash,
+                    preimage: Some(preimage),
+                    secret: Some(secret),
+                    counterparty_skimmed_fee_msat: None,
+                },
+                Some(amount_msat),
+                None,
+                PaymentDirection::Inbound,
+                PaymentStatus::Pending,
+            )))
+            .unwrap();
+        let ev = bolt11_claimed_event(payment_id, hash, Some(preimage), secret, amount_msat);
+        let (entered, release) = sink.gate_next_on_event();
+
+        let claim_handler = Arc::clone(&handler);
+        let claim_runtime = Arc::clone(&node.runtime);
+        let claim_thread =
+            std::thread::spawn(move || claim_runtime.block_on(claim_handler.handle_event(ev)));
+
+        node.runtime.block_on(entered.notified());
+        // During the unlocked `on_event` gap, remove_payment clears the barrier and payment record.
+        node.remove_payment(&payment_id).unwrap();
+        assert_eq!(
+            node.inbound_payment_by_hash(&hash).unwrap(),
+            crate::InboundPaymentLookup::None
+        );
+
+        release.notify_one();
+        claim_thread.join().unwrap().unwrap();
+        assert!(matches!(
+            node.inbound_payment_by_hash(&hash).unwrap(),
+            crate::InboundPaymentLookup::Claimed { details } if details.id == payment_id
+        ));
+        assert_eq!(
+            node.payment(&payment_id).unwrap().unwrap().status,
+            PaymentStatus::Succeeded
+        );
+        assert!(node.is_claim_committed(hash, payment_id).unwrap());
+    }
+
+    #[test]
+    fn payment_claimed_permanent_sink_error_still_commits_succeeded_and_barrier() {
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let store = SharedBarrierTestStore::new();
+        let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
+
+        let preimage = PaymentPreimage([0xe1; 32]);
+        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+        let secret = PaymentSecret([0xe2; 32]);
+        let payment_id = PaymentId([0xe3; 32]);
+        let amount_msat = 70_000;
+
+        node.runtime
+            .block_on(node.payment_store.insert(PaymentDetails::new(
+                payment_id,
+                PaymentKind::Bolt11 {
+                    hash,
+                    preimage: Some(preimage),
+                    secret: Some(secret),
+                    counterparty_skimmed_fee_msat: None,
+                },
+                Some(amount_msat),
+                None,
+                PaymentDirection::Inbound,
+                PaymentStatus::Pending,
+            )))
+            .unwrap();
+        sink.fail_permanent.store(true, Ordering::SeqCst);
+
+        let ev = bolt11_claimed_event(payment_id, hash, Some(preimage), secret, amount_msat);
+        node.runtime.block_on(handler.handle_event(ev)).unwrap();
+
+        let stored = node
+            .payment_store
+            .get_stored(&payment_id)
+            .await_sync(&node.runtime);
+        assert_eq!(stored.details.status, PaymentStatus::Succeeded);
+        assert!(stored.emitted_claim_ids.contains(&payment_id));
+        assert!(matches!(
+            node.inbound_payment_by_hash(&hash).unwrap(),
+            crate::InboundPaymentLookup::Claimed { details } if details.id == payment_id
+        ));
+        assert!(handler
+            .pending_claim_commits
+            .lock()
+            .expect("lock")
+            .is_empty());
+        handler.drain_pending_batch_commits();
+        assert!(sink.drain_released_commits().is_empty());
+    }
+
+    #[test]
+    fn transient_sink_error_backs_off_and_wakes_immediately_on_processor_stop() {
+        let store = SharedBarrierTestStore::new();
+        let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
+        sink.fail_transient.store(true, Ordering::SeqCst);
+        let event = LdkEvent::ChannelReady {
+            channel_id: ChannelId([0x71; 32]),
+            user_channel_id: 1,
+            counterparty_node_id: node.node_id(),
+            channel_type: lightning_types::features::ChannelTypeFeatures::empty(),
+            funding_txo: None,
+            user_splice_id: None,
+        };
+
+        let started = std::time::Instant::now();
+        let stop_sender = node.background_processor_stop_sender.clone();
+        let res = node.runtime.block_on(async {
+            let wake = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let _ = stop_sender.send(());
+            });
+            let res = handler.handle_event(event).await;
+            wake.await.unwrap();
+            res
+        });
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "backoff must wake immediately on processor_stop, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn multi_step_arm_transient_failure_withholds_arm_commits_and_replays_cleanly() {
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::transaction::Version;
+        use bitcoin::{OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+        use lightning::chain::chaininterface::{ChannelFunding, FundingPurpose};
+
+        struct FailNthSink {
+            fail_on_call: std::sync::atomic::AtomicUsize,
+            calls: std::sync::atomic::AtomicUsize,
+            events: Mutex<Vec<Event>>,
+            released: Arc<Mutex<Vec<Event>>>,
+        }
+
+        impl EventSink for FailNthSink {
+            fn on_event<'a>(
+                &'a self,
+                event: &'a Event,
+                _delivery: EventDelivery,
+            ) -> Pin<Box<dyn Future<Output = Result<EventCommit, EventSinkError>> + Send + 'a>>
+            {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let fail_on = self.fail_on_call.load(Ordering::SeqCst);
+                let ev = event.clone();
+                let released = Arc::clone(&self.released);
+                Box::pin(async move {
+                    if fail_on != 0 && call == fail_on {
+                        return Err(EventSinkError::Transient("injected nth failure".into()));
+                    }
+                    self.events.lock().expect("lock").push(ev.clone());
+                    Ok(EventCommit::new(move || {
+                        released.lock().expect("lock").push(ev);
+                    }))
+                })
+            }
+
+            fn on_splice_watch_changed(&self) {}
+        }
+
+        let store = SharedBarrierTestStore::new();
+        let mut config = Config::default();
+        config.network = bitcoin::Network::Regtest;
+        let mut builder = crate::Builder::from_config(config);
+        builder.set_log_facade_logger();
+        let node = builder
+            .build_with_store(NodeEntropy::from_seed_bytes([43; 64]), store)
+            .unwrap();
+        let sink = Arc::new(FailNthSink {
+            fail_on_call: std::sync::atomic::AtomicUsize::new(3),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+            released: Arc::new(Mutex::new(Vec::new())),
+        });
+        node.set_event_sink(Arc::clone(&sink) as Arc<dyn EventSink>)
+            .unwrap();
+        let handler = event_handler_for(&node);
+        let cp = PublicKey::from_str(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let wallet_script = node
+            .onchain_payment()
+            .new_address()
+            .unwrap()
+            .script_pubkey();
+
+        // Call 1: earlier healthy event in the same batch.
+        let healthy = LdkEvent::ChannelReady {
+            channel_id: ChannelId([0x60; 32]),
+            user_channel_id: 1,
+            counterparty_node_id: cp,
+            channel_type: lightning_types::features::ChannelTypeFeatures::empty(),
+            funding_txo: None,
+            user_splice_id: None,
+        };
+        node.runtime
+            .block_on(handler.handle_event(healthy))
+            .unwrap();
+
+        // Seed a signed splice round on channel 0x61 so ChannelClosed emits ChannelClosed (call 2)
+        // followed by SpliceDiscarded (call 3, which fails transiently).
+        let channel_id = ChannelId([0x61; 32]);
+        let splice_out = TxOut {
+            value: Amount::from_sat(400_000),
+            script_pubkey: ScriptBuf::new(),
+        };
+        let contribution = crate::wallet::test_utils::test_funding_contribution_with_outputs(
+            300,
+            253,
+            std::slice::from_ref(&splice_out),
+        )
+        .with_user_splice_id(61);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x61; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(50_000),
+                    script_pubkey: wallet_script,
+                },
+                splice_out,
+            ],
+        };
+        let txid = tx.compute_txid();
+        let candidates = vec![FundingCandidate {
+            txid,
+            channels: vec![ChannelFunding {
+                counterparty_node_id: cp,
+                channel_id,
+                purpose: FundingPurpose::Splice,
+                contribution: Some(contribution),
+            }],
+        }];
+        node.runtime
+            .block_on(node.wallet.record_signed_funding(&tx, &candidates))
+            .unwrap();
+        node.runtime
+            .block_on(node.wallet.record_broadcast_splice_round(channel_id, txid))
+            .unwrap();
+
+        let closed = LdkEvent::ChannelClosed {
+            channel_id,
+            user_channel_id: 2,
+            reason: ClosureReason::CounterpartyForceClosed {
+                peer_msg: UntrustedString("bye".into()),
+            },
+            counterparty_node_id: Some(cp),
+            channel_capacity_sats: None,
+            channel_funding_txo: None,
+            last_local_balance_msat: None,
+        };
+        assert!(node
+            .runtime
+            .block_on(handler.handle_event(closed.clone()))
+            .is_err());
+
+        // Batch drain releases ONLY the earlier healthy event, zero commits from the failed arm.
+        handler.drain_pending_batch_commits();
+        let released = std::mem::take(&mut *sink.released.lock().expect("lock"));
+        assert_eq!(released.len(), 1);
+        assert!(matches!(released[0], Event::ChannelReady { .. }));
+
+        // Replay succeeds: both ChannelClosed and SpliceDiscarded commits release once.
+        sink.fail_on_call.store(0, Ordering::SeqCst);
+        node.runtime.block_on(handler.handle_event(closed)).unwrap();
+        handler.drain_pending_batch_commits();
+        let released_after = std::mem::take(&mut *sink.released.lock().expect("lock"));
+        assert_eq!(released_after.len(), 2);
+        assert!(matches!(released_after[0], Event::ChannelClosed { .. }));
+        assert!(matches!(released_after[1], Event::SpliceDiscarded { .. }));
+    }
+
+    #[test]
+    fn concurrent_channel_closed_and_distinct_discard_funding_arms_track_independently() {
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::transaction::Version;
+        use bitcoin::{OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+        use lightning::chain::chaininterface::{ChannelFunding, FundingPurpose};
+
+        let store = SharedBarrierTestStore::new();
+        let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
+        let cp = PublicKey::from_str(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let wallet_script = node
+            .onchain_payment()
+            .new_address()
+            .unwrap()
+            .script_pubkey();
+        let ch_closed = ChannelId([0x71; 32]);
+        let ch_discard = ChannelId([0x72; 32]);
+
+        let seed_round = |channel_id: ChannelId, byte: u8, splice_id: u128| {
+            let splice_out = TxOut {
+                value: Amount::from_sat(300_000),
+                script_pubkey: ScriptBuf::new(),
+            };
+            let contribution = crate::wallet::test_utils::test_funding_contribution_with_outputs(
+                300,
+                253,
+                std::slice::from_ref(&splice_out),
+            )
+            .with_user_splice_id(splice_id);
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([byte; 32]), 0),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                }],
+                output: vec![
+                    TxOut {
+                        value: Amount::from_sat(50_000),
+                        script_pubkey: wallet_script.clone(),
+                    },
+                    splice_out,
+                ],
+            };
+            let txid = tx.compute_txid();
+            let candidates = vec![FundingCandidate {
+                txid,
+                channels: vec![ChannelFunding {
+                    counterparty_node_id: cp,
+                    channel_id,
+                    purpose: FundingPurpose::Splice,
+                    contribution: Some(contribution),
+                }],
+            }];
+            node.runtime
+                .block_on(node.wallet.record_signed_funding(&tx, &candidates))
+                .unwrap();
+            txid
+        };
+
+        let closed_txid = seed_round(ch_closed, 0x81, 81);
+        node.runtime
+            .block_on(
+                node.wallet
+                    .record_broadcast_splice_round(ch_closed, closed_txid),
+            )
+            .unwrap();
+        let discard_txid_1 = seed_round(ch_discard, 0x82, 82);
+        let discard_txid_2 = Txid::from_byte_array([0x83; 32]);
+
+        let closed_ev = LdkEvent::ChannelClosed {
+            channel_id: ch_closed,
+            user_channel_id: 1,
+            reason: ClosureReason::CounterpartyForceClosed {
+                peer_msg: UntrustedString("closed".into()),
+            },
+            counterparty_node_id: Some(cp),
+            channel_capacity_sats: None,
+            channel_funding_txo: None,
+            last_local_balance_msat: None,
+        };
+        let discard_1 = LdkEvent::DiscardFunding {
+            channel_id: ch_discard,
+            funding_info: FundingInfo::OutPoint {
+                outpoint: LdkOutPoint {
+                    txid: discard_txid_1,
+                    index: 0,
+                },
+            },
+        };
+        let discard_2 = LdkEvent::DiscardFunding {
+            channel_id: ch_discard,
+            funding_info: FundingInfo::OutPoint {
+                outpoint: LdkOutPoint {
+                    txid: discard_txid_2,
+                    index: 0,
+                },
+            },
+        };
+
+        // Fail all three transiently in one pass (short-circuiting backoff via stop signal).
+        sink.fail_transient.store(true, Ordering::SeqCst);
+        let _ = node.background_processor_stop_sender.send(());
+        assert!(node
+            .runtime
+            .block_on(handler.handle_event(closed_ev.clone()))
+            .is_err());
+        assert!(node
+            .runtime
+            .block_on(handler.handle_event(discard_1.clone()))
+            .is_err());
+        assert!(node
+            .runtime
+            .block_on(handler.handle_event(discard_2.clone()))
+            .is_err());
+
+        assert_eq!(handler.arm_retries.lock().expect("lock").len(), 3);
+        handler.drain_pending_batch_commits();
+        assert!(sink.drain_released_commits().is_empty());
+
+        sink.fail_transient.store(false, Ordering::SeqCst);
+        node.runtime
+            .block_on(handler.handle_event(closed_ev))
+            .unwrap();
+        node.runtime
+            .block_on(handler.handle_event(discard_1))
+            .unwrap();
+        node.runtime
+            .block_on(handler.handle_event(discard_2))
+            .unwrap();
+        assert!(handler.arm_retries.lock().expect("lock").is_empty());
+
+        handler.drain_pending_batch_commits();
+        let released = sink.drain_released_commits();
+        assert_eq!(released.len(), 4);
+        assert!(released.iter().any(
+            |e| matches!(e, Event::ChannelClosed { channel_id, .. } if *channel_id == ch_closed)
+        ));
+        assert!(released.iter().any(|e| matches!(
+            e,
+            Event::SpliceDiscarded {
+                user_splice_id: Some(UserSpliceId(81)),
+                ..
+            }
+        )));
+        assert_eq!(
+            released
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::SpliceDiscarded {
+                        user_splice_id: Some(UserSpliceId(82)),
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn post_sink_payment_claimed_store_failure_backs_off_and_wakes_on_stop() {
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let store = SharedBarrierTestStore::new();
+        let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
+
+        let preimage = PaymentPreimage([0xf1; 32]);
+        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+        let secret = PaymentSecret([0xf2; 32]);
+        let payment_id = PaymentId([0xf3; 32]);
+        let amount_msat = 80_000;
+
+        node.runtime
+            .block_on(node.payment_store.insert(PaymentDetails::new(
+                payment_id,
+                PaymentKind::Bolt11 {
+                    hash,
+                    preimage: Some(preimage),
+                    secret: Some(secret),
+                    counterparty_skimmed_fee_msat: None,
+                },
+                Some(amount_msat),
+                None,
+                PaymentDirection::Inbound,
+                PaymentStatus::Pending,
+            )))
+            .unwrap();
+
+        // Fail post-sink payment_store updates transiently while EventSink::on_event succeeds.
+        store.fail_payment_writes.store(true, Ordering::SeqCst);
+        let ev = bolt11_claimed_event(payment_id, hash, Some(preimage), secret, amount_msat);
+
+        let start = std::time::Instant::now();
+        let err = node.runtime.block_on(handler.handle_event(ev.clone()));
+        assert!(err.is_err());
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "post-sink store failure must back off instead of busy-spinning, took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(sink.events.lock().expect("lock").len(), 1);
+
+        // Next failure would sleep 500 ms unless processor_stop wakes it promptly.
+        let stop_sender = node.background_processor_stop_sender.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = stop_sender.send(());
+        });
+        let start_stop = std::time::Instant::now();
+        let err2 = node.runtime.block_on(handler.handle_event(ev.clone()));
+        assert!(err2.is_err());
+        assert!(
+            start_stop.elapsed() < Duration::from_millis(350),
+            "post-sink backoff must wake on processor_stop, took {:?}",
+            start_stop.elapsed()
+        );
+
+        // Once the store recovers, replay finishes without re-calling EventSink::on_event.
+        store.fail_payment_writes.store(false, Ordering::SeqCst);
+        node.runtime.block_on(handler.handle_event(ev)).unwrap();
+        assert_eq!(sink.events.lock().expect("lock").len(), 1);
+        assert!(node.is_claim_committed(hash, payment_id).unwrap());
+    }
+
+    #[test]
+    fn channel_close_commit_state_tracks_replays_and_unhandled_closes() {
+        let state = ChannelCloseCommitState::new();
+        let ch = ChannelId([0xaa; 32]);
+        let cp = PublicKey::from_str(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let tracked_event = LdkEvent::ChannelReady {
+            channel_id: ch,
+            user_channel_id: 1,
+            counterparty_node_id: cp,
+            channel_type: lightning_types::features::ChannelTypeFeatures::empty(),
+            funding_txo: None,
+            user_splice_id: None,
+        };
+
+        assert!(!state.is_committed(ch));
+
+        // A tracked replay followed by multiple sleeper drain marks keeps the gate closed.
+        state.record_replayed_event(tracked_event.clone());
+        state.mark_event_batch_drained();
+        state.mark_event_batch_drained();
+        assert!(!state.is_committed(ch));
+
+        // Excluded chain-monitor events never pin the startup gate once tracked replays clear.
+        let spendable = LdkEvent::SpendableOutputs {
+            outputs: Vec::new(),
+            channel_id: Some(ch),
+            counterparty_node_id: Some(cp),
+        };
+        let bump = LdkEvent::BumpTransaction(BumpTransactionEvent::HTLCResolution {
+            channel_id: ch,
+            counterparty_node_id: cp,
+            claim_id: lightning::chain::ClaimId([0xbb; 32]),
+            target_feerate_sat_per_1000_weight: 500,
+            htlc_descriptors: Vec::new(),
+            tx_lock_time: LockTime::ZERO,
+        });
+        state.record_replayed_event(spendable);
+        state.record_replayed_event(bump);
+
+        // Clearing the tracked replay and draining a clean batch opens the startup gate.
+        state.clear_replayed_event(&tracked_event);
+        state.mark_event_batch_drained();
+        assert!(state.is_committed(ch));
+
+        // A ChannelClosed stays uncommitted while Unhandled, even across a completed CM persist.
+        state.mark_channel_closed_unhandled(ch);
+        assert!(!state.is_committed(ch));
+        let persist_while_unhandled = state.begin_cm_persist();
+        state.finish_cm_persist(persist_while_unhandled);
+        assert!(!state.is_committed(ch));
+
+        // A persist begun before record_channel_closed cannot commit the close.
+        let stale_persist = state.begin_cm_persist();
+        state.record_channel_closed(ch);
+        state.finish_cm_persist(stale_persist);
+        assert!(!state.is_committed(ch));
+
+        // A failed persist (begin without finish) leaves the close uncommitted.
+        let _failed_persist = state.begin_cm_persist();
+        assert!(!state.is_committed(ch));
+
+        // A persist begun and finished after record_channel_closed commits the close.
+        let committing_persist = state.begin_cm_persist();
+        assert!(!state.is_committed(ch));
+        state.finish_cm_persist(committing_persist);
+        assert!(state.is_committed(ch));
     }
 }

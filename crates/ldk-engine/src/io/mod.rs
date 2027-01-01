@@ -27,11 +27,6 @@ pub mod vss_store;
 #[cfg(feature = "storage-vss")]
 mod vss_versions;
 
-/// The event queue will be persisted under this key.
-pub(crate) const EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE: &str = "";
-pub(crate) const EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
-pub(crate) const EVENT_QUEUE_PERSISTENCE_KEY: &str = "events";
-
 /// The peer information will be persisted under this key.
 pub(crate) const PEER_INFO_PERSISTENCE_PRIMARY_NAMESPACE: &str = "";
 pub(crate) const PEER_INFO_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";

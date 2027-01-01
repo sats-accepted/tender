@@ -4328,7 +4328,7 @@ mod tests {
             report::causes(&error),
             format!(
                 "the node stopped, but 2 of the wallet's write tasks still ran after 10s (the \
-                 wallet's event loop had ended on: marking an event of the node's handled: {})",
+                 wallet's event loop had ended on: reading node state for an activity entry: {})",
                 NodeError::PersistenceFailed
             )
         );
@@ -4336,7 +4336,7 @@ mod tests {
 
     /// A loop error with a cause of its own, which a message must keep.
     fn event_unhandled() -> Arc<Unhandled> {
-        Arc::new(Unhandled::EventHandled(NodeError::PersistenceFailed))
+        Arc::new(Unhandled::ActivityNode(NodeError::PersistenceFailed))
     }
 
     #[test]
@@ -4346,7 +4346,7 @@ mod tests {
         assert_eq!(
             report::causes(&error),
             format!(
-                "the event loop ended on an error: marking an event of the node's handled: {}",
+                "the event loop ended on an error: reading node state for an activity entry: {}",
                 NodeError::PersistenceFailed
             )
         );
@@ -4364,8 +4364,8 @@ mod tests {
         assert_eq!(
             failed(Some(event_unhandled())),
             format!(
-                "stopping the node (the wallet's event loop had ended on: marking an event of the \
-                 node's handled: {}): {}",
+                "stopping the node (the wallet's event loop had ended on: reading node state for \
+                 an activity entry: {}): {}",
                 NodeError::PersistenceFailed,
                 NodeError::NotRunning
             )
@@ -4389,7 +4389,7 @@ mod tests {
             reported,
             format!(
                 "stopping the node: the runtime shut down (the wallet's event loop had ended on: \
-                 marking an event of the node's handled: {}): {cause}",
+                 reading node state for an activity entry: {}): {cause}",
                 NodeError::PersistenceFailed
             )
         );
@@ -5344,6 +5344,58 @@ mod tests {
             assert!(stop_began.elapsed() < Duration::from_secs(5));
             assert!(scan_dropped.load(Ordering::Acquire));
             assert_eq!(Arc::strong_count(&memory), 1);
+        });
+    }
+
+    #[test]
+    fn cancelled_launch_drops_started_cleanly_without_deadlock_while_callback_holds_node() {
+        let esplora = StubEsplora::start();
+        let settings = offline(&esplora);
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let started = build_and_start(
+            &settings,
+            None,
+            &vector(),
+            &handle,
+            PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+            false,
+            || Ok(()),
+            unexpected_fail_stop,
+        )
+        .unwrap();
+        let node = Arc::clone(&started.inner.as_ref().unwrap().node);
+        let weak_node = Arc::downgrade(&node);
+        assert!(node.status().is_running);
+
+        runtime.block_on(async move {
+            // Hold an upgraded Arc<Node> on a task (like an in-flight on_event callback) until
+            // Started::drop's spawned async stop_async brings the node down.
+            let callback = tokio::spawn(async move {
+                while node.status().is_running {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(node);
+            });
+            drop(started);
+            tokio::time::timeout(Duration::from_secs(10), callback)
+                .await
+                .expect("Started::drop deadlocked while callback held Arc<Node>")
+                .unwrap();
+            // Wait for Started::drop's spawned cleanup task to drop its final Arc<Node>.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while weak_node.strong_count() > 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "Arc<Node> leaked after Started::drop"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         });
     }
 }

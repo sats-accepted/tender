@@ -260,8 +260,6 @@ pub enum Unhandled {
     ActivityUnfinished(#[source] JoinError),
     #[error("reading the clock to tell which invoices have expired: it is before the Unix epoch")]
     Clock(#[source] SystemTimeError),
-    #[error("marking an event of the node's handled")]
-    EventHandled(#[source] NodeError),
     #[error(
         "telling whether {} expired (failed on invoice {failed})",
         format_invoices(payment_hashes)
@@ -582,7 +580,7 @@ fn is_transient_splice_in(err: &SpliceInError) -> bool {
 fn is_transient_unhandled(err: &Unhandled) -> bool {
     match err {
         Unhandled::Activity(err) => is_transient_activity_store(err),
-        Unhandled::ActivityNode(err) | Unhandled::EventHandled(err) => is_transient_node(err),
+        Unhandled::ActivityNode(err) => is_transient_node(err),
         Unhandled::ActivityUnfinished(join)
         | Unhandled::ExpiryUnfinished { source: join, .. }
         | Unhandled::ListUnspent(join)
@@ -716,6 +714,8 @@ pub(crate) enum PostEventWork {
     Commit(PostEventCommit),
     Drain(oneshot::Sender<()>),
     SpliceWatchChanged,
+    #[cfg(test)]
+    Sync(oneshot::Sender<()>),
 }
 
 /// Handles created before `Node::start()` so `NodeEventSink` can enqueue commits from initial
@@ -1196,6 +1196,45 @@ impl Events {
         })
     }
 
+    #[cfg(all(test, feature = "storage-vss"))]
+    pub(crate) fn phase2_tx_slot(&self) -> Option<Phase2TxSlot> {
+        self.running
+            .as_ref()
+            .map(|running| Arc::clone(&running.phase2_tx_slot))
+    }
+
+    #[cfg(all(test, feature = "storage-vss"))]
+    pub(crate) fn push_test_event(slot: &Phase2TxSlot, event: WalletEvent) {
+        send_phase2(
+            slot,
+            PostEventWork::Commit(PostEventCommit {
+                activity_step: PostEventActivityStep::None,
+                finalize_ln_receive: None,
+                finalize_onchain_entries: Vec::new(),
+                items: vec![PostEventItem::WalletEvent(event)],
+                onchain_synced_txs: None,
+                remove_deadline: None,
+                run_splice_in_drive: false,
+                settle_open_sends: false,
+            }),
+        );
+    }
+
+    #[cfg(all(test, feature = "storage-vss"))]
+    pub(crate) fn test_with_phase2(phase2_tx_slot: Phase2TxSlot, task: JoinHandle<bool>) -> Self {
+        let channels = EventChannels::new();
+        let (deadlines, _) = mpsc::channel(DEADLINE_CAPACITY);
+        Self {
+            running: Some(Running {
+                phase2_tx_slot,
+                task,
+            }),
+            deadlines,
+            end: channels.end,
+            template: channels.template,
+        }
+    }
+
     pub(crate) fn subscribe(&self) -> Subscription {
         Subscription(self.template.resubscribe())
     }
@@ -1404,31 +1443,6 @@ fn replay_one_event(
             SpliceInStoreError::Activity { source, .. } => RepairError::Activity(*source),
             SpliceInStoreError::Kv(source) => RepairError::Kv(source),
         })?;
-    Ok(())
-}
-
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "replay hooks inject store, activity store, channels, runtime, event source, ack, failure lookup, and send oracle"
-)]
-fn replay_queued_events_with(
-    kv: &KvStore,
-    activity: &ActivityStore,
-    channels: &[ChannelDetails],
-    runtime: &Handle,
-    source: &impl ActivitySource,
-    next_event: impl Fn() -> Option<Event>,
-    event_handled: impl Fn() -> Result<(), NodeError>,
-    failure: impl Fn(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
-    ask: impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
-) -> Result<(), RepairError> {
-    while let Some(event) = next_event() {
-        replay_one_event(
-            kv, activity, channels, runtime, source, &event, &failure, &ask,
-        )?;
-        event_handled().map_err(RepairError::EventHandled)?;
-    }
     Ok(())
 }
 
@@ -2194,6 +2208,10 @@ async fn handle_phase2(
                 Some(PostEventWork::SpliceWatchChanged) => {
                     splice_watch_pending.store(false, Ordering::Release);
                 }
+                #[cfg(test)]
+                Some(PostEventWork::Sync(ack_tx)) => {
+                    let _ = ack_tx.send(());
+                }
                 None => {
                     while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
                         broadcast_event(&subscriber_tx, WalletEvent::from(send_event));
@@ -2279,6 +2297,10 @@ async fn handle_phase2(
                         )
                         .await;
                         retry_step = if had_transient { retry_step.saturating_add(1) } else { 0 };
+                    }
+                    #[cfg(test)]
+                    PostEventWork::Sync(ack_tx) => {
+                        let _ = ack_tx.send(());
                     }
                     PostEventWork::Commit(commit) => {
                         let mut had_transient = false;
@@ -2476,83 +2498,6 @@ async fn run_phase2(
     clean
 }
 
-/// The loop's work from start to stop; it ends, with why, only on a failure.
-#[cfg(test)]
-#[expect(
-    dead_code,
-    reason = "retained for legacy unit tests while EventQueue remains"
-)]
-async fn handle(
-    node: &Arc<Node>,
-    kv: &KvStore,
-    startup: StartupState,
-    driver: Driver,
-    sender: &broadcast::Sender<WalletEvent>,
-    stop: &mut watch::Receiver<bool>,
-    new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
-) -> Result<(), Unhandled> {
-    let slot = Arc::new(Mutex::new(Some(sender.clone())));
-    let mut deadlines = Deadlines::default();
-    for (payment_hash, deadline) in startup.deadlines {
-        deadlines.add(payment_hash, deadline);
-    }
-    let splice_in_config = driver.config;
-    let mut state = LoopState {
-        activity: startup.activity,
-        deadlines,
-        driver,
-        hand_offs: startup.hand_offs,
-        index_scan: startup.index_scan,
-        max_activity_entries: startup.max_activity_entries,
-        pending_reconcile_candidate: None,
-        queued_onchain_send_events: startup.queued_onchain_send_events,
-        seen_deposits: startup.seen_deposits,
-        splice_in_config,
-        wallet_started_at_secs: startup.wallet_started_at_secs,
-    };
-    for splice_event in startup.splice_events {
-        let _ = sender.send(WalletEvent::from(splice_event));
-    }
-    if let Some(splice_event) = splice_in::drive(node, kv, &state.activity, &mut state.driver)
-        .await
-        .map_err(Unhandled::SpliceIn)?
-    {
-        let _ = sender.send(WalletEvent::from(splice_event));
-    }
-    loop {
-        expire_slot(node, kv, &mut state.deadlines, &slot).await?;
-        let wait = state.deadlines.wait(now()?);
-        let event = tokio::select! {
-            biased;
-            _ = stop.changed() => return Ok(()),
-            Some(send_event) = state.queued_onchain_send_events.recv() => {
-                let _ = sender.send(WalletEvent::from(send_event));
-                continue;
-            }
-            Some((payment_hash, deadline)) = new_deadlines.recv() => {
-                state.deadlines.add(payment_hash, deadline);
-                continue;
-            }
-            () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
-            starting = state.driver.queued() => {
-                if let Some(splice_event) =
-                    splice_in::start(node, kv, &state.activity, &mut state.driver, starting)
-                        .await
-                        .map_err(Unhandled::SpliceIn)?
-                {
-                    let _ = sender.send(WalletEvent::from(splice_event));
-                }
-                continue;
-            }
-            event = node.next_event_async() => event,
-        };
-        on_event(node, kv, &mut state, sender, &event, async || {
-            node.event_handled_async().await
-        })
-        .await?;
-    }
-}
-
 fn triggers_activity_reconcile(event: &Event) -> bool {
     matches!(
         event,
@@ -2566,120 +2511,6 @@ fn triggers_activity_reconcile(event: &Event) -> bool {
             | Event::SpliceNegotiationFailed { .. }
             | Event::SpliceTxStatusChanged { .. }
     )
-}
-
-/// Applies `event` to the wallet, then calls `acknowledge`, unless applying it failed.
-#[cfg(test)]
-async fn on_event(
-    node: &Arc<Node>,
-    kv: &KvStore,
-    state: &mut LoopState,
-    sender: &broadcast::Sender<WalletEvent>,
-    event: &Event,
-    acknowledge: impl AsyncFnOnce() -> Result<(), NodeError>,
-) -> Result<(), Unhandled> {
-    if let Some(event) = translate(event) {
-        if let WalletEvent::PaymentReceived { payment_hash } = event {
-            state.deadlines.remove(payment_hash);
-        }
-        // Recorded first, so a subscriber reading on the event finds it, and because
-        // `splice_in::handle_event` below holds a deposit while a paid invoice's row remains.
-        record(node, kv, event).await?;
-        // None subscribed is no failure: what changed is in the store.
-        let _ = sender.send(event);
-    }
-    if let Event::OnchainWalletSynced { txs, .. } = event
-        && !txs.is_empty()
-    {
-        let node_for_unspent = Arc::clone(node);
-        let unspent = Handle::current()
-            .spawn_blocking(move || node_for_unspent.onchain_payment().list_unspent())
-            .await
-            .map_err(Unhandled::ListUnspent)?;
-        // Before `splice_in::handle_event`: spec 03 orders this sync's `onchain_received` first.
-        for (txid, status) in detect_onchain_received(&mut state.seen_deposits, txs, &unspent) {
-            let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
-        }
-    }
-    let closed_type =
-        activity::handle_node_event(node, kv, &state.activity, event, activity::unix_now_secs())
-            .await
-            .map_err(|err| match err {
-                ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
-                ActivityHookError::Shutdown(source) => Unhandled::ActivityUnfinished(source),
-                ActivityHookError::Store(source) => Unhandled::Activity(source),
-            })?;
-    let onchain_send_events = onchain_sends::handle_event(node, kv, &state.activity, event)
-        .await
-        .map_err(Unhandled::OnchainSend)?;
-    for splice_event in splice_in::handle_event(node, kv, &state.activity, &mut state.driver, event)
-        .await
-        .map_err(Unhandled::SpliceIn)?
-    {
-        let _ = sender.send(WalletEvent::from(splice_event));
-    }
-    // An event not yet marked handled replays on the next start, which subscribers
-    // reading the store take in their stride.
-    acknowledge().await.map_err(Unhandled::EventHandled)?;
-    if let (Event::ChannelClosed { channel_id, .. }, Some(closing_type)) = (event, closed_type) {
-        let _ = sender.send(WalletEvent::ChannelClosed {
-            channel_id: *channel_id,
-            closing_type,
-        });
-    }
-    // After `acknowledge`: `SpliceNegotiationFailed` stays pending in LDK until handled, so a
-    // subscriber reading on `onchain_payment_failed` would otherwise still see `negotiating`.
-    while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
-        let _ = sender.send(WalletEvent::from(send_event));
-    }
-    for send_event in onchain_send_events {
-        let _ = sender.send(WalletEvent::from(send_event));
-    }
-    // Background index retry, pruning, and reconciliation run strictly after acknowledgement.
-    if !state.activity.index_snapshot().await.index_ready {
-        state.index_scan.spawn(
-            &Handle::current(),
-            state.activity.clone(),
-            "activity index scan retry",
-        );
-    }
-    if let Err(err) = state
-        .activity
-        .run_checkpoint_step(state.max_activity_entries, activity::unix_now_secs())
-        .await
-    {
-        log::warn!("activity checkpoint step failed: {err}");
-    }
-    if triggers_activity_reconcile(event) {
-        match balance::reconcile_balance_snapshot(
-            node,
-            kv,
-            &state.hand_offs,
-            state.splice_in_config,
-        )
-        .await
-        {
-            Ok(snapshot) => {
-                if let Err(err) = activity::reconcile_after_ack(
-                    node,
-                    kv,
-                    &state.activity,
-                    snapshot,
-                    state.wallet_started_at_secs,
-                    &mut state.pending_reconcile_candidate,
-                    activity::unix_now_secs(),
-                )
-                .await
-                {
-                    log::warn!("activity settled reconciliation failed: {err}");
-                }
-            }
-            Err(err) => {
-                log::warn!("reading balance snapshot for activity reconciliation failed: {err}");
-            }
-        }
-    }
-    Ok(())
 }
 
 impl Wallet {
@@ -2730,7 +2561,7 @@ mod tests {
 
     #[expect(
         clippy::unnecessary_wraps,
-        reason = "matches replay_queued_events_with's ask callback"
+        reason = "matches replay_one_event's ask callback"
     )]
     fn no_splices(_: OnchainSendId, _: SendQuery) -> Result<SendView, SettleError> {
         Ok(SendView::default())
@@ -3241,10 +3072,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_replay_persists_before_acknowledging_each_event() {
-        use std::cell::RefCell;
-        use std::collections::VecDeque;
-
+    fn startup_replay_persists_each_event() {
         use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
         use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
         use tender_ldk_engine::lightning_types::payment::PaymentSecret;
@@ -3270,7 +3098,7 @@ mod tests {
             .block_on(invoices::record(&kv, &bolt11, Capacity::Existing))
             .unwrap();
 
-        let queued = RefCell::new(VecDeque::from([
+        let events = [
             Event::PaymentReceiveFailed {
                 payment_hash: inv_hash,
                 reason: PaymentReceiveFailureReason::ExcessiveSkimmedFee {
@@ -3296,55 +3124,50 @@ mod tests {
                 payment_hash: None,
                 reason: None,
             },
-        ]));
-        let acks = std::cell::Cell::new(0usize);
+        ];
         let activity = ActivityStore::new(kv.clone());
-        replay_queued_events_with(
-            &kv,
-            &activity,
-            &[],
-            handle,
-            &NoopSource,
-            || queued.borrow().front().cloned(),
-            || {
-                acks.set(acks.get() + 1);
-                match acks.get() {
-                    1 => assert!(
+        for (i, event) in events.iter().enumerate() {
+            replay_one_event(
+                &kv,
+                &activity,
+                &[],
+                handle,
+                &NoopSource,
+                event,
+                &legacy,
+                &no_splices,
+            )
+            .unwrap();
+            match i {
+                0 => assert!(
+                    handle
+                        .block_on(kv.invoice(inv_hash))
+                        .unwrap()
+                        .unwrap()
+                        .failure
+                        .is_some()
+                ),
+                1 => {
+                    assert_eq!(
                         handle
                             .block_on(kv.invoice(inv_hash))
                             .unwrap()
                             .unwrap()
-                            .failure
-                            .is_some()
-                    ),
-                    2 => {
-                        assert_eq!(
-                            handle
-                                .block_on(kv.invoice(inv_hash))
-                                .unwrap()
-                                .unwrap()
-                                .failure,
-                            None
-                        );
-                        assert_eq!(
-                            handle.block_on(kv.read_open_invoice(inv_hash)).unwrap(),
-                            None
-                        );
-                    }
-                    3 => assert_eq!(
-                        handle.block_on(kv.send_failure(HASH)).unwrap(),
-                        Some(Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)))
-                    ),
-                    _ => {}
+                            .failure,
+                        None
+                    );
+                    assert_eq!(
+                        handle.block_on(kv.read_open_invoice(inv_hash)).unwrap(),
+                        None
+                    );
                 }
-                queued.borrow_mut().pop_front();
-                Ok(())
-            },
-            legacy,
-            no_splices,
-        )
-        .unwrap();
-        assert_eq!(acks.get(), 4);
+                2 => assert_eq!(
+                    handle.block_on(kv.send_failure(HASH)).unwrap(),
+                    Some(Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)))
+                ),
+                _ => {}
+            }
+        }
     }
 
     struct NoopSource;
@@ -3398,10 +3221,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_replay_passes_over_corrupt_send_record_and_acknowledges_event() {
-        use std::cell::RefCell;
-        use std::collections::VecDeque;
-
+    fn startup_replay_passes_over_corrupt_send_record() {
         let kv = KvStore::in_memory();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -3414,30 +3234,23 @@ mod tests {
         handle
             .block_on(kv.write(kv::PRIMARY, kv::SENDS_SECONDARY, &corrupt_key, raw.clone()))
             .unwrap();
-        let queued = RefCell::new(VecDeque::from([Event::PaymentFailed {
+        let event = Event::PaymentFailed {
             payment_id: PaymentId([5; 32]),
             payment_hash: Some(corrupt_hash),
             reason: Some(PaymentFailureReason::RouteNotFound),
-        }]));
-        let acks = std::cell::Cell::new(0usize);
+        };
         let activity = ActivityStore::new(kv.clone());
-        replay_queued_events_with(
+        replay_one_event(
             &kv,
             &activity,
             &[],
             handle,
             &NoopSource,
-            || queued.borrow().front().cloned(),
-            || {
-                acks.set(acks.get() + 1);
-                queued.borrow_mut().pop_front();
-                Ok(())
-            },
-            legacy,
-            no_splices,
+            &event,
+            &legacy,
+            &no_splices,
         )
         .unwrap();
-        assert_eq!(acks.get(), 1);
         assert_eq!(
             handle
                 .block_on(kv.read_optional(kv::PRIMARY, kv::SENDS_SECONDARY, &corrupt_key))
@@ -3527,29 +3340,77 @@ mod tests {
         )
     }
 
-    fn loop_state(kv: &KvStore) -> LoopState {
-        let config = SpliceInConfig {
-            lsp: usable_channel().counterparty.node_id,
-            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
-            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
-        };
-        LoopState {
-            activity: ActivityStore::new(kv.clone()),
-            deadlines: Deadlines::default(),
-            driver: Driver::new(config, SpliceSlot::default()),
-            hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
-            index_scan: IndexScanTask::default(),
-            max_activity_entries: MaxActivityEntries::default(),
-            pending_reconcile_candidate: None,
-            queued_onchain_send_events: kv.onchain_sends.attach_events(),
-            seen_deposits: HashMap::new(),
-            splice_in_config: config,
-            wallet_started_at_secs: 0,
+    struct DirectHarness {
+        activity: ActivityStore,
+        events: Events,
+        _node: Arc<Node>,
+        phase2_tx_slot: Phase2TxSlot,
+        sink: Arc<NodeEventSink>,
+    }
+
+    impl DirectHarness {
+        fn new(
+            handle: &Handle,
+            node: Arc<Node>,
+            kv: KvStore,
+            max_activity_entries: MaxActivityEntries,
+        ) -> Self {
+            let activity = ActivityStore::new(kv.clone());
+            let channels = EventChannels::new();
+            let config = SpliceInConfig {
+                lsp: usable_channel().counterparty.node_id,
+                max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+                max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            };
+            let sink = NodeEventSink::new(
+                Arc::downgrade(&node),
+                kv.clone(),
+                activity.clone(),
+                config.lsp,
+                Arc::clone(&channels.phase2_tx_slot),
+                Arc::clone(&channels.subscriber_tx_slot),
+                Arc::clone(&channels.end),
+                Arc::clone(&channels.splice_watch_pending),
+            );
+            let phase2_tx_slot = Arc::clone(&channels.phase2_tx_slot);
+            let startup = StartupState {
+                activity: activity.clone(),
+                channels,
+                deadlines: Vec::new(),
+                hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+                index_scan: IndexScanTask::default(),
+                max_activity_entries,
+                queued_onchain_send_events: kv.onchain_sends.attach_events(),
+                seen_deposits: HashMap::new(),
+                splice_events: Vec::new(),
+                wallet_started_at_secs: 0,
+            };
+            let events = Events::start(
+                handle,
+                Arc::clone(&node),
+                kv,
+                startup,
+                config,
+                SpliceSlot::default(),
+            );
+            Self {
+                activity,
+                events,
+                _node: node,
+                phase2_tx_slot,
+                sink,
+            }
+        }
+
+        async fn sync_phase2(&self) {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            send_phase2(&self.phase2_tx_slot, PostEventWork::Sync(ack_tx));
+            ack_rx.await.unwrap();
         }
     }
 
     #[test]
-    fn a_running_nodes_signature_of_a_send_is_acknowledged_only_once_it_is_recorded() {
+    fn a_running_nodes_signature_of_a_send_commits_only_once_it_is_recorded() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -3565,23 +3426,16 @@ mod tests {
         let signed = signature_of_a_send(&kv, handle, txid);
 
         let node = offline_node();
-        let mut state = loop_state(&kv);
-        let (sender, mut receiver) = broadcast::channel(BACKLOG);
+        let harness = DirectHarness::new(handle, node, kv.clone(), MaxActivityEntries::default());
+        let mut sub = harness.events.subscribe();
 
         is_refusing.store(true, Ordering::SeqCst);
-        let refused = handle.block_on(on_event(
-            &node,
-            &kv,
-            &mut state,
-            &sender,
-            &signed,
-            async || panic!("acknowledged though it was not recorded"),
-        ));
+        let refused = handle.block_on(harness.sink.on_event(&signed, EventDelivery::Live));
+        assert!(matches!(refused, Err(EventSinkError::Transient(_))));
         assert!(matches!(
-            refused,
-            Err(Unhandled::OnchainSend(SettleError::Kv(KvError::Io { .. })))
+            sub.0.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
         ));
-        assert!(receiver.try_recv().is_err());
 
         is_refusing.store(false, Ordering::SeqCst);
         let outside = OnchainSendId([0x42; 32]);
@@ -3589,77 +3443,40 @@ mod tests {
             id: outside,
             reason: OnchainSendFailure::Refused,
         });
-        let mut is_acknowledged = false;
-        let acknowledge = async || {
-            assert!(receiver.try_recv().is_err());
-            is_acknowledged = true;
-            Ok(())
-        };
-        handle
-            .block_on(on_event(
-                &node,
-                &kv,
-                &mut state,
-                &sender,
-                &signed,
-                acknowledge,
-            ))
+        let commit = handle
+            .block_on(harness.sink.on_event(&signed, EventDelivery::Live))
             .unwrap();
-        assert!(is_acknowledged);
-        assert_eq!(
-            receiver.try_recv(),
-            Ok(WalletEvent::OnchainPaymentFailed {
-                id: outside,
-                reason: OnchainSendFailure::Refused,
-            })
-        );
-        assert_eq!(
-            receiver.try_recv(),
-            Ok(WalletEvent::OnchainPaymentConfirming { id: SEND, txid })
-        );
+        // Phase 1 recorded durably, while Phase 2 has not broadcast the confirming event yet.
         let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
-        let Recorded::Signed(signed) = recorded.recorded else {
-            panic!("acknowledged before it was recorded");
+        let Recorded::Signed(recorded_signed) = recorded.recorded else {
+            panic!("not recorded in Phase 1");
         };
         assert_eq!(
-            signed.versions.iter().collect::<Vec<_>>(),
+            recorded_signed.versions.iter().collect::<Vec<_>>(),
             [&SignedVersion { txid, cost: None }]
         );
+
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+        let mut received = Vec::new();
+        while let Ok(ev) = sub.0.try_recv() {
+            received.push(ev);
+        }
+        assert!(
+            received.contains(&WalletEvent::OnchainPaymentFailed {
+                id: outside,
+                reason: OnchainSendFailure::Refused,
+            }),
+            "{received:?}"
+        );
+        assert!(
+            received.contains(&WalletEvent::OnchainPaymentConfirming { id: SEND, txid }),
+            "{received:?}"
+        );
     }
 
     #[test]
-    fn a_failed_acknowledgement_is_awaited_and_ends_the_event_in_error() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let handle = runtime.handle();
-        let kv = KvStore::in_memory();
-        let signed = signature_of_a_send(&kv, handle, Txid::from_byte_array([9; 32]));
-        let node = offline_node();
-        let mut state = loop_state(&kv);
-        let (sender, _) = broadcast::channel(BACKLOG);
-
-        let unacknowledged = handle.block_on(on_event(
-            &node,
-            &kv,
-            &mut state,
-            &sender,
-            &signed,
-            async || {
-                tokio::task::yield_now().await;
-                Err(NodeError::PersistenceFailed)
-            },
-        ));
-        assert!(matches!(
-            unacknowledged,
-            Err(Unhandled::EventHandled(NodeError::PersistenceFailed))
-        ));
-    }
-
-    #[test]
-    fn a_queued_signature_of_a_send_is_recorded_before_it_is_acknowledged_and_once_if_replayed() {
+    fn a_queued_signature_of_a_send_is_idempotent_across_replays() {
         let kv = KvStore::in_memory();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -3668,41 +3485,32 @@ mod tests {
         let handle = runtime.handle();
         let txid = Txid::from_byte_array([9; 32]);
         let signed = signature_of_a_send(&kv, handle, txid);
+        let activity = ActivityStore::new(kv.clone());
         for _ in 0..2 {
-            // The acknowledgement fails, so the next start gets the event again.
-            let replayed = replay_queued_events_with(
+            replay_one_event(
                 &kv,
-                &ActivityStore::new(kv.clone()),
+                &activity,
                 &[],
                 handle,
                 &NoopSource,
-                || Some(signed.clone()),
-                || {
-                    let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
-                    let Recorded::Signed(signed) = recorded.recorded else {
-                        panic!("acknowledged before it was recorded");
-                    };
-                    assert_eq!(
-                        signed.versions.iter().collect::<Vec<_>>(),
-                        [&SignedVersion { txid, cost: None }]
-                    );
-                    Err(NodeError::PersistenceFailed)
-                },
-                legacy,
-                no_splices,
+                &signed,
+                &legacy,
+                &no_splices,
+            )
+            .unwrap();
+            let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
+            let Recorded::Signed(recorded_signed) = recorded.recorded else {
+                panic!("not recorded");
+            };
+            assert_eq!(
+                recorded_signed.versions.iter().collect::<Vec<_>>(),
+                [&SignedVersion { txid, cost: None }]
             );
-            assert!(matches!(
-                replayed,
-                Err(RepairError::EventHandled(NodeError::PersistenceFailed))
-            ));
         }
     }
 
     #[test]
-    fn startup_replay_stops_on_io_or_event_handled_error() {
-        use std::cell::RefCell;
-        use std::collections::VecDeque;
-
+    fn startup_replay_stops_on_io_error() {
         use tender_ldk_engine::lightning::io;
         use tender_ldk_engine::lightning::util::persist::{
             KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
@@ -3761,58 +3569,28 @@ mod tests {
             .unwrap();
         let handle = runtime.handle();
 
-        let failing_kv = RefCell::new(VecDeque::from([Event::PaymentFailed {
+        let event = Event::PaymentFailed {
             payment_id: PaymentId([5; 32]),
             payment_hash: Some(HASH),
             reason: Some(PaymentFailureReason::RouteNotFound),
-        }]));
-        let acked = std::cell::Cell::new(false);
-        let err = replay_queued_events_with(
+        };
+        let err = replay_one_event(
             &kv,
             &ActivityStore::new(kv.clone()),
             &[],
             handle,
             &NoopSource,
-            || failing_kv.borrow().front().cloned(),
-            || {
-                acked.set(true);
-                failing_kv.borrow_mut().pop_front();
-                Ok(())
-            },
-            legacy,
-            no_splices,
+            &event,
+            &legacy,
+            &no_splices,
         )
         .unwrap_err();
-        assert!(!acked.get());
         assert!(matches!(err, RepairError::Kv(KvError::Io { .. })));
-
-        let failing_ack = VecDeque::from([Event::PaymentFailed {
-            payment_id: PaymentId([6; 32]),
-            payment_hash: None,
-            reason: None,
-        }]);
-        let err = replay_queued_events_with(
-            &kv,
-            &ActivityStore::new(kv.clone()),
-            &[],
-            handle,
-            &NoopSource,
-            || failing_ack.front().cloned(),
-            || Err(NodeError::PersistenceFailed),
-            legacy,
-            no_splices,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            RepairError::EventHandled(NodeError::PersistenceFailed)
-        ));
     }
 
     #[test]
     fn a_send_failure_the_node_recorded_or_that_is_stale_writes_no_send_row() {
         use std::cell::RefCell;
-        use std::collections::VecDeque;
 
         let kv = KvStore::in_memory();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3822,28 +3600,24 @@ mod tests {
         let route = Some(PaymentFailureReason::RouteNotFound);
         // A record failed by this node, then one a retry has made pending again.
         for failure in [Some(FailureProvenance::Recorded(None)), None] {
-            let queued = RefCell::new(VecDeque::from([Event::PaymentFailed {
+            let event = Event::PaymentFailed {
                 payment_id: PaymentId(HASH.0),
                 payment_hash: Some(HASH),
                 reason: route,
-            }]));
+            };
             let read = RefCell::new(Vec::new());
-            replay_queued_events_with(
+            replay_one_event(
                 &kv,
                 &ActivityStore::new(kv.clone()),
                 &[],
                 handle,
                 &NoopSource,
-                || queued.borrow().front().cloned(),
-                || {
-                    queued.borrow_mut().pop_front();
-                    Ok(())
-                },
-                |payment_hash| {
+                &event,
+                &|payment_hash| {
                     read.borrow_mut().push(payment_hash);
                     Ok(failure)
                 },
-                no_splices,
+                &no_splices,
             )
             .unwrap();
             assert_eq!(read.into_inner(), [HASH]);
@@ -3852,34 +3626,27 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_read_of_the_nodes_record_stops_replay_before_the_ack() {
+    fn a_failed_read_of_the_nodes_record_stops_replay() {
         let kv = KvStore::in_memory();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let acked = std::cell::Cell::new(false);
-        let err = replay_queued_events_with(
+        let event = Event::PaymentFailed {
+            payment_id: PaymentId(HASH.0),
+            payment_hash: Some(HASH),
+            reason: None,
+        };
+        let err = replay_one_event(
             &kv,
             &ActivityStore::new(kv.clone()),
             &[],
             runtime.handle(),
             &NoopSource,
-            || {
-                Some(Event::PaymentFailed {
-                    payment_id: PaymentId(HASH.0),
-                    payment_hash: Some(HASH),
-                    reason: None,
-                })
-            },
-            || {
-                acked.set(true);
-                Ok(())
-            },
-            |_| Err(NodeError::PersistenceFailed),
-            no_splices,
+            &event,
+            &|_| Err(NodeError::PersistenceFailed),
+            &no_splices,
         )
         .unwrap_err();
-        assert!(!acked.get());
         assert!(matches!(
             err,
             RepairError::Send {
@@ -3893,30 +3660,23 @@ mod tests {
         kv: &KvStore,
         channels: &[ChannelDetails],
         handle: &Handle,
-        events: Vec<Event>,
+        events: &[Event],
     ) -> usize {
-        use std::cell::RefCell;
-        use std::collections::VecDeque;
-
-        let queued = RefCell::new(VecDeque::from(events));
-        let acks = std::cell::Cell::new(0usize);
-        replay_queued_events_with(
-            kv,
-            &ActivityStore::new(kv.clone()),
-            channels,
-            handle,
-            &NoopSource,
-            || queued.borrow().front().cloned(),
-            || {
-                acks.set(acks.get() + 1);
-                queued.borrow_mut().pop_front();
-                Ok(())
-            },
-            legacy,
-            no_splices,
-        )
-        .unwrap();
-        acks.get()
+        let activity = ActivityStore::new(kv.clone());
+        for event in events {
+            replay_one_event(
+                kv,
+                &activity,
+                channels,
+                handle,
+                &NoopSource,
+                event,
+                &legacy,
+                &no_splices,
+            )
+            .unwrap();
+        }
+        events.len()
     }
 
     #[test]
@@ -3983,7 +3743,7 @@ mod tests {
             &kv,
             &[],
             handle,
-            vec![
+            &[
                 Event::SpliceNegotiated {
                     channel_id: cid,
                     user_channel_id: ucid,
@@ -4312,23 +4072,17 @@ mod tests {
             counterparty_skimmed_fee_msat: None,
         };
 
-        let replay_acked = std::cell::Cell::new(false);
-        let replay_err = replay_queued_events_with(
+        let replay_err = replay_one_event(
             &kv,
             &activity,
             &[],
             handle,
             &NoopSource,
-            || Some(recv.clone()),
-            || {
-                replay_acked.set(true);
-                Ok(())
-            },
-            legacy,
-            no_splices,
+            &recv,
+            &legacy,
+            &no_splices,
         )
         .unwrap_err();
-        assert!(!replay_acked.get());
         assert!(matches!(
             replay_err,
             RepairError::Activity(ActivityStoreError::Kv(KvError::Io { .. }))
@@ -4349,48 +4103,31 @@ mod tests {
                 )
                 .unwrap(),
         );
-        let config = SpliceInConfig {
-            lsp: usable_channel().counterparty.node_id,
-            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
-            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
-        };
-        let mut state = LoopState {
-            activity: activity.clone(),
-            deadlines: Deadlines::default(),
-            driver: Driver::new(config, SpliceSlot::default()),
-            hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
-            index_scan: IndexScanTask::default(),
-            max_activity_entries: MaxActivityEntries::new(PRUNE_BATCH).unwrap(),
-            pending_reconcile_candidate: None,
-            queued_onchain_send_events: kv.onchain_sends.attach_events(),
-            seen_deposits: HashMap::new(),
-            splice_in_config: config,
-            wallet_started_at_secs: 0,
-        };
-        let (sender, _) = broadcast::channel(BACKLOG);
+        let harness = DirectHarness::new(
+            handle,
+            node,
+            kv,
+            MaxActivityEntries::new(PRUNE_BATCH).unwrap(),
+        );
 
         let live_err = handle
-            .block_on(on_event(
-                &node,
-                &kv,
-                &mut state,
-                &sender,
-                &recv,
-                async || panic!("acknowledged though activity write failed"),
-            ))
+            .block_on(harness.sink.on_event(&recv, EventDelivery::Live))
             .unwrap_err();
-        assert!(matches!(
-            live_err,
-            Unhandled::Activity(ActivityStoreError::Kv(KvError::Io { .. }))
-        ));
+        assert!(matches!(live_err, EventSinkError::Transient(_)));
 
         fail.store(false, Ordering::SeqCst);
         handle.block_on(async {
-            activity.spawn_index_scan(handle).await.unwrap().unwrap();
+            harness
+                .activity
+                .spawn_index_scan(handle)
+                .await
+                .unwrap()
+                .unwrap();
             for i in 0..u8::try_from(PRUNE_BATCH).unwrap() {
                 let mut pid = [0_u8; 32];
                 pid[0] = i;
-                activity
+                harness
+                    .activity
                     .upsert_entry(ActivityEntry {
                         created_at_secs: u64::from(i) + 1,
                         finalized: true,
@@ -4406,29 +4143,20 @@ mod tests {
             }
         });
 
-        let ack_saw_checkpoint = std::cell::Cell::new(None);
-        handle
-            .block_on(on_event(
-                &node,
-                &kv,
-                &mut state,
-                &sender,
-                &recv,
-                async || {
-                    let err = memory
-                        .read(
-                            kv::PRIMARY,
-                            kv::ACTIVITY_META_SECONDARY,
-                            kv::ACTIVITY_CHECKPOINT_KEY,
-                        )
-                        .unwrap_err();
-                    ack_saw_checkpoint.set(Some(err.kind()));
-                    Ok(())
-                },
-            ))
+        let commit = handle
+            .block_on(harness.sink.on_event(&recv, EventDelivery::Live))
             .unwrap();
-        assert_eq!(ack_saw_checkpoint.get(), Some(io::ErrorKind::NotFound));
-        let meta_after = handle.block_on(activity.read_meta()).unwrap();
+        let before_release = memory
+            .read(
+                kv::PRIMARY,
+                kv::ACTIVITY_META_SECONDARY,
+                kv::ACTIVITY_CHECKPOINT_KEY,
+            )
+            .unwrap_err();
+        assert_eq!(before_release.kind(), io::ErrorKind::NotFound);
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+        let meta_after = handle.block_on(harness.activity.read_meta()).unwrap();
         assert_eq!(meta_after.checkpoint_count, PRUNE_BATCH as u64);
     }
 
@@ -4451,7 +4179,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_closed_persists_before_ack_and_emits_matching_type_after_ack() {
+    fn channel_closed_persists_in_phase1_and_emits_matching_type_after_release() {
         use tender_core::activity::{ActivityId, ActivityKind};
         use tender_ldk_engine::lightning::events::ClosureReason;
 
@@ -4463,8 +4191,8 @@ mod tests {
         let handle = runtime.handle();
         let kv = KvStore::in_memory();
         let node = offline_node();
-        let mut state = loop_state(&kv);
-        let (sender, mut receiver) = broadcast::channel(BACKLOG);
+        let harness = DirectHarness::new(handle, node, kv, MaxActivityEntries::default());
+        let mut sub = harness.events.subscribe();
 
         let err_ch = ChannelId([0x41; 32]);
         let err_close = channel_closed_event(
@@ -4476,40 +4204,29 @@ mod tests {
         );
         assert_eq!(translate(&err_close), None);
 
-        let activity_for_ack = state.activity.clone();
-        let mut acknowledged = false;
-        handle
-            .block_on(on_event(
-                &node,
-                &kv,
-                &mut state,
-                &sender,
-                &err_close,
-                async || {
-                    assert_eq!(
-                        receiver.try_recv(),
-                        Err(broadcast::error::TryRecvError::Empty)
-                    );
-                    let stored = activity_for_ack
-                        .read_entry(ActivityId::ChannelClose(err_ch))
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    assert!(matches!(
-                        stored.kind,
-                        ActivityKind::ChannelClose {
-                            closing_type: ClosingType::LocalForce,
-                            ..
-                        }
-                    ));
-                    acknowledged = true;
-                    Ok(())
-                },
-            ))
+        let commit = handle
+            .block_on(harness.sink.on_event(&err_close, EventDelivery::Live))
             .unwrap();
-        assert!(acknowledged);
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        let stored = handle
+            .block_on(
+                harness
+                    .activity
+                    .read_entry(ActivityId::ChannelClose(err_ch)),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            stored.kind,
+            ActivityKind::ChannelClose {
+                closing_type: ClosingType::LocalForce,
+                ..
+            }
+        ));
+        commit.release();
+        handle.block_on(harness.sync_phase2());
         assert_eq!(
-            receiver.try_recv(),
+            sub.0.try_recv(),
             Ok(WalletEvent::ChannelClosed {
                 channel_id: err_ch,
                 closing_type: ClosingType::LocalForce,
@@ -4518,7 +4235,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_closed_emits_nothing_when_ack_fails_and_emits_on_retry() {
+    fn channel_closed_emits_nothing_when_unreleased_and_emits_on_retry() {
         use tender_ldk_engine::lightning::events::ClosureReason;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -4529,8 +4246,8 @@ mod tests {
         let handle = runtime.handle();
         let kv = KvStore::in_memory();
         let node = offline_node();
-        let mut state = loop_state(&kv);
-        let (sender, mut receiver) = broadcast::channel(BACKLOG);
+        let harness = DirectHarness::new(handle, node, kv, MaxActivityEntries::default());
+        let mut sub = harness.events.subscribe();
 
         let coop_ch = ChannelId([0x42; 32]);
         let coop_close = channel_closed_event(
@@ -4538,45 +4255,740 @@ mod tests {
             ClosureReason::LocallyInitiatedCooperativeClosure,
             60_000_000,
         );
-        let failed = handle.block_on(on_event(
-            &node,
-            &kv,
-            &mut state,
-            &sender,
-            &coop_close,
-            async || Err(NodeError::PersistenceFailed),
-        ));
-        assert!(matches!(
-            failed,
-            Err(Unhandled::EventHandled(NodeError::PersistenceFailed))
-        ));
-        assert_eq!(
-            receiver.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        );
-
-        handle
-            .block_on(on_event(
-                &node,
-                &kv,
-                &mut state,
-                &sender,
-                &coop_close,
-                async || {
-                    assert_eq!(
-                        receiver.try_recv(),
-                        Err(broadcast::error::TryRecvError::Empty)
-                    );
-                    Ok(())
-                },
-            ))
+        let dropped_commit = handle
+            .block_on(harness.sink.on_event(&coop_close, EventDelivery::Live))
             .unwrap();
+        drop(dropped_commit);
+        handle.block_on(harness.sync_phase2());
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        let commit = handle
+            .block_on(harness.sink.on_event(&coop_close, EventDelivery::Live))
+            .unwrap();
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        commit.release();
+        handle.block_on(harness.sync_phase2());
         assert_eq!(
-            receiver.try_recv(),
+            sub.0.try_recv(),
             Ok(WalletEvent::ChannelClosed {
                 channel_id: coop_ch,
                 closing_type: ClosingType::Cooperative {
                     channel_balance: Some(Msat(60_000_000)),
+                },
+            })
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises Phase 1 retry fencing across intervening wallet sync and commit release"
+    )]
+    fn phase1_retry_and_batch_drain_keep_failed_send_fenced_across_wallet_sync() {
+        struct FailActivity {
+            memory: Arc<Memory>,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl KVStoreSync for FailActivity {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                if s == kv::ACTIVITY_SECONDARY && self.fail.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(io::ErrorKind::Other, "injected activity io"));
+                }
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl PaginatedKVStoreSync for FailActivity {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let memory = Arc::new(Memory::default());
+        let fail = Arc::new(AtomicBool::new(false));
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailActivity {
+            memory: Arc::clone(&memory),
+            fail: Arc::clone(&fail),
+        })));
+        let request = Request {
+            address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+                .parse::<Address<_>>()
+                .unwrap()
+                .assume_checked(),
+            amount: Amount::All,
+            fee: FeeSelection::default(),
+        };
+        let uid = handle.block_on(begin_unasked(
+            &kv,
+            SEND,
+            request,
+            FeeRate::from_sat_per_kwu(500),
+        ));
+        kv.onchain_sends.accept_for_test(uid);
+        let node = offline_node();
+        let harness = DirectHarness::new(handle, node, kv.clone(), MaxActivityEntries::default());
+        let mut sub = harness.events.subscribe();
+        let channel = usable_channel();
+        let failed_ev = Event::SpliceNegotiationFailed {
+            channel_id: channel.channel_id,
+            user_channel_id: UserChannelId(42),
+            counterparty_node_id: channel.counterparty.node_id,
+            reason: Some(tender_ldk_engine::SpliceFailureReason::PeerDisconnected),
+            parameters: None,
+            user_splice_id: Some(uid),
+        };
+
+        // Fail activity write on SpliceNegotiationFailed after send transitions to Failed.
+        fail.store(true, Ordering::SeqCst);
+        let err = handle
+            .block_on(harness.sink.on_event(&failed_ev, EventDelivery::Live))
+            .unwrap_err();
+        assert!(matches!(err, EventSinkError::Transient(_)));
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // Intervening successful OnchainWalletSynced must NOT release the failed send's event.
+        fail.store(false, Ordering::SeqCst);
+        let sync_ev = Event::OnchainWalletSynced {
+            txids: Vec::new(),
+            tip_height: 100,
+            txs: Vec::new(),
+        };
+        let sync_commit = handle
+            .block_on(harness.sink.on_event(&sync_ev, EventDelivery::Live))
+            .unwrap();
+        sync_commit.release();
+        handle.block_on(tokio::task::yield_now());
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // Retry SpliceNegotiationFailed: still withheld until commit.release() (batch drain).
+        let failed_commit = handle
+            .block_on(harness.sink.on_event(&failed_ev, EventDelivery::Live))
+            .unwrap();
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        failed_commit.release();
+        handle.block_on(harness.sync_phase2());
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::OnchainPaymentFailed {
+                id: SEND,
+                reason: crate::onchain_sends::OnchainSendFailure::PeerDisconnected,
+            })
+        );
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        let stored = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
+        assert!(matches!(stored.recorded, Recorded::Failed(_)));
+    }
+
+    #[test]
+    fn unfinalized_ln_receive_survives_over_limit_checkpoint_until_phase2_finalizes() {
+        use tender_core::activity::{ActivityEntry, ActivityId, ActivityKind, PRUNE_BATCH};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let memory = Arc::new(Memory::default());
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+        let max = MaxActivityEntries::new(PRUNE_BATCH).unwrap();
+        let node = offline_node();
+        let harness = DirectHarness::new(handle, node, kv.clone(), max);
+
+        // Fill store to the limit with finalized older entries.
+        handle.block_on(async {
+            harness
+                .activity
+                .spawn_index_scan(handle)
+                .await
+                .unwrap()
+                .unwrap();
+            for i in 0..u8::try_from(PRUNE_BATCH).unwrap() {
+                let mut pid = [0_u8; 32];
+                pid[0] = i + 1;
+                harness
+                    .activity
+                    .upsert_entry(ActivityEntry {
+                        created_at_secs: u64::from(i) + 1,
+                        finalized: true,
+                        kind: ActivityKind::LnReceive {
+                            amount: Msat(1_000),
+                            fee: Msat(0),
+                            payment_hash: PaymentHash(pid),
+                            payment_id: PaymentId(pid),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let claim_id = PaymentId([0xee; 32]);
+        let recv = Event::PaymentReceived {
+            payment_id: PaymentId([0xdd; 32]),
+            payment_hash: PaymentHash([0xcc; 32]),
+            amount_msat: 25_000,
+            custom_records: Vec::new(),
+            claim_id: Some(claim_id),
+            counterparty_skimmed_fee_msat: Some(500),
+        };
+        // Phase 1 writes lr_<claim_id> with finalized: false before payment_store ack.
+        let commit = handle
+            .block_on(harness.sink.on_event(&recv, EventDelivery::Live))
+            .unwrap();
+        let row_id = ActivityId::LnReceive(claim_id);
+        let before = handle
+            .block_on(harness.activity.read_entry(row_id))
+            .unwrap()
+            .expect("lr_ written in Phase 1");
+        assert!(!before.finalized);
+
+        // Over-limit checkpoint step (and a simulated crash+restart scan) must NOT prune lr_.
+        handle.block_on(async {
+            harness
+                .activity
+                .run_checkpoint_step(max, 1_000)
+                .await
+                .unwrap();
+            let after_first = harness.activity.read_entry(row_id).await.unwrap().unwrap();
+            assert!(!after_first.finalized);
+
+            let restarted_kv =
+                KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+            let restarted = ActivityStore::new(restarted_kv);
+            restarted.spawn_index_scan(handle).await.unwrap().unwrap();
+            restarted.run_checkpoint_step(max, 1_001).await.unwrap();
+            let after_restart = restarted.read_entry(row_id).await.unwrap().unwrap();
+            assert!(!after_restart.finalized);
+        });
+
+        // Release commit: Phase 2 finalizes lr_<claim_id> and never double-counts it.
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+        let after_finalize = handle
+            .block_on(harness.activity.read_entry(row_id))
+            .unwrap()
+            .expect("lr_ still present or finalized");
+        assert!(after_finalize.finalized);
+        let meta = handle.block_on(harness.activity.read_meta()).unwrap();
+        assert!(meta.checkpoint_count <= PRUNE_BATCH as u64);
+    }
+
+    #[test]
+    fn permanent_sink_error_closes_subscribers_while_phase2_and_receives_continue() {
+        use tender_core::activity::ActivityId;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+
+        // Cancelled JoinError must remain Transient.
+        let cancelled_err = handle.block_on(async {
+            let task = tokio::spawn(std::future::pending::<()>());
+            task.abort();
+            task.await.unwrap_err()
+        });
+        assert!(is_transient_join(&cancelled_err));
+
+        let memory = Arc::new(Memory::default());
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+        let node_memory = Arc::new(Memory::default());
+        let mut builder =
+            tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
+                network: tender_ldk_engine::bitcoin::Network::Regtest,
+                ..tender_ldk_engine::config::Config::default()
+            });
+        builder.set_log_facade_logger();
+        builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+        let node = Arc::new(
+            builder
+                .build_with_store(
+                    crate::Mnemonic::from_entropy(&[7; 16]).unwrap().entropy(),
+                    PaginatedKVStoreSyncWrapper(Arc::clone(&node_memory)),
+                )
+                .unwrap(),
+        );
+        let harness = DirectHarness::new(handle, node, kv.clone(), MaxActivityEntries::default());
+        let mut sub = harness.events.subscribe();
+
+        // Plant a corrupt payment record in LDK Node's store so PaymentFailed triggers a
+        // Permanent RecordError::Send(NodeError::CorruptPaymentRecord) in Phase 1.
+        let corrupt_hash = PaymentHash([0x99; 32]);
+        let corrupt_key = kv::payment_hash_key(corrupt_hash);
+        node_memory
+            .write("payments", "", &corrupt_key, vec![0xff, 0x00])
+            .unwrap();
+        let trigger = Event::PaymentFailed {
+            payment_id: PaymentId(corrupt_hash.0),
+            payment_hash: Some(corrupt_hash),
+            reason: None,
+        };
+        let err = handle
+            .block_on(harness.sink.on_event(&trigger, EventDelivery::Live))
+            .unwrap_err();
+        assert!(matches!(err, EventSinkError::Permanent(_)));
+
+        // Existing subscribers see Next::Ended and new /events sees ended().is_some() (503).
+        assert_eq!(handle.block_on(sub.next()), Next::Ended);
+        assert!(harness.events.ended().is_some());
+
+        // Subsequent inbound PaymentReceived still updates invoice, writes lr_, and finalizes it.
+        let secp = tender_ldk_engine::bitcoin::secp256k1::Secp256k1::new();
+        let secret_key =
+            tender_ldk_engine::bitcoin::secp256k1::SecretKey::from_slice(&[0x77; 32]).unwrap();
+        let inv_hash = PaymentHash([0x77; 32]);
+        let claim_id = PaymentId([0x78; 32]);
+        let bolt11 = tender_ldk_engine::lightning_invoice::InvoiceBuilder::new(
+            tender_ldk_engine::lightning_invoice::Currency::Regtest,
+        )
+        .description("after-permanent".to_string())
+        .payment_hash(inv_hash)
+        .payment_secret(tender_ldk_engine::lightning_types::payment::PaymentSecret(
+            [0x79; 32],
+        ))
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(144)
+        .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &secret_key))
+        .unwrap();
+        handle
+            .block_on(invoices::record(&kv, &bolt11, Capacity::Existing))
+            .unwrap();
+        assert!(
+            handle
+                .block_on(kv.read_open_invoice(inv_hash))
+                .unwrap()
+                .is_some()
+        );
+        let recv = Event::PaymentReceived {
+            payment_id: PaymentId(inv_hash.0),
+            payment_hash: inv_hash,
+            amount_msat: 12_000,
+            custom_records: Vec::new(),
+            claim_id: Some(claim_id),
+            counterparty_skimmed_fee_msat: Some(100),
+        };
+        let commit = handle
+            .block_on(harness.sink.on_event(&recv, EventDelivery::Live))
+            .unwrap();
+        let invoice_after = handle.block_on(kv.invoice(inv_hash)).unwrap().unwrap();
+        assert_eq!(invoice_after.failure, None);
+        assert_eq!(
+            handle.block_on(kv.read_open_invoice(inv_hash)).unwrap(),
+            None
+        );
+
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+        let row = handle
+            .block_on(harness.activity.read_entry(ActivityId::LnReceive(claim_id)))
+            .unwrap()
+            .expect("lr_ persisted after permanent error");
+        assert!(row.finalized);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "encodes legacy events blob, injects mid-replay failure, and asserts non-lazy removal"
+    )]
+    fn drain_legacy_events_replays_idempotently_and_removes_key_non_lazily() {
+        use tender_core::activity::ActivityId;
+        use tender_ldk_engine::lightning::util::ser::Writeable as _;
+        use tender_ldk_engine::{SpliceDiscardReason, UserSpliceId};
+
+        struct TrackingStore {
+            memory: Arc<Memory>,
+            fail_activity_once: AtomicBool,
+            removed_lazy: std::sync::Mutex<Vec<(String, String, String, bool)>>,
+        }
+
+        impl KVStoreSync for TrackingStore {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                if s == kv::ACTIVITY_SECONDARY
+                    && self.fail_activity_once.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::new(io::ErrorKind::Other, "mid-replay io error"));
+                }
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.removed_lazy.lock().unwrap().push((
+                    p.to_string(),
+                    s.to_string(),
+                    k.to_string(),
+                    lazy,
+                ));
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl PaginatedKVStoreSync for TrackingStore {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let memory = Arc::new(Memory::default());
+        let tracking = Arc::new(TrackingStore {
+            memory: Arc::clone(&memory),
+            fail_activity_once: AtomicBool::new(true),
+            removed_lazy: std::sync::Mutex::new(Vec::new()),
+        });
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&tracking)));
+        let activity = ActivityStore::new(kv.clone());
+        let node = offline_node();
+
+        // Hand-encode legacy ("", "", "events") blob: PaymentReceived lacking skimmed fee TLV
+        // + fork-private tag 249 SpliceDiscarded.
+        let recv_hash = PaymentHash([0x21; 32]);
+        let claim_id = PaymentId([0x22; 32]);
+        let ch_id = ChannelId([0x23; 32]);
+        let disc_txid = Txid::from_byte_array([0x24; 32]);
+        let mut legacy_bytes = Vec::new();
+        2u16.write(&mut legacy_bytes).unwrap();
+        2u8.write(&mut legacy_bytes).unwrap();
+        (|| -> io::Result<()> {
+            tender_ldk_engine::lightning::write_tlv_fields!(&mut legacy_bytes, {
+                (0, recv_hash, required),
+                (1, PaymentId(recv_hash.0), required),
+                (2, 15_000u64, required),
+                (1_000_001, Some(claim_id), option),
+            });
+            Ok(())
+        })()
+        .unwrap();
+        249u8.write(&mut legacy_bytes).unwrap();
+        (|| -> io::Result<()> {
+            tender_ldk_engine::lightning::write_tlv_fields!(&mut legacy_bytes, {
+                (0, ch_id, required),
+                (2, Some(disc_txid), option),
+                (4, SpliceDiscardReason::Abandoned, required),
+                (1_000_001, Some(UserSpliceId(9)), option),
+            });
+            Ok(())
+        })()
+        .unwrap();
+        memory.write("", "", "events", legacy_bytes).unwrap();
+
+        // First attempt fails mid-replay: legacy key must stay intact.
+        let err = drain_legacy_events(&node, &kv, &activity, handle).unwrap_err();
+        assert!(matches!(err, RepairError::Activity(_)));
+        assert!(memory.read("", "", "events").is_ok());
+
+        // Second attempt replays idempotently, keeps uncommitted lr_ unfinalized, and removes
+        // ("", "", "events") non-lazily (lazy == false).
+        drain_legacy_events(&node, &kv, &activity, handle).unwrap();
+        assert!(memory.read("", "", "events").is_err());
+        let removed = tracking.removed_lazy.lock().unwrap();
+        assert!(
+            removed
+                .iter()
+                .any(|(p, s, k, lazy)| p.is_empty() && s.is_empty() && k == "events" && !*lazy),
+            "{removed:?}"
+        );
+        let row = handle
+            .block_on(activity.read_entry(ActivityId::LnReceive(claim_id)))
+            .unwrap()
+            .expect("legacy PaymentReceived replayed");
+        assert!(!row.finalized);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stalls in-flight Phase 2 work, verifies Drain waits, then drains final commits to EOF"
+    )]
+    fn phase2_drain_waits_for_in_flight_work_before_acking() {
+        use std::sync::mpsc as std_mpsc;
+        use tender_core::activity::ActivityId;
+
+        struct StallOnce {
+            memory: Arc<Memory>,
+            stall_key: String,
+            arrived: std::sync::Mutex<Option<std_mpsc::Sender<()>>>,
+            resume: std::sync::Mutex<Option<std_mpsc::Receiver<()>>>,
+        }
+
+        impl KVStoreSync for StallOnce {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                if s == kv::ACTIVITY_SECONDARY
+                    && k == self.stall_key
+                    && let Some(tx) = self.arrived.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                    if let Some(rx) = self.resume.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl PaginatedKVStoreSync for StallOnce {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let claim1 = PaymentId([0x61; 32]);
+        let claim2 = PaymentId([0x62; 32]);
+        let (arrived_tx, arrived_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let memory = Arc::new(Memory::default());
+        let stall = Arc::new(StallOnce {
+            memory: Arc::clone(&memory),
+            stall_key: ActivityId::LnReceive(claim1).to_string(),
+            arrived: std::sync::Mutex::new(Some(arrived_tx)),
+            resume: std::sync::Mutex::new(Some(resume_rx)),
+        });
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(stall));
+        let node = offline_node();
+        let mut harness = DirectHarness::new(handle, node, kv, MaxActivityEntries::default());
+        let mut sub = harness.events.subscribe();
+
+        let recv1 = Event::PaymentReceived {
+            payment_id: PaymentId([0x61; 32]),
+            payment_hash: PaymentHash([0x61; 32]),
+            amount_msat: 5_000,
+            custom_records: Vec::new(),
+            claim_id: Some(claim1),
+            counterparty_skimmed_fee_msat: None,
+        };
+        // Seed lr_<claim1> directly into memory so stall triggers inside Phase 2 finalize_ln_receive.
+        let entry1 = tender_core::activity::ActivityEntry {
+            created_at_secs: 100,
+            finalized: false,
+            kind: tender_core::activity::ActivityKind::LnReceive {
+                amount: Msat(5_000),
+                fee: Msat(0),
+                payment_hash: PaymentHash([0x61; 32]),
+                payment_id: claim1,
+            },
+        };
+        handle.block_on(async {
+            let direct_kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+            let direct_act = ActivityStore::new(direct_kv);
+            direct_act.upsert_entry(entry1).await.unwrap();
+        });
+
+        send_phase2(
+            &harness.phase2_tx_slot,
+            PostEventWork::Commit(PostEventCommit {
+                activity_step: PostEventActivityStep::None,
+                finalize_ln_receive: Some(claim1),
+                finalize_onchain_entries: Vec::new(),
+                items: vec![PostEventItem::WalletEvent(translate(&recv1).unwrap())],
+                onchain_synced_txs: None,
+                remove_deadline: None,
+                run_splice_in_drive: false,
+                settle_open_sends: false,
+            }),
+        );
+        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Send Drain while Phase 2 is in flight on claim1: ack must wait until stall clears.
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        send_phase2(&harness.phase2_tx_slot, PostEventWork::Drain(ack_tx));
+        assert!(ack_rx.try_recv().is_err());
+
+        resume_tx.send(()).unwrap();
+        handle.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), ack_rx)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        // While draining, Phase 2 still finalizes incoming lr_ commits and broadcasts through EOF.
+        let recv2 = Event::PaymentReceived {
+            payment_id: PaymentId([0x62; 32]),
+            payment_hash: PaymentHash([0x62; 32]),
+            amount_msat: 6_000,
+            custom_records: Vec::new(),
+            claim_id: Some(claim2),
+            counterparty_skimmed_fee_msat: None,
+        };
+        let commit2 = handle
+            .block_on(harness.sink.on_event(&recv2, EventDelivery::Live))
+            .unwrap();
+        commit2.release();
+        close_phase2_slot(&harness.phase2_tx_slot);
+        let shutdown = harness.events.begin_shutdown().unwrap();
+        assert!(handle.block_on(shutdown.task).unwrap());
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::PaymentReceived {
+                payment_hash: PaymentHash([0x61; 32]),
+            })
+        );
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::PaymentReceived {
+                payment_hash: PaymentHash([0x62; 32]),
+            })
+        );
+        let row2 = handle
+            .block_on(harness.activity.read_entry(ActivityId::LnReceive(claim2)))
+            .unwrap()
+            .unwrap();
+        assert!(row2.finalized);
+    }
+
+    #[test]
+    fn pre_events_start_commits_drain_fifo_once_phase2_starts() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let kv = KvStore::in_memory();
+        let activity = ActivityStore::new(kv.clone());
+        let node = offline_node();
+        let channels = EventChannels::new();
+        let config = SpliceInConfig {
+            lsp: usable_channel().counterparty.node_id,
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        };
+        let sink = NodeEventSink::new(
+            Arc::downgrade(&node),
+            kv.clone(),
+            activity.clone(),
+            config.lsp,
+            Arc::clone(&channels.phase2_tx_slot),
+            Arc::clone(&channels.subscriber_tx_slot),
+            Arc::clone(&channels.end),
+            Arc::clone(&channels.splice_watch_pending),
+        );
+        let mut sub = Subscription(channels.template.resubscribe());
+        let phase2_tx_slot = Arc::clone(&channels.phase2_tx_slot);
+
+        // Emit and release two events BEFORE Events::start spawns Phase 2.
+        let ch1 = ChannelId([0x81; 32]);
+        let ch2 = ChannelId([0x82; 32]);
+        let ev1 = channel_closed_event(
+            ch1,
+            tender_ldk_engine::lightning::events::ClosureReason::LocallyInitiatedCooperativeClosure,
+            10_000,
+        );
+        let ev2 = channel_closed_event(
+            ch2,
+            tender_ldk_engine::lightning::events::ClosureReason::LocallyInitiatedCooperativeClosure,
+            20_000,
+        );
+        let c1 = handle
+            .block_on(sink.on_event(&ev1, EventDelivery::Live))
+            .unwrap();
+        let c2 = handle
+            .block_on(sink.on_event(&ev2, EventDelivery::Live))
+            .unwrap();
+        c1.release();
+        c2.release();
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // Now start Phase 2 and verify both buffered commits drain in FIFO order.
+        let _events = Events::start(
+            handle,
+            Arc::clone(&node),
+            kv.clone(),
+            StartupState {
+                activity,
+                channels,
+                deadlines: Vec::new(),
+                hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+                index_scan: IndexScanTask::default(),
+                max_activity_entries: MaxActivityEntries::default(),
+                queued_onchain_send_events: kv.onchain_sends.attach_events(),
+                seen_deposits: HashMap::new(),
+                splice_events: Vec::new(),
+                wallet_started_at_secs: 0,
+            },
+            config,
+            SpliceSlot::default(),
+        );
+        handle.block_on(async {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            send_phase2(&phase2_tx_slot, PostEventWork::Drain(ack_tx));
+            ack_rx.await.unwrap();
+        });
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::ChannelClosed {
+                channel_id: ch1,
+                closing_type: ClosingType::Cooperative {
+                    channel_balance: Some(Msat(10_000)),
+                },
+            })
+        );
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::ChannelClosed {
+                channel_id: ch2,
+                closing_type: ClosingType::Cooperative {
+                    channel_balance: Some(Msat(20_000)),
                 },
             })
         );
@@ -4808,4 +5220,1223 @@ mod tests {
         assert_phase2_expiry_retries_once_without_spinning(true);
     }
 
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives transient sync failure, intervening checkpoint, retry, and restart accounting"
+    )]
+    fn unfinalized_onchain_deposit_not_double_counted_across_transient_sync_checkpoint_retry_and_restart()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        use tender_core::activity::{
+            ActivityEntry, ActivityKind, FINALIZATION_DEPTH, LnSendActivityStatus,
+            OnchainActivityStatus, PRUNE_BATCH, SignedMsat,
+        };
+        use tender_ldk_engine::bitcoin::BlockHash;
+        use tender_ldk_engine::payment::{
+            OnchainTxStatus, PaymentDetails, PaymentKind, PaymentRecord, PaymentStatus,
+        };
+        use tender_ldk_engine::{BalanceDetails, WalletTxDelta};
+
+        struct FailSpliceList {
+            memory: Arc<Memory>,
+            fail_on_call: AtomicUsize,
+            list_calls: AtomicUsize,
+        }
+
+        impl KVStoreSync for FailSpliceList {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                if s == kv::SPLICE_INS_SECONDARY {
+                    let call = self.list_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let fail_at = self.fail_on_call.load(Ordering::SeqCst);
+                    if fail_at != 0 && call == fail_at {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "transient splice_ins list failure",
+                        ));
+                    }
+                }
+                self.memory.list(p, s)
+            }
+        }
+
+        impl PaginatedKVStoreSync for FailSpliceList {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct DepositSource {
+            deposit_pid: PaymentId,
+            deposit_txid: Txid,
+            amount_sats: u64,
+        }
+
+        impl ActivitySource for DepositSource {
+            fn best_block_height(&self) -> u32 {
+                110
+            }
+            fn is_claim_committed(
+                &self,
+                _payment_hash: PaymentHash,
+                _claim_id: PaymentId,
+            ) -> Result<bool, NodeError> {
+                Ok(false)
+            }
+            fn list_balances(&self) -> BalanceDetails {
+                BalanceDetails {
+                    total_onchain_balance_sats: self.amount_sats,
+                    spendable_onchain_balance_sats: self.amount_sats,
+                    total_anchor_channels_reserve_sats: 0,
+                    total_lightning_balance_sats: 0,
+                    lightning_balances: Vec::new(),
+                    pending_balances_from_channel_closures: Vec::new(),
+                }
+            }
+            fn list_channels(&self) -> Vec<ChannelDetails> {
+                Vec::new()
+            }
+            fn list_unspent(&self) -> Vec<UnspentOutput> {
+                Vec::new()
+            }
+            fn payment_record(
+                &self,
+                payment_id: &PaymentId,
+            ) -> Result<Option<PaymentRecord>, NodeError> {
+                if *payment_id != self.deposit_pid {
+                    return Ok(None);
+                }
+                Ok(Some(PaymentRecord {
+                    details: PaymentDetails {
+                        id: self.deposit_pid,
+                        kind: PaymentKind::Onchain {
+                            txid: self.deposit_txid,
+                            status: ConfirmationStatus::Confirmed {
+                                block_hash: BlockHash::all_zeros(),
+                                height: 105,
+                                timestamp: 1_000,
+                            },
+                            tx_type: None,
+                        },
+                        amount_msat: Some(self.amount_sats * 1_000),
+                        fee_paid_msat: None,
+                        direction: PaymentDirection::Inbound,
+                        status: PaymentStatus::Succeeded,
+                        latest_update_timestamp: 1_000,
+                    },
+                    failure: None,
+                }))
+            }
+            fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
+                (*txid == self.deposit_txid).then(|| OnchainTxStatus::Confirmed {
+                    block_hash: BlockHash::all_zeros(),
+                    confirmations: FINALIZATION_DEPTH,
+                    height: 105,
+                })
+            }
+            fn tx_wallet_delta(&self, txid: &Txid) -> Option<WalletTxDelta> {
+                (*txid == self.deposit_txid).then_some(WalletTxDelta {
+                    sent_sats: 0,
+                    received_sats: self.amount_sats,
+                    fee_sats: None,
+                    is_canonical: true,
+                })
+            }
+        }
+
+        async fn total_accounting_delta(activity: &ActivityStore) -> i128 {
+            let meta = activity.read_meta().await.unwrap();
+            let snap = activity.index_snapshot().await;
+            assert!(snap.index_ready);
+            meta.checkpoint_balance.0 + snap.settled_sum.0
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let memory = Arc::new(Memory::default());
+        let store = Arc::new(FailSpliceList {
+            memory: Arc::clone(&memory),
+            fail_on_call: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
+        });
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&store)));
+        let max = MaxActivityEntries::new(PRUNE_BATCH).unwrap();
+        let node = offline_node();
+        let mut harness = DirectHarness::new(handle, Arc::clone(&node), kv.clone(), max);
+
+        // Seed 49 finalized older entries + 1 pending entry (total = 50 == cap).
+        let foldable_count = PRUNE_BATCH - 1;
+        let each_foldable_msat: i128 = 1_000;
+        let expected_old_delta: i128 = i128::try_from(foldable_count).unwrap() * each_foldable_msat;
+        handle.block_on(async {
+            harness
+                .activity
+                .spawn_index_scan(handle)
+                .await
+                .unwrap()
+                .unwrap();
+            for i in 0..u8::try_from(foldable_count).unwrap() {
+                let mut pid = [0_u8; 32];
+                pid[0] = i + 1;
+                harness
+                    .activity
+                    .upsert_entry(ActivityEntry {
+                        created_at_secs: u64::from(i) + 1,
+                        finalized: true,
+                        kind: ActivityKind::LnReceive {
+                            amount: Msat(1_000),
+                            fee: Msat(0),
+                            payment_hash: PaymentHash(pid),
+                            payment_id: PaymentId(pid),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            harness
+                .activity
+                .upsert_entry(ActivityEntry {
+                    created_at_secs: 60,
+                    finalized: false,
+                    kind: ActivityKind::LnSend {
+                        amount: Msat(5_000),
+                        failure: None,
+                        fee: None,
+                        payment_hash: PaymentHash([0xfe; 32]),
+                        status: LnSendActivityStatus::Pending,
+                    },
+                })
+                .await
+                .unwrap();
+        });
+
+        let deposit_txid = Txid::from_byte_array([0x77; 32]);
+        let deposit_pid = PaymentId([0x77; 32]);
+        let deposit_sats: u64 = 25_000;
+        let deposit_msat: i128 = i128::from(deposit_sats) * 1_000;
+        let source = DepositSource {
+            deposit_pid,
+            deposit_txid,
+            amount_sats: deposit_sats,
+        };
+        let sync_ev = Event::OnchainWalletSynced {
+            txids: vec![deposit_txid],
+            tip_height: 110,
+            txs: vec![OnchainSyncedTx {
+                txid: deposit_txid,
+                direction: PaymentDirection::Inbound,
+                tx_type: None,
+                payment_id: Some(deposit_pid),
+            }],
+        };
+
+        // Attempt 1 through real NodeEventSink: activity's active_splice_ins makes list call #1
+        // and writes od_<deposit_pid> (finalized=false), then splice_in::handle_event_phase1 makes
+        // list call #2 and fails transiently, leaving the wallet sync queued for replay.
+        store.list_calls.store(0, Ordering::SeqCst);
+        store.fail_on_call.store(2, Ordering::SeqCst);
+        let err = handle
+            .block_on(harness.sink.handle_live_with(
+                &node,
+                &sync_ev,
+                |_node, kv, activity, ev, now_secs| async move {
+                    activity::handle_node_event_phase1_with(kv, activity, &source, ev, now_secs)
+                        .await
+                },
+            ))
+            .unwrap_err();
+        assert!(matches!(err, EventSinkError::Transient(_)));
+
+        let row_id = ActivityId::OnchainDeposit(deposit_pid);
+        let written_phase1 = handle
+            .block_on(harness.activity.read_entry(row_id))
+            .unwrap()
+            .expect("od_ written during Phase 1");
+        assert!(!written_phase1.finalized);
+        assert_eq!(
+            written_phase1.kind,
+            ActivityKind::OnchainDeposit {
+                amount: Msat(deposit_sats * 1_000),
+                confirmations: FINALIZATION_DEPTH,
+                in_balance: true,
+                payment_id: deposit_pid,
+                status: OnchainActivityStatus::Confirmed,
+                txid: deposit_txid,
+            }
+        );
+
+        // Intervening unrelated Phase 2 commit triggers checkpoint at 51 entries (> 50 cap).
+        // It must fold ONLY the 49 old finalized entries and keep od_<deposit_pid> unpruned.
+        send_phase2(
+            &harness.phase2_tx_slot,
+            PostEventWork::Commit(PostEventCommit {
+                activity_step: PostEventActivityStep::CheckpointOnly,
+                finalize_ln_receive: None,
+                finalize_onchain_entries: Vec::new(),
+                items: Vec::new(),
+                onchain_synced_txs: None,
+                remove_deadline: None,
+                run_splice_in_drive: false,
+                settle_open_sends: false,
+            }),
+        );
+        handle.block_on(harness.sync_phase2());
+
+        handle.block_on(async {
+            let meta = harness.activity.read_meta().await.unwrap();
+            assert_eq!(
+                meta.checkpoint_count,
+                u64::try_from(foldable_count).unwrap()
+            );
+            assert_eq!(meta.checkpoint_balance, SignedMsat(expected_old_delta));
+            let survived = harness
+                .activity
+                .read_entry(row_id)
+                .await
+                .unwrap()
+                .expect("unfinalized deposit survived intervening checkpoint");
+            assert!(!survived.finalized);
+        });
+
+        // Recover transient fault and replay OnchainWalletSynced through real NodeEventSink.
+        // Because sync_phase2() does not enter draining mode, Phase 2 stays in normal live mode
+        // and runs checkpoint processing on the replayed commit too.
+        store.fail_on_call.store(0, Ordering::SeqCst);
+        let commit = handle
+            .block_on(harness.sink.handle_live_with(
+                &node,
+                &sync_ev,
+                |_node, kv, activity, ev, now_secs| async move {
+                    activity::handle_node_event_phase1_with(kv, activity, &source, ev, now_secs)
+                        .await
+                },
+            ))
+            .unwrap();
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+
+        handle.block_on(async {
+            let finalized_row = harness
+                .activity
+                .read_entry(row_id)
+                .await
+                .unwrap()
+                .expect("deposit present and finalized after commit");
+            assert!(finalized_row.finalized);
+            assert_eq!(
+                total_accounting_delta(&harness.activity).await,
+                expected_old_delta + deposit_msat
+            );
+
+            // Seed PRUNE_BATCH newer finalized rows so the next live Phase 2 checkpoint folds
+            // and prunes the now-finalized deposit, proving Phase 2 stayed out of draining mode.
+            let extra_count = PRUNE_BATCH;
+            for i in 0..u8::try_from(extra_count).unwrap() {
+                let mut pid = [0_u8; 32];
+                pid[0] = 0x80 + i;
+                harness
+                    .activity
+                    .upsert_entry(ActivityEntry {
+                        created_at_secs: 500 + u64::from(i),
+                        finalized: true,
+                        kind: ActivityKind::LnReceive {
+                            amount: Msat(1_000),
+                            fee: Msat(0),
+                            payment_hash: PaymentHash(pid),
+                            payment_id: PaymentId(pid),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            send_phase2(
+                &harness.phase2_tx_slot,
+                PostEventWork::Commit(PostEventCommit {
+                    activity_step: PostEventActivityStep::CheckpointOnly,
+                    finalize_ln_receive: None,
+                    finalize_onchain_entries: Vec::new(),
+                    items: Vec::new(),
+                    onchain_synced_txs: None,
+                    remove_deadline: None,
+                    run_splice_in_drive: false,
+                    settle_open_sends: false,
+                }),
+            );
+            harness.sync_phase2().await;
+
+            let expected_with_extra = expected_old_delta
+                + deposit_msat
+                + i128::try_from(extra_count).unwrap() * each_foldable_msat;
+            assert_eq!(
+                harness.activity.read_entry(row_id).await.unwrap(),
+                None,
+                "live Phase 2 checkpoint must fold and prune the finalized deposit"
+            );
+            assert_eq!(
+                total_accounting_delta(&harness.activity).await,
+                expected_with_extra
+            );
+
+            // Simulate restart: new ActivityStore over the same KV store scans, checkpoints,
+            // and verifies the deposit is still counted exactly once.
+            let restarted_kv =
+                KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+            let restarted = ActivityStore::new(restarted_kv);
+            restarted.spawn_index_scan(handle).await.unwrap().unwrap();
+            restarted.run_checkpoint_step(max, 2_000).await.unwrap();
+            assert_eq!(
+                total_accounting_delta(&restarted).await,
+                expected_with_extra
+            );
+        });
+
+        // A crash-left unfinalized 6-deep deposit (not re-listed in txs) is finalized by the
+        // next committed OnchainWalletSynced via the live-entry refresh path.
+        let crash_pid = PaymentId([0x78; 32]);
+        let crash_txid = Txid::from_byte_array([0x78; 32]);
+        let crash_source = DepositSource {
+            deposit_pid: crash_pid,
+            deposit_txid: crash_txid,
+            amount_sats: 10_000,
+        };
+        handle.block_on(async {
+            harness
+                .activity
+                .upsert_entry(ActivityEntry {
+                    created_at_secs: 150,
+                    finalized: false,
+                    kind: ActivityKind::OnchainDeposit {
+                        amount: Msat(10_000_000),
+                        confirmations: FINALIZATION_DEPTH,
+                        in_balance: true,
+                        payment_id: crash_pid,
+                        status: OnchainActivityStatus::Confirmed,
+                        txid: crash_txid,
+                    },
+                })
+                .await
+                .unwrap();
+        });
+        let empty_sync = Event::OnchainWalletSynced {
+            txids: Vec::new(),
+            tip_height: 111,
+            txs: Vec::new(),
+        };
+        let commit2 = handle
+            .block_on(harness.sink.handle_live_with(
+                &node,
+                &empty_sync,
+                |_node, kv, activity, ev, now_secs| async move {
+                    activity::handle_node_event_phase1_with(
+                        kv,
+                        activity,
+                        &crash_source,
+                        ev,
+                        now_secs,
+                    )
+                    .await
+                },
+            ))
+            .unwrap();
+        commit2.release();
+        handle.block_on(harness.sync_phase2());
+        let crash_row = handle
+            .block_on(
+                harness
+                    .activity
+                    .read_entry(ActivityId::OnchainDeposit(crash_pid)),
+            )
+            .unwrap()
+            .expect("crash-left deposit present");
+        assert!(crash_row.finalized);
+
+        if let Some(end) = harness.events.end() {
+            handle.block_on(end);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises real NodeEventSink on max_blocking_threads(1) for both live rollback and startup reconciliation"
+    )]
+    fn payment_failed_direct_delivery_does_not_deadlock_single_blocking_thread() {
+        use tender_core::activity::{ActivityKind, LnSendActivityStatus};
+        use tender_ldk_engine::payment::PaymentStatus;
+
+        struct SnapshotOnReservation {
+            live: Arc<Memory>,
+            snapshot: Arc<Memory>,
+            sealed: AtomicBool,
+        }
+
+        impl KVStoreSync for SnapshotOnReservation {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.live.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                if !self.sealed.load(Ordering::SeqCst) {
+                    self.snapshot.write(p, s, k, buf.clone())?;
+                }
+                let res = self.live.write(p, s, k, buf);
+                if res.is_ok()
+                    && p == "payments"
+                    && !self.sealed.load(Ordering::SeqCst)
+                    && !self
+                        .live
+                        .list("outbound_reservations", "")
+                        .unwrap_or_default()
+                        .is_empty()
+                {
+                    self.sealed.store(true, Ordering::SeqCst);
+                }
+                res
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                if !self.sealed.load(Ordering::SeqCst) {
+                    let _ = self.snapshot.remove(p, s, k, lazy);
+                }
+                self.live.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.live.list(p, s)
+            }
+        }
+
+        impl PaginatedKVStoreSync for SnapshotOnReservation {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.live.list_paginated(p, s, token)
+            }
+        }
+
+        fn build_node<S: PaginatedKVStoreSync + Send + Sync + 'static>(
+            handle: &Handle,
+            esplora_url: &str,
+            store: Arc<S>,
+        ) -> Arc<Node> {
+            let mut builder =
+                tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
+                    network: tender_ldk_engine::bitcoin::Network::Regtest,
+                    ..tender_ldk_engine::config::Config::default()
+                });
+            builder.set_log_facade_logger();
+            builder.set_chain_source_esplora(esplora_url.to_string(), None);
+            builder.set_runtime(handle.clone()).unwrap();
+            Arc::new(
+                builder
+                    .build_with_store(
+                        crate::Mnemonic::from_entropy(&[9; 16]).unwrap().entropy(),
+                        PaginatedKVStoreSyncWrapper(store),
+                    )
+                    .unwrap(),
+            )
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+
+        let esplora = crate::tests::StubEsplora::start();
+        let esplora_url = esplora.url();
+        let live_mem = Arc::new(Memory::default());
+        let snapshot_mem = Arc::new(Memory::default());
+        let store1 = Arc::new(SnapshotOnReservation {
+            live: Arc::clone(&live_mem),
+            snapshot: Arc::clone(&snapshot_mem),
+            sealed: AtomicBool::new(false),
+        });
+
+        // Part 1: live rollback on max_blocking_threads(1) while spawn_blocking holds the sole
+        // blocking thread.
+        let node1 = build_node(&handle, &esplora_url, Arc::clone(&store1));
+        let kv1 = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&store1)));
+        let activity1 = ActivityStore::new(kv1.clone());
+        let channels1 = EventChannels::new();
+        let config1 = SpliceInConfig {
+            lsp: usable_channel().counterparty.node_id,
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        };
+        let sink1 = NodeEventSink::new(
+            Arc::downgrade(&node1),
+            kv1.clone(),
+            activity1.clone(),
+            config1.lsp,
+            Arc::clone(&channels1.phase2_tx_slot),
+            Arc::clone(&channels1.subscriber_tx_slot),
+            Arc::clone(&channels1.end),
+            Arc::clone(&channels1.splice_watch_pending),
+        );
+        node1.set_event_sink(sink1).unwrap();
+        let phase2_slot1 = Arc::clone(&channels1.phase2_tx_slot);
+        let mut sub1 = Subscription(channels1.template.resubscribe());
+
+        handle.block_on(async {
+            let n = Arc::clone(&node1);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                handle.spawn_blocking(move || n.start()),
+            )
+            .await
+            .expect("node1.start must not deadlock")
+            .unwrap()
+            .unwrap();
+        });
+        let mut events1 = Events::start(
+            &handle,
+            Arc::clone(&node1),
+            kv1.clone(),
+            StartupState {
+                activity: activity1.clone(),
+                channels: channels1,
+                deadlines: Vec::new(),
+                hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+                index_scan: IndexScanTask::default(),
+                max_activity_entries: MaxActivityEntries::default(),
+                queued_onchain_send_events: kv1.onchain_sends.attach_events(),
+                seen_deposits: HashMap::new(),
+                splice_events: Vec::new(),
+                wallet_started_at_secs: 0,
+            },
+            config1,
+            SpliceSlot::default(),
+        );
+
+        let secp = tender_ldk_engine::bitcoin::secp256k1::Secp256k1::new();
+        let payee_sk =
+            tender_ldk_engine::bitcoin::secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let live_hash = PaymentHash([0xb4; 32]);
+        let invoice = tender_ldk_engine::lightning_invoice::InvoiceBuilder::new(
+            tender_ldk_engine::lightning_invoice::Currency::Regtest,
+        )
+        .description("rollback-deadlock-test".to_string())
+        .amount_milli_satoshis(10_000)
+        .payment_hash(live_hash)
+        .payment_secret(tender_ldk_engine::lightning_types::payment::PaymentSecret(
+            [0x44; 32],
+        ))
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(144)
+        .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &payee_sk))
+        .unwrap();
+
+        let send_res = handle.block_on(async {
+            let n = Arc::clone(&node1);
+            let inv = invoice.clone();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                handle.spawn_blocking(move || n.bolt11_payment().send(&inv, None)),
+            )
+            .await
+            .expect("live rollback must not deadlock on max_blocking_threads(1)")
+            .unwrap()
+        });
+        assert!(send_res.is_err());
+        assert!(store1.sealed.load(Ordering::SeqCst));
+
+        handle.block_on(async {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            send_phase2(&phase2_slot1, PostEventWork::Drain(ack_tx));
+            tokio::time::timeout(Duration::from_secs(5), ack_rx)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        let received = sub1.0.try_recv().expect("live PaymentFailed broadcast");
+        assert!(matches!(
+            received,
+            WalletEvent::PaymentFailed {
+                payment_hash,
+                ..
+            } if payment_hash == live_hash
+        ));
+        let row1 = handle
+            .block_on(activity1.read_entry(ActivityId::LnSend(live_hash)))
+            .unwrap()
+            .expect("live rollback wrote failed ls_ entry");
+        assert!(matches!(
+            row1.kind,
+            ActivityKind::LnSend {
+                status: LnSendActivityStatus::Failed,
+                ..
+            }
+        ));
+        handle.block_on(async {
+            let _ = node1.stop_async().await;
+            close_phase2_slot(&phase2_slot1);
+            if let Some(end) = events1.end() {
+                end.await;
+            }
+        });
+
+        // Part 2: startup Reservations::reconcile on max_blocking_threads(1) using the captured
+        // open reservation + Pending payment snapshot, occupying the sole blocking thread via
+        // spawn_blocking(|| node2.start()).
+        assert_ne!(
+            snapshot_mem.list("outbound_reservations", "").unwrap(),
+            Vec::<String>::new()
+        );
+        let node2 = build_node(&handle, &esplora_url, Arc::clone(&snapshot_mem));
+        let kv2 = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&snapshot_mem)));
+        let activity2 = ActivityStore::new(kv2.clone());
+        let channels2 = EventChannels::new();
+        let sink2 = NodeEventSink::new(
+            Arc::downgrade(&node2),
+            kv2.clone(),
+            activity2.clone(),
+            config1.lsp,
+            Arc::clone(&channels2.phase2_tx_slot),
+            Arc::clone(&channels2.subscriber_tx_slot),
+            Arc::clone(&channels2.end),
+            Arc::clone(&channels2.splice_watch_pending),
+        );
+        node2.set_event_sink(sink2).unwrap();
+
+        handle.block_on(async {
+            let n = Arc::clone(&node2);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                handle.spawn_blocking(move || n.start()),
+            )
+            .await
+            .expect("startup reservation reconcile must not deadlock on max_blocking_threads(1)")
+            .unwrap()
+            .unwrap();
+        });
+
+        handle.block_on(async {
+            let rec = node2
+                .payment_record_async(&PaymentId(live_hash.0))
+                .await
+                .unwrap()
+                .expect("reconciled payment record");
+            assert_eq!(rec.details.status, PaymentStatus::Failed);
+            assert_eq!(
+                snapshot_mem.list("outbound_reservations", "").unwrap(),
+                Vec::<String>::new()
+            );
+            let row2 = activity2
+                .read_entry(ActivityId::LnSend(live_hash))
+                .await
+                .unwrap()
+                .expect("startup reconcile wrote failed ls_ entry");
+            assert!(matches!(
+                row2.kind,
+                ActivityKind::LnSend {
+                    status: LnSendActivityStatus::Failed,
+                    ..
+                }
+            ));
+            let _ = node2.stop_async().await;
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers FailAfter removal on SpliceNegotiationFailed, SpliceDiscarded, and ChannelReady plus FailBefore dedup"
+    )]
+    fn ambiguous_splice_record_removal_retains_terminal_notification_on_retry() {
+        use crate::kv::{SpliceInCandidate, SpliceInRecord, SpliceInRecordState};
+
+        struct FailRemoveStore {
+            memory: Arc<Memory>,
+            fail_after_once: AtomicBool,
+            fail_before_once: AtomicBool,
+        }
+
+        impl KVStoreSync for FailRemoveStore {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                if s == kv::SPLICE_INS_SECONDARY
+                    && self.fail_before_once.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected failure before splice-in delete",
+                    ));
+                }
+                let res = self.memory.remove(p, s, k, lazy);
+                if res.is_ok()
+                    && s == kv::SPLICE_INS_SECONDARY
+                    && self.fail_after_once.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected ambiguous failure after splice-in delete",
+                    ));
+                }
+                res
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl PaginatedKVStoreSync for FailRemoveStore {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let store = Arc::new(FailRemoveStore {
+            memory: Arc::new(Memory::default()),
+            fail_after_once: AtomicBool::new(false),
+            fail_before_once: AtomicBool::new(false),
+        });
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&store)));
+        let node = offline_node();
+        let mut harness =
+            DirectHarness::new(handle, node, kv.clone(), MaxActivityEntries::default());
+        let mut sub = harness.events.subscribe();
+        let channel = usable_channel();
+        let rate = FeeRate::from_sat_per_kwu(500);
+
+        // 1. SpliceNegotiationFailed: FailAfter delete -> retry still emits SpliceInFailed once.
+        let uid_neg = LdkUserSpliceId(801);
+        handle
+            .block_on(kv.write_splice_in(&SpliceInRecord {
+                user_splice_id: uid_neg,
+                rate,
+                contribution: None,
+                state: SpliceInRecordState::Negotiating,
+            }))
+            .unwrap();
+        let neg_ev = Event::SpliceNegotiationFailed {
+            channel_id: channel.channel_id,
+            user_channel_id: UserChannelId(1),
+            counterparty_node_id: channel.counterparty.node_id,
+            reason: Some(tender_ldk_engine::SpliceFailureReason::PeerDisconnected),
+            parameters: None,
+            user_splice_id: Some(uid_neg),
+        };
+        store.fail_after_once.store(true, Ordering::SeqCst);
+        let err = handle
+            .block_on(harness.sink.on_event(&neg_ev, EventDelivery::Live))
+            .unwrap_err();
+        assert!(matches!(err, EventSinkError::Transient(_)));
+        assert_eq!(handle.block_on(kv.read_splice_in(uid_neg)).unwrap(), None);
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        let commit = handle
+            .block_on(harness.sink.on_event(&neg_ev, EventDelivery::Live))
+            .unwrap();
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::SpliceInFailed {
+                reason: SpliceInFailure::PeerDisconnected,
+            })
+        );
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // 2. SpliceDiscarded: FailAfter delete -> retry still emits SpliceInFailed once.
+        let uid_disc = LdkUserSpliceId(802);
+        let tx_disc = Txid::from_byte_array([0x82; 32]);
+        handle
+            .block_on(kv.write_splice_in(&SpliceInRecord {
+                user_splice_id: uid_disc,
+                rate,
+                contribution: None,
+                state: SpliceInRecordState::Signed {
+                    candidates: vec![SpliceInCandidate {
+                        txid: tx_disc,
+                        contribution: None,
+                    }],
+                },
+            }))
+            .unwrap();
+        let disc_ev = Event::SpliceDiscarded {
+            channel_id: channel.channel_id,
+            reason: SpliceDiscardReason::Abandoned,
+            txid: Some(tx_disc),
+            user_splice_id: Some(uid_disc),
+        };
+        store.fail_after_once.store(true, Ordering::SeqCst);
+        let err = handle
+            .block_on(harness.sink.on_event(&disc_ev, EventDelivery::Live))
+            .unwrap_err();
+        assert!(matches!(err, EventSinkError::Transient(_)));
+        assert_eq!(handle.block_on(kv.read_splice_in(uid_disc)).unwrap(), None);
+
+        let commit = handle
+            .block_on(harness.sink.on_event(&disc_ev, EventDelivery::Live))
+            .unwrap();
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::SpliceInFailed {
+                reason: SpliceInFailure::Abandoned,
+            })
+        );
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // 3. ChannelReady: FailAfter delete -> retry still emits SpliceInConfirmed once.
+        let uid_ready = LdkUserSpliceId(803);
+        let tx_ready = Txid::from_byte_array([0x83; 32]);
+        handle
+            .block_on(kv.write_splice_in(&SpliceInRecord {
+                user_splice_id: uid_ready,
+                rate,
+                contribution: None,
+                state: SpliceInRecordState::Signed {
+                    candidates: vec![SpliceInCandidate {
+                        txid: tx_ready,
+                        contribution: None,
+                    }],
+                },
+            }))
+            .unwrap();
+        let ready_ev = Event::ChannelReady {
+            channel_id: channel.channel_id,
+            user_channel_id: UserChannelId(1),
+            counterparty_node_id: Some(channel.counterparty.node_id),
+            funding_txo: Some(OutPoint::new(tx_ready, 0)),
+        };
+        store.fail_after_once.store(true, Ordering::SeqCst);
+        let err = handle
+            .block_on(harness.sink.on_event(&ready_ev, EventDelivery::Live))
+            .unwrap_err();
+        assert!(matches!(err, EventSinkError::Transient(_)));
+        assert_eq!(handle.block_on(kv.read_splice_in(uid_ready)).unwrap(), None);
+
+        let commit = handle
+            .block_on(harness.sink.on_event(&ready_ev, EventDelivery::Live))
+            .unwrap();
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::SpliceInConfirmed { txid: tx_ready })
+        );
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // 4. FailBefore delete on ChannelReady -> retry deletes and emits once (no duplicate).
+        let uid_before = LdkUserSpliceId(804);
+        let tx_before = Txid::from_byte_array([0x84; 32]);
+        handle
+            .block_on(kv.write_splice_in(&SpliceInRecord {
+                user_splice_id: uid_before,
+                rate,
+                contribution: None,
+                state: SpliceInRecordState::Signed {
+                    candidates: vec![SpliceInCandidate {
+                        txid: tx_before,
+                        contribution: None,
+                    }],
+                },
+            }))
+            .unwrap();
+        let before_ev = Event::ChannelReady {
+            channel_id: channel.channel_id,
+            user_channel_id: UserChannelId(1),
+            counterparty_node_id: Some(channel.counterparty.node_id),
+            funding_txo: Some(OutPoint::new(tx_before, 0)),
+        };
+        store.fail_before_once.store(true, Ordering::SeqCst);
+        let err = handle
+            .block_on(harness.sink.on_event(&before_ev, EventDelivery::Live))
+            .unwrap_err();
+        assert!(matches!(err, EventSinkError::Transient(_)));
+        assert!(
+            handle
+                .block_on(kv.read_splice_in(uid_before))
+                .unwrap()
+                .is_some()
+        );
+
+        let commit = handle
+            .block_on(harness.sink.on_event(&before_ev, EventDelivery::Live))
+            .unwrap();
+        commit.release();
+        handle.block_on(harness.sync_phase2());
+        assert_eq!(
+            handle.block_on(kv.read_splice_in(uid_before)).unwrap(),
+            None
+        );
+        assert_eq!(
+            sub.0.try_recv(),
+            Ok(WalletEvent::SpliceInConfirmed { txid: tx_before })
+        );
+        assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        if let Some(end) = harness.events.end() {
+            handle.block_on(end);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives OnchainWalletSynced, ChannelClosed, SpliceNegotiated, SpliceNegotiationFailed, and finalize_committed_ln_receives while sole blocking thread is pinned"
+    )]
+    fn phase1_onchain_sync_channel_closed_and_splice_events_settle_on_one_worker_one_blocking_thread()
+     {
+        use tender_core::activity::{ActivityEntry, ActivityKind};
+        use tender_ldk_engine::bitcoin::OutPoint;
+        use tender_ldk_engine::lightning::events::ClosureReason;
+        use tender_ldk_engine::payment::PaymentDirection;
+        use tender_ldk_engine::{
+            EventDelivery, EventSink, OnchainSyncedTx, SpliceFailureReason, UserChannelId,
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+
+        let esplora = crate::tests::StubEsplora::start();
+        let memory = Arc::new(Memory::default());
+        let mut builder =
+            tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
+                network: tender_ldk_engine::bitcoin::Network::Regtest,
+                ..tender_ldk_engine::config::Config::default()
+            });
+        builder.set_log_facade_logger();
+        builder.set_chain_source_esplora(esplora.url(), None);
+        builder.set_runtime(handle.clone()).unwrap();
+        let node = Arc::new(
+            builder
+                .build_with_store(
+                    crate::Mnemonic::from_entropy(&[0x33; 16])
+                        .unwrap()
+                        .entropy(),
+                    PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                )
+                .unwrap(),
+        );
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+        let activity = ActivityStore::new(kv.clone());
+        let channels = EventChannels::new();
+        let lsp = usable_channel().counterparty.node_id;
+        let sink = NodeEventSink::new(
+            Arc::downgrade(&node),
+            kv.clone(),
+            activity.clone(),
+            lsp,
+            Arc::clone(&channels.phase2_tx_slot),
+            Arc::clone(&channels.subscriber_tx_slot),
+            Arc::clone(&channels.end),
+            Arc::clone(&channels.splice_watch_pending),
+        );
+        node.set_event_sink(Arc::clone(&sink) as Arc<dyn EventSink>)
+            .unwrap();
+
+        let splice_id = LdkUserSpliceId(99);
+        let send_id = crate::onchain_sends::OnchainSendId([0x99; 32]);
+        let direct_send_id = crate::onchain_sends::OnchainSendId([0x9a; 32]);
+        let direct_splice_id = LdkUserSpliceId(100);
+        let pre_start_send_id = crate::onchain_sends::OnchainSendId([0x9f; 32]);
+        let pre_start_splice_id = LdkUserSpliceId(101);
+        let deposit_pid = PaymentId([0x9b; 32]);
+        let claim_pid = PaymentId([0x9c; 32]);
+        let claim_hash = PaymentHash([0x9d; 32]);
+        let close_ch = ChannelId([0x9e; 32]);
+
+        handle.block_on(async {
+            let held = kv.onchain_sends.lock(send_id).await;
+            let mut negotiating = crate::onchain_sends::tests::send_with_splice(splice_id);
+            negotiating.recorded = crate::onchain_sends::Recorded::Negotiating;
+            kv.write_onchain_send(&held, &negotiating).await.unwrap();
+            kv.onchain_sends.set_open(&held, true);
+            drop(held);
+
+            // Also seed a send with a pending direct op id so send_view_on_node_async exercises
+            // `OnchainPayment::prepared_onchain_tx_async` while the blocking pool is pinned.
+            let held2 = kv.onchain_sends.lock(direct_send_id).await;
+            let direct_send =
+                crate::onchain_sends::tests::direct_send_with_replaced_splice(direct_splice_id, 0);
+            kv.write_onchain_send(&held2, &direct_send).await.unwrap();
+            kv.onchain_sends.set_open(&held2, true);
+            drop(held2);
+
+            let held3 = kv.onchain_sends.lock(pre_start_send_id).await;
+            let pre_start_send = crate::onchain_sends::tests::direct_send_with_replaced_splice(
+                pre_start_splice_id,
+                0,
+            );
+            kv.write_onchain_send(&held3, &pre_start_send)
+                .await
+                .unwrap();
+            kv.onchain_sends.set_open(&held3, true);
+            drop(held3);
+
+            let _ = activity
+                .upsert_entry(ActivityEntry {
+                    created_at_secs: 100,
+                    finalized: false,
+                    kind: ActivityKind::LnReceive {
+                        amount: Msat(5_000),
+                        fee: Msat(0),
+                        payment_hash: claim_hash,
+                        payment_id: claim_pid,
+                    },
+                })
+                .await
+                .unwrap();
+        });
+
+        // Pin the sole blocking thread before invoking Phase 1 handlers and startup finalization.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = handle.spawn_blocking(move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sole blocking thread entered");
+
+        handle.block_on(async {
+            let deposit_txid = Txid::from_byte_array([0x71; 32]);
+            let sync_ev = Event::OnchainWalletSynced {
+                tip_height: 100,
+                txids: vec![deposit_txid],
+                txs: vec![OnchainSyncedTx {
+                    direction: PaymentDirection::Inbound,
+                    payment_id: Some(deposit_pid),
+                    tx_type: None,
+                    txid: deposit_txid,
+                }],
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                sink.on_event(&sync_ev, EventDelivery::Live),
+            )
+            .await
+            .expect("OnchainWalletSynced deadlocked on max_blocking_threads(1)")
+            .unwrap()
+            .release();
+
+            let close_ev = Event::ChannelClosed {
+                channel_id: close_ch,
+                user_channel_id: UserChannelId(1),
+                counterparty_node_id: lsp,
+                reason: Some(ClosureReason::HolderForceClosed {
+                    broadcasted_latest_txn: Some(true),
+                    message: String::new(),
+                }),
+                last_local_balance_msat: Some(10_000),
+                channel_funding_txo: Some(OutPoint::new(Txid::from_byte_array([0x72; 32]), 0)),
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                sink.on_event(&close_ev, EventDelivery::Live),
+            )
+            .await
+            .expect("ChannelClosed deadlocked on max_blocking_threads(1)")
+            .unwrap()
+            .release();
+
+            let negotiated_ev = Event::SpliceNegotiated {
+                channel_id: close_ch,
+                user_channel_id: UserChannelId(1),
+                counterparty_node_id: lsp,
+                new_funding_txo: OutPoint::new(Txid::from_byte_array([0x73; 32]), 0),
+                user_splice_id: Some(direct_splice_id),
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                sink.on_event(&negotiated_ev, EventDelivery::Live),
+            )
+            .await
+            .expect("SpliceNegotiated deadlocked on max_blocking_threads(1)")
+            .unwrap()
+            .release();
+
+            let pre_start_negotiated_ev = Event::SpliceNegotiated {
+                channel_id: close_ch,
+                user_channel_id: UserChannelId(1),
+                counterparty_node_id: lsp,
+                new_funding_txo: OutPoint::new(Txid::from_byte_array([0x74; 32]), 0),
+                user_splice_id: Some(pre_start_splice_id),
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                sink.on_event(&pre_start_negotiated_ev, EventDelivery::PreStart),
+            )
+            .await
+            .expect("PreStart SpliceNegotiated deadlocked on max_blocking_threads(1)")
+            .unwrap()
+            .release();
+
+            let failed_ev = Event::SpliceNegotiationFailed {
+                channel_id: close_ch,
+                user_channel_id: UserChannelId(1),
+                counterparty_node_id: lsp,
+                reason: Some(SpliceFailureReason::PeerDisconnected),
+                user_splice_id: Some(splice_id),
+                parameters: None,
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                sink.on_event(&failed_ev, EventDelivery::Live),
+            )
+            .await
+            .expect("SpliceNegotiationFailed deadlocked on max_blocking_threads(1)")
+            .unwrap()
+            .release();
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                activity::finalize_committed_ln_receives(&node, &activity),
+            )
+            .await
+            .expect("finalize_committed_ln_receives deadlocked on max_blocking_threads(1)")
+            .unwrap();
+        });
+
+        let _ = release_tx.send(());
+        handle.block_on(blocker).unwrap();
+    }
 }

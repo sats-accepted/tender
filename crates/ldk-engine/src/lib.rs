@@ -53,10 +53,6 @@
 //! 	let node_addr = SocketAddress::from_str("IP_ADDR:PORT").unwrap();
 //! 	node.open_channel(node_id, node_addr, 10000, None, None, None).unwrap();
 //!
-//! 	let event = node.wait_next_event();
-//! 	println!("EVENT: {:?}", event);
-//! 	node.event_handled();
-//!
 //! 	let invoice = Bolt11Invoice::from_str("INVOICE_STR").unwrap();
 //! 	node.bolt11_payment().send(&invoice, None).unwrap();
 //!
@@ -132,12 +128,12 @@ use connection::ConnectionManager;
 use data_store::DataStoreReadError;
 pub use error::Error as NodeError;
 use error::Error;
+use event::EventHandler;
 pub use event::{
     decode_legacy_event_queue, Event, EventCommit, EventDelivery, EventSink, EventSinkError,
     OnchainSyncedTx, PaymentReceiveFailureReason, SpliceDiscardReason, SpliceFailureReason,
     SpliceOutput, SpliceParameters,
 };
-use event::{EventHandler, EventQueue};
 use fail_stop::FailStopCell;
 pub use fail_stop::{
     FailStop, FailStopCause, FailStopOperation, FailStopRecord, FailStopWaitOutcome,
@@ -369,7 +365,6 @@ pub struct Node {
     #[cfg(test)]
     tx_broadcaster: Arc<Broadcaster>,
     fee_estimator: Arc<OnchainFeeEstimator>,
-    event_queue: Arc<EventQueue<Arc<Logger>>>,
     event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
     close_commit_state: Arc<event::ChannelCloseCommitState>,
     channel_manager: Arc<ChannelManager>,
@@ -1336,74 +1331,6 @@ impl Node {
     /// Returns the config with which the [`Node`] was initialized.
     pub fn config(&self) -> Config {
         self.config.as_ref().clone()
-    }
-
-    /// Returns the next event in the event queue, if currently available.
-    ///
-    /// Will return `Some(..)` if an event is available and `None` otherwise.
-    ///
-    /// **Note:** this will always return the same event until handling is confirmed via [`Node::event_handled`].
-    ///
-    /// **Caution:** Users must handle events as quickly as possible to prevent a large event backlog,
-    /// which can increase the memory footprint of [`Node`].
-    pub fn next_event(&self) -> Option<Event> {
-        self.event_queue.next_event()
-    }
-
-    /// Returns the next event in the event queue.
-    ///
-    /// Will asynchronously poll the event queue until the next event is ready.
-    ///
-    /// **Note:** this will always return the same event until handling is confirmed via [`Node::event_handled`].
-    ///
-    /// **Caution:** Users must handle events as quickly as possible to prevent a large event backlog,
-    /// which can increase the memory footprint of [`Node`].
-    pub async fn next_event_async(&self) -> Event {
-        self.event_queue.next_event_async().await
-    }
-
-    /// Returns the next event in the event queue.
-    ///
-    /// Will block the current thread until the next event is available.
-    ///
-    /// **Note:** this will always return the same event until handling is confirmed via [`Node::event_handled`].
-    ///
-    /// **Caution:** Users must handle events as quickly as possible to prevent a large event backlog,
-    /// which can increase the memory footprint of [`Node`].
-    pub fn wait_next_event(&self) -> Event {
-        let fut = self.event_queue.next_event_async();
-        // We use our runtime for the sync variant to ensure `tokio::task::block_in_place` is
-        // always called if we'd ever hit this in an outer runtime context.
-        self.runtime.block_on(fut)
-    }
-
-    /// Confirm the last retrieved event handled.
-    ///
-    /// **Note:** This **MUST** be called after each event has been handled.
-    pub fn event_handled(&self) -> Result<(), Error> {
-        // We use our runtime for the sync variant to ensure `tokio::task::block_in_place` is
-        // always called if we'd ever hit this in an outer runtime context.
-        let fut = self.event_queue.event_handled();
-        self.runtime.block_on(fut).map_err(|e| {
-            log_error!(
-                self.logger,
-                "Couldn't mark event handled due to persistence failure: {}",
-                e
-            );
-            e
-        })
-    }
-
-    /// Like [`Node::event_handled`], but awaits the write instead of blocking the calling thread.
-    pub async fn event_handled_async(&self) -> Result<(), Error> {
-        self.event_queue.event_handled().await.map_err(|e| {
-            log_error!(
-                self.logger,
-                "Couldn't mark event handled due to persistence failure: {}",
-                e
-            );
-            e
-        })
     }
 
     /// Whether any channel monitor holds an unconfirmed claim that is worth funding from the
@@ -5031,6 +4958,7 @@ pub(crate) mod fail_stop_tests {
         runtime: Option<tokio::runtime::Handle>,
         on_line: Option<Box<dyn Fn(&str) + Send + Sync>>,
         store: Option<crate::event::tests::SharedBarrierTestStore>,
+        sink: Arc<crate::event::tests::RecordingEventSink>,
         listen: bool,
         port: Option<u16>,
     }
@@ -5043,6 +4971,7 @@ pub(crate) mod fail_stop_tests {
                 runtime: None,
                 on_line: None,
                 store: None,
+                sink: crate::event::tests::RecordingEventSink::new(),
                 listen: false,
                 port: None,
             }
@@ -5085,10 +5014,8 @@ pub(crate) mod fail_stop_tests {
                 None => builder.build_with_store(entropy, InMemoryStore::new()),
             };
             if let Ok(ref node) = node {
-                node.set_event_sink(crate::event::tests::EventQueueBridgeSink::new(Arc::clone(
-                    &node.event_queue,
-                )))
-                .expect("fresh node has no event sink");
+                node.set_event_sink(self.sink)
+                    .expect("fresh node has no event sink");
             }
             (node, address)
         }
@@ -5682,6 +5609,7 @@ pub(crate) mod fail_stop_tests {
                 .build()
                 .unwrap();
             let mut setup = Setup::new(140);
+            let sink = Arc::clone(&setup.sink);
             setup.handler = Some(Box::new(|_: &FailStop| {}));
             setup.runtime = Some(runtime.handle().clone());
             let (node, _) = setup.build();
@@ -5740,7 +5668,7 @@ pub(crate) mod fail_stop_tests {
                 .abandon_payment(lightning::ln::channelmanager::PaymentId(refund.id.0));
             release.send(()).unwrap();
             stopped.recv_timeout(DEADLINE).unwrap();
-            assert_eq!(node.next_event(), None);
+            assert_eq!(sink.next_event(), None);
             assert_eq!(
                 node.payment(&refund.id).unwrap().unwrap().status,
                 crate::payment::PaymentStatus::Pending
@@ -6533,7 +6461,7 @@ pub(crate) mod fail_stop_tests {
 
         use super::*;
         use crate::data_store::StorableObjectId;
-        use crate::event::tests::{Fault, KvCall, SharedBarrierTestStore};
+        use crate::event::tests::{Fault, KvCall, RecordingEventSink, SharedBarrierTestStore};
         use crate::fail_stop::FailStopCause;
         use crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS;
         use crate::payment::reservation::{
@@ -6548,6 +6476,7 @@ pub(crate) mod fail_stop_tests {
             payee: Node,
             node: Arc<Node>,
             store: SharedBarrierTestStore,
+            sink: Arc<RecordingEventSink>,
         }
 
         fn pair_with(seed: u8, handler: Option<Box<dyn Fn(&FailStop) + Send + Sync>>) -> Pair {
@@ -6555,6 +6484,7 @@ pub(crate) mod fail_stop_tests {
             payee.start().unwrap();
             let store = SharedBarrierTestStore::new();
             let mut setup = Setup::new(seed.wrapping_add(1));
+            let sink = Arc::clone(&setup.sink);
             setup.store = Some(store.clone());
             setup.handler = handler;
             let (node, _) = setup.build();
@@ -6563,6 +6493,7 @@ pub(crate) mod fail_stop_tests {
                 payee,
                 node: Arc::new(node),
                 store,
+                sink,
             }
         }
 
@@ -6608,17 +6539,16 @@ pub(crate) mod fail_stop_tests {
             node.fail_stop.hooks.hand_offs.load(Ordering::SeqCst)
         }
 
-        /// Drains the queue and returns the `PaymentFailed` events in it.
-        fn failures(node: &Node) -> Vec<(PaymentId, Option<PaymentFailureReason>)> {
+        /// Drains recorded sink events and returns the `PaymentFailed` events in it.
+        fn failures(sink: &RecordingEventSink) -> Vec<(PaymentId, Option<PaymentFailureReason>)> {
             let mut failures = Vec::new();
-            while let Some(event) = node.next_event() {
+            while let Some(event) = sink.next_event() {
                 if let Event::PaymentFailed {
                     payment_id, reason, ..
                 } = event
                 {
                     failures.push((payment_id, reason));
                 }
-                node.event_handled().unwrap();
             }
             failures
         }
@@ -6655,7 +6585,12 @@ pub(crate) mod fail_stop_tests {
 
         #[test]
         fn a_refused_hand_off_writes_failed_publishes_and_ends_its_entry() {
-            let Pair { payee, node, store } = pair(20);
+            let Pair {
+                payee,
+                node,
+                store,
+                sink,
+            } = pair(20);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
 
@@ -6668,7 +6603,7 @@ pub(crate) mod fail_stop_tests {
                 (Some((Some(1), PaymentStatus::Failed)), None)
             );
             assert_eq!(
-                failures(&node),
+                failures(&sink),
                 vec![(id, Some(PaymentFailureReason::RouteNotFound))]
             );
             let recorded = FailureProvenance::Recorded(Some(PaymentFailureReason::RouteNotFound));
@@ -6687,7 +6622,7 @@ pub(crate) mod fail_stop_tests {
                 (Some((Some(2), PaymentStatus::Failed)), None)
             );
             assert_eq!(
-                failures(&node),
+                failures(&sink),
                 vec![(id, Some(PaymentFailureReason::RouteNotFound))]
             );
             assert_eq!(hand_offs(&node), 2);
@@ -6724,7 +6659,12 @@ pub(crate) mod fail_stop_tests {
                 ),
             ];
             for (seed, (namespace, fault, failed, left)) in (30..).step_by(2).zip(cases) {
-                let Pair { payee, node, store } = pair(seed);
+                let Pair {
+                    payee,
+                    node,
+                    store,
+                    sink,
+                } = pair(seed);
                 let invoice = invoice_from(&payee);
                 store.fail(namespace, KvCall::Write, fault);
                 assert_eq!(
@@ -6736,7 +6676,7 @@ pub(crate) mod fail_stop_tests {
                 store.reset_faults();
                 assert_eq!(stored(&store, record_id(&invoice)), left);
                 assert!(node.channel_manager.list_recent_payments().is_empty());
-                assert!(failures(&node).is_empty());
+                assert!(failures(&sink).is_empty());
             }
         }
 
@@ -6827,7 +6767,9 @@ pub(crate) mod fail_stop_tests {
                 }),
             ];
             for (seed, send) in (40..).step_by(2).zip(sends) {
-                let Pair { payee, node, store } = pair(seed);
+                let Pair {
+                    payee, node, store, ..
+                } = pair(seed);
                 store.fail(RESERVATIONS, KvCall::Write, Fault::BeforeCommit);
                 assert_eq!(
                     send(&node, &payee),
@@ -6843,7 +6785,12 @@ pub(crate) mod fail_stop_tests {
 
         #[test]
         fn a_rollback_writes_failed_before_publishing() {
-            let Pair { payee, node, store } = pair(60);
+            let Pair {
+                payee,
+                node,
+                store,
+                sink,
+            } = pair(60);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
             let reserved = gate(&node.fail_stop.hooks.after_reserve);
@@ -6854,7 +6801,7 @@ pub(crate) mod fail_stop_tests {
             arrive(&node, &rollback);
 
             // While the Failed write is paused, no failure is observable.
-            assert!(node.next_event().is_none());
+            assert!(sink.next_event().is_none());
             assert_eq!(
                 stored(&store, id),
                 (Some((Some(1), PaymentStatus::Pending)), Some(1))
@@ -6862,7 +6809,7 @@ pub(crate) mod fail_stop_tests {
 
             rollback.1.notify_one();
             assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
-            match node.next_event() {
+            match sink.next_event() {
                 Some(Event::PaymentFailed { payment_id, .. }) => {
                     assert_eq!(payment_id, id);
                     assert_eq!(
@@ -6878,17 +6825,18 @@ pub(crate) mod fail_stop_tests {
         /// releases it.
         fn send_with_fault_after_reserve(
             seed: u8,
-            fault: impl FnOnce(&SharedBarrierTestStore),
+            fault: impl FnOnce(&Pair),
         ) -> (Pair, Bolt11Invoice, Result<PaymentId, Error>) {
             let pair = pair(seed);
             let invoice = invoice_from(&pair.payee);
             let reserved = gate(&pair.node.fail_stop.hooks.after_reserve);
             let sending = send_in_thread(&pair.node, &invoice);
             arrive(&pair.node, &reserved);
-            fault(&pair.store);
+            fault(&pair);
             reserved.1.notify_one();
             let sent = sending.join().unwrap();
             pair.store.reset_faults();
+            pair.sink.fail_transient.store(false, Ordering::SeqCst);
             (pair, invoice, sent)
         }
 
@@ -6898,8 +6846,8 @@ pub(crate) mod fail_stop_tests {
                 (62, Fault::BeforeCommit, PaymentStatus::Pending),
                 (64, Fault::AfterCommit, PaymentStatus::Failed),
             ] {
-                let (pair, invoice, sent) = send_with_fault_after_reserve(seed, |store| {
-                    store.fail(PAYMENTS, KvCall::Write, fault)
+                let (pair, invoice, sent) = send_with_fault_after_reserve(seed, |pair| {
+                    pair.store.fail(PAYMENTS, KvCall::Write, fault)
                 });
                 let id = record_id(&invoice);
                 assert_eq!(sent, Err(Error::PersistenceFailed));
@@ -6908,14 +6856,14 @@ pub(crate) mod fail_stop_tests {
                     Some(FailStopOperation::RollbackWrite)
                 );
                 assert_eq!(stored(&pair.store, id), (Some((Some(1), left)), Some(1)));
-                assert!(failures(&pair.node).is_empty());
+                assert!(failures(&pair.sink).is_empty());
             }
         }
 
         #[test]
         fn a_rollback_whose_publish_fails_keeps_its_entry_for_the_next_build() {
-            let (pair, invoice, sent) = send_with_fault_after_reserve(66, |store| {
-                store.fail_event_writes.store(true, Ordering::SeqCst)
+            let (pair, invoice, sent) = send_with_fault_after_reserve(66, |pair| {
+                pair.sink.fail_transient.store(true, Ordering::SeqCst)
             });
             let id = record_id(&invoice);
             assert_eq!(sent, Err(Error::PersistenceFailed));
@@ -6940,8 +6888,8 @@ pub(crate) mod fail_stop_tests {
                 (68, Fault::BeforeCommit, Some(1)),
                 (70, Fault::AfterCommit, None),
             ] {
-                let (pair, invoice, sent) = send_with_fault_after_reserve(seed, |store| {
-                    store.fail(RESERVATIONS, KvCall::Remove, fault)
+                let (pair, invoice, sent) = send_with_fault_after_reserve(seed, |pair| {
+                    pair.store.fail(RESERVATIONS, KvCall::Remove, fault)
                 });
                 let id = record_id(&invoice);
                 assert_eq!(sent, Err(Error::RouteNotFound));
@@ -6950,13 +6898,18 @@ pub(crate) mod fail_stop_tests {
                     stored(&pair.store, id),
                     (Some((Some(1), PaymentStatus::Failed)), entry)
                 );
-                assert_eq!(failures(&pair.node).len(), 1);
+                assert_eq!(failures(&pair.sink).len(), 1);
             }
         }
 
         #[test]
         fn the_last_admission_point_holds() {
-            let Pair { payee, node, store } = pair(74);
+            let Pair {
+                payee,
+                node,
+                store,
+                sink,
+            } = pair(74);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
             let reserved = gate(&node.fail_stop.hooks.after_reserve);
@@ -6970,12 +6923,14 @@ pub(crate) mod fail_stop_tests {
                 stored(&store, id),
                 (Some((Some(1), PaymentStatus::Pending)), Some(1))
             );
-            assert!(failures(&node).is_empty());
+            assert!(failures(&sink).is_empty());
         }
 
         #[test]
         fn fail_for_id_refuses_a_send_paused_after_its_reserve() {
-            let Pair { payee, node, store } = pair(76);
+            let Pair {
+                payee, node, store, ..
+            } = pair(76);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
             let reserved = gate(&node.fail_stop.hooks.after_reserve);
@@ -6995,7 +6950,12 @@ pub(crate) mod fail_stop_tests {
 
         #[test]
         fn a_queued_failure_of_a_send_from_older_code_never_releases_a_new_one() {
-            let Pair { payee, node, store } = pair(148);
+            let Pair {
+                payee,
+                node,
+                store,
+                sink,
+            } = pair(148);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
             let handler = crate::event::tests::event_handler_for(&node);
@@ -7024,14 +6984,16 @@ pub(crate) mod fail_stop_tests {
             assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
             assert_eq!(hand_offs(&node), 1);
             assert_eq!(
-                failures(&node),
+                failures(&sink),
                 vec![(id, Some(PaymentFailureReason::RouteNotFound))]
             );
         }
 
         #[test]
         fn a_retry_inside_a_rollback_keeps_its_own_entry() {
-            let Pair { payee, node, store } = pair(78);
+            let Pair {
+                payee, node, store, ..
+            } = pair(78);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
             let ending = gate(&node.fail_stop.hooks.before_end_reservation);
@@ -7067,7 +7029,9 @@ pub(crate) mod fail_stop_tests {
 
         #[test]
         fn two_sends_at_once_hand_off_once() {
-            let Pair { payee, node, store } = pair(80);
+            let Pair {
+                payee, node, store, ..
+            } = pair(80);
             let invoice = invoice_from(&payee);
             let paused = store.gate(PAYMENTS, KvCall::Write);
             let first = send_in_thread(&node, &invoice);
@@ -7085,7 +7049,9 @@ pub(crate) mod fail_stop_tests {
 
         #[test]
         fn a_removal_waiting_on_a_reserve_is_refused_as_in_flight() {
-            let Pair { payee, node, store } = pair(82);
+            let Pair {
+                payee, node, store, ..
+            } = pair(82);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
             assert_eq!(
@@ -7213,7 +7179,9 @@ pub(crate) mod fail_stop_tests {
 
         #[test]
         fn a_send_after_a_removal_reserves_above_its_tombstone() {
-            let Pair { payee, node, store } = pair(84);
+            let Pair {
+                payee, node, store, ..
+            } = pair(84);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
             assert_eq!(
@@ -7240,7 +7208,9 @@ pub(crate) mod fail_stop_tests {
                 assert_eq!(stop.operation, FailStopOperation::IndexWrite);
                 counted.fetch_add(1, Ordering::SeqCst);
             });
-            let Pair { payee, node, store } = pair_with(86, Some(handler));
+            let Pair {
+                payee, node, store, ..
+            } = pair_with(86, Some(handler));
             store.fail(RESERVATIONS, KvCall::Write, Fault::BeforeCommit);
             let invoice = invoice_from(&payee);
             assert_eq!(
@@ -7255,7 +7225,9 @@ pub(crate) mod fail_stop_tests {
 
             let panicking: Box<dyn Fn(&FailStop) + Send + Sync> =
                 Box::new(|_| panic!("the host's handler panics"));
-            let Pair { payee, node, store } = pair_with(88, Some(panicking));
+            let Pair {
+                payee, node, store, ..
+            } = pair_with(88, Some(panicking));
             let stopped = watch_stopped(&node);
             store.fail(RESERVATIONS, KvCall::Write, Fault::BeforeCommit);
             let invoice = invoice_from(&payee);
@@ -7296,7 +7268,9 @@ pub(crate) mod fail_stop_tests {
                 ),
             ];
             for (seed, (namespace, call, cut, in_reserve)) in (90..).step_by(2).zip(cases) {
-                let Pair { payee, node, store } = pair(seed);
+                let Pair {
+                    payee, node, store, ..
+                } = pair(seed);
                 let invoice = invoice_from(&payee);
                 let hash = invoice.payment_hash();
                 let id = record_id(&invoice);
@@ -7348,7 +7322,12 @@ pub(crate) mod fail_stop_tests {
 
         #[test]
         fn a_rollback_dropped_during_its_publish_leaves_nothing_in_flight() {
-            let Pair { payee, node, store } = pair(98);
+            let Pair {
+                payee,
+                node,
+                store,
+                sink,
+            } = pair(98);
             let invoice = invoice_from(&payee);
             let hash = invoice.payment_hash();
             let id = record_id(&invoice);
@@ -7367,11 +7346,7 @@ pub(crate) mod fail_stop_tests {
             );
             let reserve = node.reservations.reserve(details.clone(), Some(hash), None);
             assert_eq!(node.runtime.block_on(reserve), Ok(1));
-            let paused = (
-                Arc::new(tokio::sync::Notify::new()),
-                Arc::new(tokio::sync::Notify::new()),
-            );
-            *store.event_write_barrier.lock().unwrap() = Some(paused.clone());
+            let paused = sink.gate_next_on_event();
             node.runtime.block_on(async {
                 let rollback =
                     node.reservations
@@ -7392,7 +7367,12 @@ pub(crate) mod fail_stop_tests {
 
         #[test]
         fn a_hand_off_ldk_refuses_as_a_duplicate_keeps_pending_and_ends_its_entry() {
-            let Pair { payee, node, store } = pair(102);
+            let Pair {
+                payee,
+                node,
+                store,
+                sink,
+            } = pair(102);
             let invoice = invoice_from(&payee);
             let id = record_id(&invoice);
             let reserved = gate(&node.fail_stop.hooks.after_reserve);
@@ -7413,7 +7393,7 @@ pub(crate) mod fail_stop_tests {
                 (Some((Some(1), PaymentStatus::Pending)), None)
             );
             assert!(node.fail_stop().is_none());
-            assert!(failures(&node).is_empty());
+            assert!(failures(&sink).is_empty());
         }
 
         /// What the next build does with what an earlier session left (r3).
@@ -7483,42 +7463,64 @@ pub(crate) mod fail_stop_tests {
                 }
             }
 
+            fn rebuild_on_with_sink(
+                seed: u8,
+                store: &SharedBarrierTestStore,
+                sink: Arc<RecordingEventSink>,
+                handler: Option<Box<dyn Fn(&FailStop) + Send + Sync>>,
+            ) -> Result<(Node, Arc<RecordingEventSink>), (Node, Arc<RecordingEventSink>, Error)>
+            {
+                let mut setup = Setup::new(seed);
+                setup.store = Some(store.clone());
+                setup.sink = Arc::clone(&sink);
+                setup.handler = handler;
+                let node = setup.try_build().0.unwrap();
+                match node.runtime.block_on(node.reservations.reconcile()) {
+                    Ok(()) => Ok((node, sink)),
+                    Err(e) => Err((node, sink, e)),
+                }
+            }
+
             fn rebuild_on(
                 seed: u8,
                 store: &SharedBarrierTestStore,
                 handler: Option<Box<dyn Fn(&FailStop) + Send + Sync>>,
-            ) -> Result<Node, (Node, Error)> {
-                let mut setup = Setup::new(seed);
-                setup.store = Some(store.clone());
-                setup.handler = handler;
-                let node = setup.try_build().0.unwrap();
-                match node.runtime.block_on(node.reservations.reconcile()) {
-                    Ok(()) => Ok(node),
-                    Err(e) => Err((node, e)),
-                }
+            ) -> Result<(Node, Arc<RecordingEventSink>), (Node, Arc<RecordingEventSink>, Error)>
+            {
+                rebuild_on_with_sink(seed, store, RecordingEventSink::new(), handler)
             }
 
-            fn rebuild(store: &SharedBarrierTestStore) -> Node {
+            fn rebuild(store: &SharedBarrierTestStore) -> (Node, Arc<RecordingEventSink>) {
                 rebuild_on(SEED, store, None)
                     .ok()
                     .expect("reconcile succeeded")
             }
 
-            /// The `PaymentFailed` events queued for `id`, by reason.
-            fn released(node: &Node, id: PaymentId) -> Vec<Option<PaymentFailureReason>> {
-                failures(node)
+            /// The `PaymentFailed` events recorded on `sink` for `id`, by reason.
+            fn released(
+                sink: &RecordingEventSink,
+                id: PaymentId,
+            ) -> Vec<Option<PaymentFailureReason>> {
+                failures(sink)
                     .into_iter()
                     .filter(|(failed, _)| *failed == id)
                     .map(|(_, reason)| reason)
                     .collect()
             }
 
-            fn stopped_by(built: Result<Node, (Node, Error)>) -> FailStopOperation {
+            fn stopped_by(
+                built: Result<
+                    (Node, Arc<RecordingEventSink>),
+                    (Node, Arc<RecordingEventSink>, Error),
+                >,
+            ) -> FailStopOperation {
                 match built {
-                    Err((node, Error::FailStopped | Error::PersistenceFailed)) => {
+                    Err((node, _, Error::FailStopped | Error::PersistenceFailed)) => {
                         node.fail_stop().expect("fail-stop must be set").operation
                     }
-                    Err((_, e)) => panic!("expected FailStopped or PersistenceFailed, got {:?}", e),
+                    Err((_, _, e)) => {
+                        panic!("expected FailStopped or PersistenceFailed, got {:?}", e)
+                    }
                     Ok(_) => panic!("expected FailStopped or PersistenceFailed, got a node"),
                 }
             }
@@ -7549,7 +7551,7 @@ pub(crate) mod fail_stop_tests {
                 write(&store, PAYMENTS, other_id, other.encode());
                 plant(&store, Some(&outbound(failed, Some(1))), None);
 
-                let node = rebuild(&store);
+                let (node, sink) = rebuild(&store);
                 let retry = outbound(PaymentStatus::Pending, None).details;
                 let reserved = node.runtime.block_on(node.reservations.reserve(
                     retry.clone(),
@@ -7568,14 +7570,14 @@ pub(crate) mod fail_stop_tests {
                 };
                 node.runtime.block_on(handler.handle_event(sent)).unwrap();
                 assert!(matches!(
-                    node.next_event(),
+                    sink.next_event(),
                     Some(Event::PaymentSuccessful { payment_id, .. }) if payment_id == record_id()
                 ));
                 drop(handler);
                 drop(node);
 
                 // LDK no longer lists the attempt, so only a record left Pending would be released.
-                let node = rebuild(&store);
+                let (node, sink) = rebuild(&store);
                 assert_eq!(
                     stored(&store, record_id()),
                     (Some((Some(2), PaymentStatus::Succeeded)), None)
@@ -7591,7 +7593,7 @@ pub(crate) mod fail_stop_tests {
                 ));
                 let reserve = node.reservations.reserve(retry, Some(HASH), None);
                 assert_eq!(node.runtime.block_on(reserve), Err(Error::DuplicatePayment));
-                assert!(failures(&node).is_empty());
+                assert!(failures(&sink).is_empty());
             }
 
             #[test]
@@ -7647,10 +7649,10 @@ pub(crate) mod fail_stop_tests {
                 for (i, (record, entry, left, published)) in cases.into_iter().enumerate() {
                     let store = SharedBarrierTestStore::new();
                     plant(&store, record.as_ref(), entry);
-                    let node = rebuild(&store);
+                    let (node, sink) = rebuild(&store);
                     assert_eq!(stored(&store, record_id()), (left, None), "case {}", i);
                     assert_eq!(
-                        released(&node, record_id()),
+                        released(&sink, record_id()),
                         vec![None; published],
                         "case {}",
                         i
@@ -7731,8 +7733,14 @@ pub(crate) mod fail_stop_tests {
                     let handler: Box<dyn Fn(&FailStop) + Send + Sync> = Box::new(move |_| {
                         counted.fetch_add(1, Ordering::SeqCst);
                     });
+                    let sink = RecordingEventSink::new();
                     assert_eq!(
-                        stopped_by(rebuild_on(SEED, &store, Some(handler))),
+                        stopped_by(rebuild_on_with_sink(
+                            SEED,
+                            &store,
+                            Arc::clone(&sink),
+                            Some(handler)
+                        )),
                         operation,
                         "case {}",
                         i
@@ -7742,10 +7750,12 @@ pub(crate) mod fail_stop_tests {
                     assert_eq!(stored(&store, record_id()), left, "case {}", i);
 
                     // The next build reads what the failed one left, and settles it.
-                    let node = rebuild(&store);
+                    let _ = rebuild_on_with_sink(SEED, &store, Arc::clone(&sink), None)
+                        .ok()
+                        .expect("reconcile succeeded");
                     assert_eq!(stored(&store, record_id()), failed(None), "case {}", i);
                     assert_eq!(
-                        released(&node, record_id()),
+                        released(&sink, record_id()),
                         vec![None; published],
                         "case {}",
                         i
@@ -7761,26 +7771,44 @@ pub(crate) mod fail_stop_tests {
                     Some(&outbound(PaymentStatus::Pending, Some(0))),
                     Some(0),
                 );
-                store.fail_event_writes.store(true, Ordering::SeqCst);
-                let (node, err) = rebuild_on(SEED, &store, None)
-                    .err()
-                    .expect("transient sink failure must abort reconcile");
+                let failing_sink = RecordingEventSink::new();
+                failing_sink.fail_transient.store(true, Ordering::SeqCst);
+                let (node, failing_sink, err) =
+                    rebuild_on_with_sink(SEED, &store, failing_sink, None)
+                        .err()
+                        .expect("transient sink failure must abort reconcile");
                 assert_eq!(err, Error::PersistenceFailed);
-                store.reset_faults();
                 assert_eq!(
                     stored(&store, record_id()),
                     (Some((Some(0), PaymentStatus::Failed)), Some(0))
                 );
-                assert!(released(&node, record_id()).is_empty());
+                assert!(released(&failing_sink, record_id()).is_empty());
                 assert!(node.fail_stop().is_none());
 
-                let healed = rebuild(&store);
+                let (healed, healed_sink) = rebuild(&store);
                 assert_eq!(
                     stored(&store, record_id()),
                     (Some((Some(0), PaymentStatus::Failed)), None)
                 );
-                assert_eq!(released(&healed, record_id()), vec![None]);
+                assert_eq!(released(&healed_sink, record_id()), vec![None]);
                 assert!(healed.fail_stop().is_none());
+
+                // A Failed record with a recorded failure reason and open entry re-emits its
+                // recorded reason on restart via Reconcile::FinishRelease.
+                let store_with_reason = SharedBarrierTestStore::new();
+                let mut with_reason = outbound(PaymentStatus::Failed, Some(0));
+                with_reason.failure_reason = Some(PaymentFailureReason::RouteNotFound);
+                plant(&store_with_reason, Some(&with_reason), Some(0));
+                let (replayed, replayed_sink) = rebuild(&store_with_reason);
+                assert_eq!(
+                    stored(&store_with_reason, record_id()),
+                    (Some((Some(0), PaymentStatus::Failed)), None)
+                );
+                assert_eq!(
+                    released(&replayed_sink, record_id()),
+                    vec![Some(PaymentFailureReason::RouteNotFound)]
+                );
+                assert!(replayed.fail_stop().is_none());
             }
 
             #[test]
@@ -7812,17 +7840,19 @@ pub(crate) mod fail_stop_tests {
                         StoredPaymentDetails::new_unemitted(details).encode(),
                     );
                 }
-                let node = rebuild(&store);
+                let (_node, sink) = rebuild(&store);
                 assert_eq!(
                     stored(&store, record_id()),
                     (Some((Some(0), PaymentStatus::Failed)), None)
                 );
-                assert_eq!(released(&node, record_id()), vec![None]);
+                assert_eq!(released(&sink, record_id()), vec![None]);
             }
 
             #[test]
             fn a_reservation_a_fail_stop_strands_is_released_by_the_next_build_only() {
-                let Pair { payee, node, store } = pair(122);
+                let Pair {
+                    payee, node, store, ..
+                } = pair(122);
                 let invoice = invoice_from(&payee);
                 let id = PaymentId(invoice.payment_hash().0);
                 let stopped = watch_stopped(&node);
@@ -7840,19 +7870,21 @@ pub(crate) mod fail_stop_tests {
                 );
                 drop(Arc::try_unwrap(node).ok().expect("the only handle"));
 
-                let node = rebuild_on(123, &store, None)
+                let (_node, sink) = rebuild_on(123, &store, None)
                     .ok()
                     .expect("reconcile succeeded");
                 assert_eq!(
                     stored(&store, id),
                     (Some((Some(1), PaymentStatus::Failed)), None)
                 );
-                assert_eq!(released(&node, id), vec![None]);
+                assert_eq!(released(&sink, id), vec![None]);
             }
 
             #[test]
             fn a_send_across_stop_and_start_ends_its_own_reservation() {
-                let Pair { payee, node, store } = pair(124);
+                let Pair {
+                    payee, node, store, ..
+                } = pair(124);
                 let invoice = invoice_from(&payee);
                 let id = PaymentId(invoice.payment_hash().0);
                 let reserved = gate(&node.fail_stop.hooks.after_reserve);
@@ -7955,29 +7987,296 @@ pub(crate) mod fail_stop_tests {
                 drop(Arc::try_unwrap(node).ok().expect("the only handle"));
 
                 // The manager written after the refund lists it, so the reservation stays (J0).
-                let rebuilt = rebuild_on(127, &store, None)
+                let (rebuilt, rebuilt_sink) = rebuild_on(127, &store, None)
                     .ok()
                     .expect("reconcile succeeded");
                 assert_eq!(
                     stored(&store, id),
                     (Some((Some(0), PaymentStatus::Pending)), Some(0))
                 );
-                assert!(released(&rebuilt, id).is_empty());
+                assert!(released(&rebuilt_sink, id).is_empty());
                 drop(rebuilt);
 
                 // A manager from before the refund does not, so the reservation is released.
                 copy_namespace(&store, &before, PAYMENTS);
                 copy_namespace(&store, &before, RESERVATIONS);
-                let stale = rebuild_on(127, &before, None)
+                let (_stale, stale_sink) = rebuild_on(127, &before, None)
                     .ok()
                     .expect("reconcile succeeded");
                 assert_eq!(
                     stored(&before, id),
                     (Some((Some(0), PaymentStatus::Failed)), None)
                 );
-                assert_eq!(released(&stale, id), vec![None]);
+                assert_eq!(released(&stale_sink, id), vec![None]);
+            }
+
+            #[cfg(cycle_tests)]
+            #[test]
+            fn node_with_weak_referencing_event_sink_has_no_arc_cycle() {
+                struct WeakNodeSink {
+                    node: std::sync::Weak<Node>,
+                }
+
+                impl EventSink for WeakNodeSink {
+                    fn on_event<'a>(
+                        &'a self,
+                        _event: &'a Event,
+                        _delivery: EventDelivery,
+                    ) -> std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<Output = Result<EventCommit, EventSinkError>>
+                                + Send
+                                + 'a,
+                        >,
+                    > {
+                        Box::pin(async move {
+                            let _ = self.node.upgrade();
+                            Ok(EventCommit::empty())
+                        })
+                    }
+
+                    fn on_splice_watch_changed(&self) {}
+                }
+
+                let mut config = Config::default();
+                config.network = bitcoin::Network::Regtest;
+                let mut builder = NodeBuilder::from_config(config);
+                builder.set_log_facade_logger();
+                let node = Arc::new(
+                    builder
+                        .build_with_store(
+                            NodeEntropy::from_seed_bytes([55; 64]),
+                            InMemoryStore::new(),
+                        )
+                        .unwrap(),
+                );
+                node.set_event_sink(Arc::new(WeakNodeSink {
+                    node: Arc::downgrade(&node),
+                }))
+                .unwrap();
+                let weak_node = Arc::downgrade(&node);
+                let mut leak_checker = LeakChecker(Vec::new());
+                leak_checker
+                    .0
+                    .push(weak_node as std::sync::Weak<dyn std::any::Any + Send + Sync>);
+                drop(node);
+                leak_checker.assert_no_leaks();
             }
         }
+    }
+
+    #[test]
+    fn queued_channel_closed_stays_uncommitted_until_delivery_and_cm_persist_succeed() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::str::FromStr;
+
+        #[derive(Clone)]
+        struct GatedCmStore {
+            inner: Arc<InMemoryStore>,
+            cm_gate: Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+        }
+
+        impl GatedCmStore {
+            fn new() -> Self {
+                Self {
+                    inner: Arc::new(InMemoryStore::new()),
+                    cm_gate: Arc::new(Mutex::new(None)),
+                }
+            }
+
+            fn gate_next_cm_write(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+                let pair = (
+                    Arc::new(tokio::sync::Notify::new()),
+                    Arc::new(tokio::sync::Notify::new()),
+                );
+                *self.cm_gate.lock().unwrap() = Some(pair.clone());
+                pair
+            }
+        }
+
+        impl KVStore for GatedCmStore {
+            fn read(
+                &self,
+                primary_namespace: &str,
+                secondary_namespace: &str,
+                key: &str,
+            ) -> impl Future<Output = Result<Vec<u8>, io::Error>> + Send + 'static {
+                self.inner.read(primary_namespace, secondary_namespace, key)
+            }
+
+            fn write(
+                &self,
+                primary_namespace: &str,
+                secondary_namespace: &str,
+                key: &str,
+                buf: Vec<u8>,
+            ) -> impl Future<Output = Result<(), io::Error>> + Send + 'static {
+                let is_cm = primary_namespace == CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE
+                    && secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
+                    && key == CHANNEL_MANAGER_PERSISTENCE_KEY;
+                let gate = is_cm.then(|| self.cm_gate.lock().unwrap().take()).flatten();
+                let inner = Arc::clone(&self.inner);
+                let primary = primary_namespace.to_string();
+                let secondary = secondary_namespace.to_string();
+                let key = key.to_string();
+                async move {
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    inner.write(&primary, &secondary, &key, buf).await
+                }
+            }
+
+            fn remove(
+                &self,
+                primary_namespace: &str,
+                secondary_namespace: &str,
+                key: &str,
+                lazy: bool,
+            ) -> impl Future<Output = Result<(), io::Error>> + Send + 'static {
+                self.inner
+                    .remove(primary_namespace, secondary_namespace, key, lazy)
+            }
+
+            fn list(
+                &self,
+                primary_namespace: &str,
+                secondary_namespace: &str,
+            ) -> impl Future<Output = Result<Vec<String>, io::Error>> + Send + 'static {
+                self.inner.list(primary_namespace, secondary_namespace)
+            }
+        }
+
+        impl lightning::util::persist::PaginatedKVStore for GatedCmStore {
+            fn list_paginated(
+                &self,
+                primary_namespace: &str,
+                secondary_namespace: &str,
+                page_token: Option<lightning::util::persist::PageToken>,
+            ) -> impl Future<
+                Output = Result<lightning::util::persist::PaginatedListResponse, io::Error>,
+            > + Send
+                   + 'static {
+                self.inner
+                    .list_paginated(primary_namespace, secondary_namespace, page_token)
+            }
+        }
+
+        struct TwoStepCloseSink {
+            attempts: AtomicUsize,
+            first_failed: Arc<tokio::sync::Notify>,
+            second_entered: Arc<tokio::sync::Notify>,
+            allow_second: Arc<tokio::sync::Notify>,
+        }
+
+        impl EventSink for TwoStepCloseSink {
+            fn on_event<'a>(
+                &'a self,
+                event: &'a Event,
+                _delivery: EventDelivery,
+            ) -> Pin<Box<dyn Future<Output = Result<EventCommit, EventSinkError>> + Send + 'a>>
+            {
+                let is_close = matches!(event, Event::ChannelClosed { .. });
+                Box::pin(async move {
+                    if !is_close {
+                        return Ok(EventCommit::empty());
+                    }
+                    let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if attempt == 1 {
+                        self.first_failed.notify_one();
+                        return Err(EventSinkError::Transient(
+                            "injected first ChannelClosed delivery failure".into(),
+                        ));
+                    }
+                    if attempt == 2 {
+                        self.second_entered.notify_one();
+                        self.allow_second.notified().await;
+                    }
+                    Ok(EventCommit::empty())
+                })
+            }
+
+            fn on_splice_watch_changed(&self) {}
+        }
+
+        let store = GatedCmStore::new();
+        let mut config = Config::default();
+        config.network = bitcoin::Network::Testnet;
+        let mut builder = NodeBuilder::from_config(config);
+        builder.set_chain_source_esplora(fake_esplora(), None);
+        builder.set_log_facade_logger();
+        let node = builder
+            .build_with_store(NodeEntropy::from_seed_bytes([141; 64]), store.clone())
+            .unwrap();
+        let sink = Arc::new(TwoStepCloseSink {
+            attempts: AtomicUsize::new(0),
+            first_failed: Arc::new(tokio::sync::Notify::new()),
+            second_entered: Arc::new(tokio::sync::Notify::new()),
+            allow_second: Arc::new(tokio::sync::Notify::new()),
+        });
+        node.set_event_sink(Arc::clone(&sink) as Arc<dyn EventSink>)
+            .unwrap();
+
+        let counterparty = PublicKey::from_str(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let init_features = lightning::ln::msgs::BaseMessageHandler::provided_init_features(
+            node.channel_manager.as_ref(),
+            counterparty,
+        );
+        lightning::ln::msgs::BaseMessageHandler::peer_connected(
+            node.channel_manager.as_ref(),
+            counterparty,
+            &lightning::ln::msgs::Init {
+                features: init_features,
+                networks: None,
+                remote_network_address: None,
+            },
+            false,
+        )
+        .unwrap();
+        let channel_id = node
+            .channel_manager
+            .create_channel(counterparty, 100_000, 0, 1, None, None)
+            .unwrap();
+        node.channel_manager
+            .force_close_broadcasting_latest_txn(&channel_id, &counterparty, "test close".into())
+            .unwrap();
+        assert!(node.channel_manager.list_channels().is_empty());
+        assert!(!node.is_channel_close_committed(channel_id));
+
+        node.start().unwrap();
+
+        node.runtime
+            .block_on(async { tokio::time::timeout(DEADLINE, sink.first_failed.notified()).await })
+            .expect("first ChannelClosed delivery should fail transiently");
+        // Waiting for the second delivery proves the background processor ran its sleeper timers
+        // (and any CM persist between passes) without prematurely marking the close committed.
+        node.runtime
+            .block_on(async {
+                tokio::time::timeout(DEADLINE, sink.second_entered.notified()).await
+            })
+            .expect("second ChannelClosed delivery should enter after backoff");
+        assert!(!node.is_channel_close_committed(channel_id));
+
+        // Gate the post-delivery ChannelManager write before letting the second delivery succeed.
+        let (cm_entered, cm_release) = store.gate_next_cm_write();
+        sink.allow_second.notify_one();
+
+        node.runtime
+            .block_on(async { tokio::time::timeout(DEADLINE, cm_entered.notified()).await })
+            .expect("ChannelManager persist should begin after ChannelClosed succeeds");
+        assert!(!node.is_channel_close_committed(channel_id));
+
+        cm_release.notify_one();
+        wait_until("channel close committed", || {
+            node.is_channel_close_committed(channel_id)
+        });
+        assert_eq!(sink.attempts.load(Ordering::SeqCst), 2);
+        node.stop().unwrap();
     }
 }
 

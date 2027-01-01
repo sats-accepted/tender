@@ -6,6 +6,14 @@ check:
     @just parallel check-headers check-hygiene check-core-graph check-lightning-features audit check-docs
     nix flake check
 
+# Warm and pin devShell and crane dependency closures in .gcroots/ so Nix GC keeps them
+warm:
+    mkdir -p .gcroots
+    nix develop --profile .gcroots/dev-shell --command true
+    nix develop .#fork --profile .gcroots/fork-shell --command true
+    nix build .#deps-dev --out-link .gcroots/deps-dev
+    nix build .#deps-release --out-link .gcroots/deps-release
+
 # Run the recipes at once, then print each one's output in order; exits with the first failure's status
 [private]
 [positional-arguments]

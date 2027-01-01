@@ -352,6 +352,8 @@ let
       }
     );
   packages = {
+    deps-dev = dev.deps;
+    deps-release = release.deps;
     tender = package "crates/cli" "tender";
     tenderd = package "crates/daemon" "tenderd";
   };

@@ -385,6 +385,15 @@ export interface ActivityPage {
   readonly next: string | null;
 }
 
+export type CloseMode = "cooperative" | "force";
+
+/** A close the node accepted; a cooperative one can still end as a force-close. */
+export interface CloseAccepted {
+  readonly channelId: string;
+  readonly counterparty: string;
+  readonly requestedMode: CloseMode;
+}
+
 export interface ClosedChannel {
   readonly channel: string;
   readonly type: ActivityClosingType;

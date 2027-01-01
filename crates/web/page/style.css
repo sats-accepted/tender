@@ -100,3 +100,78 @@ input[name="invoice"] {
 .activity dd {
   margin: 0 0 0.25rem;
 }
+
+main li {
+  overflow-wrap: anywhere;
+}
+
+.notice {
+  border: 1px solid #8888;
+  border-radius: 0.25rem;
+  padding: 0 0.75rem;
+}
+
+.notice.alert,
+.close-status.alert {
+  border-left: 0.35rem solid #b45309;
+}
+
+.close-status.alert {
+  padding-left: 0.5rem;
+}
+
+.channel {
+  border-bottom: 1px solid #8884;
+  overflow-wrap: anywhere;
+  padding-bottom: 0.75rem;
+}
+
+.close summary {
+  cursor: pointer;
+  padding: 0.25rem 0;
+}
+
+.close details {
+  margin-top: 0.75rem;
+}
+
+.close details.pointed {
+  border: 2px solid #b45309;
+  border-radius: 0.25rem;
+  padding: 0 0.5rem;
+}
+
+.close-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.close button {
+  border: 1px solid #8888;
+  border-radius: 0.25rem;
+  min-height: 2.75rem;
+  padding: 0.6rem 0.9rem;
+}
+
+.close button.primary {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #fff;
+  font-weight: 600;
+}
+
+.close button.demoted,
+.close button.danger {
+  background: none;
+}
+
+.close button.danger {
+  border-color: #b91c1c;
+  color: #b91c1c;
+}
+
+.close button.danger:disabled {
+  border-color: #999;
+  color: #666;
+}

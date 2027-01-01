@@ -4,6 +4,7 @@
 import type { Client, Deps } from "./api.js";
 import { MAX_SATS, type SatsRefusal, formatted } from "./amount.js";
 import { Feed } from "./activity.js";
+import { ChannelsFlow } from "./channels.js";
 import * as decode from "./decode.js";
 import { OnchainDetailFlow } from "./onchain_detail.js";
 import { OnchainSendFlow } from "./onchain_send.js";
@@ -275,6 +276,34 @@ function address(container: HTMLElement, shell: Shell): Page {
   };
 }
 
+function channels(container: HTMLElement, shell: Shell): Page {
+  const shown = views.channelsPage(shell.canSend, {
+    ask: (id) => flow.ask(id),
+    cancel: (id) => flow.cancel(id),
+    acknowledge: (id, acknowledged) => flow.acknowledge(id, acknowledged),
+    confirm: (id) => void flow.confirm(id),
+    force: (id) => void flow.force(id),
+  });
+  const flow: ChannelsFlow = new ChannelsFlow({
+    channels: () => get(shell, "/api/channels", decode.channels),
+    balance: () => get(shell, "/api/balance", decode.balance),
+    activity: () => get(shell, "/api/activity", decode.activityPage),
+    close: (id, mode) => shell.client.closeChannel(id, mode),
+    show: (view) => {
+      shown.show(view);
+      shell.problem("page", null);
+    },
+    failed: (error) => failed(shell, error),
+  });
+  container.replaceChildren(shown.root);
+  return {
+    refresh: () => flow.refresh(),
+    event: (event) => flow.event(event),
+    streamOpened: nothing,
+    leave: () => flow.leave(),
+  };
+}
+
 function send(container: HTMLElement, shell: Shell): Page {
   if (!shell.canSend) {
     container.replaceChildren(
@@ -395,18 +424,7 @@ export function page(route: Route, container: HTMLElement, shell: Shell): Page {
         everyEvent,
       );
     case "channels":
-      return reading(
-        container,
-        shell,
-        async () => {
-          const [open, balance] = await Promise.all([
-            get(shell, "/api/channels", decode.channels),
-            get(shell, "/api/balance", decode.balance),
-          ]);
-          return open === null || balance === null ? null : views.channels(open, balance);
-        },
-        everyEvent,
-      );
+      return channels(container, shell);
     case "invoice":
       return reading(
         container,

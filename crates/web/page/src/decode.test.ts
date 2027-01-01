@@ -222,6 +222,7 @@ test("each invariant's fixture is refused with its own error", () => {
     address: decode.address,
     balance: decode.balance,
     channels: decode.channels,
+    closeChannel: decode.closeChannel,
     estimate: decode.estimate,
     event: (value) => {
       const { event, data } = value as { event: string; data: string };
@@ -237,13 +238,26 @@ test("each invariant's fixture is refused with its own error", () => {
     preflight: decode.preflight,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 96);
+  assert.equal(invalid.length, 100);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];
     assert.ok(run, decoder);
     refused(() => run(value), kind, field ?? null);
   }
+});
+
+test("a close's fixtures decode its channel, peer and requested mode", () => {
+  const accepted = { channelId: "c3".repeat(32), counterparty: `02${"dd".repeat(32)}` };
+  assert.deepEqual((fixture("close-channel") as unknown[]).map(decode.closeChannel), [
+    { ...accepted, requestedMode: "cooperative" },
+    { ...accepted, requestedMode: "force" },
+  ]);
+});
+
+test("a balance whose close waits for coins decodes what it needs and what is arriving", () => {
+  const read = decode.balance((fixture("balance") as unknown[])[2]);
+  assert.deepEqual(read.closeNeedsCoins, { min: 546_000n, recommended: 1_200_000n, unconfirmed: 1_000_000n });
 });
 
 test("an on-chain preflight's fixtures decode its source, fee, rates and the coins left out", () => {

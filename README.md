@@ -44,10 +44,10 @@ it with mainnet funds.
   balance, channels, and activity feed, and it makes invoices and addresses.
   The bridge forwards a send only if you pass `--allow-send`. With that flag,
   the page also pays a BOLT 11 invoice, Lightning Address, or LNURL (including
-  sending all), sends on chain, and bumps the fee of an unconfirmed on-chain
-  send. The wallet's balance is the only limit on a session that can send. The
-  page is TypeScript, in `crates/web/page`. `tsc` compiles it without a bundler
-  or npm.
+  sending all), sends on chain, bumps the fee of an unconfirmed on-chain
+  send, and closes the channel. The wallet's balance is the only limit on a
+  session that can send. The page is TypeScript, in `crates/web/page`. `tsc`
+  compiles it without a bundler or npm.
 - `tender-api`: the API's wire types, which the daemon and the CLI share.
 - `tender-regtest`: a regtest network in Docker, with an LSP, a payer, and an
   RGS server.

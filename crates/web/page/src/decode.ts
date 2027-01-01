@@ -17,6 +17,8 @@ import type {
   Channel,
   ChannelState,
   Close,
+  CloseAccepted,
+  CloseMode,
   ClosedChannel,
   CloseFundingNeeded,
   Commitments,
@@ -477,6 +479,19 @@ function channel(value: unknown, at: string): Channel {
     funding,
     zeroConf: optional(fields, "zero_conf", boolean, at),
     commitments: optional(fields, "commitments", commitments, at),
+  };
+}
+
+const closeMode = (value: unknown, at: string): CloseMode =>
+  oneOf<CloseMode>(["cooperative", "force"], "a close mode")(value, at);
+
+export function closeChannel(value: unknown): CloseAccepted {
+  const at = "close";
+  const fields = object(value, at);
+  return {
+    channelId: hex32(present(fields, "channel_id", at), `${at}.channel_id`),
+    counterparty: nonEmpty(present(fields, "counterparty", at), `${at}.counterparty`),
+    requestedMode: closeMode(present(fields, "requested_mode", at), `${at}.requested_mode`),
   };
 }
 

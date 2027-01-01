@@ -21,10 +21,12 @@ const KEY = randomBytes(32);
 const TICKET = randomBytes(32).toString("hex");
 
 const readJson = (name) => JSON.parse(readFileSync(join(pageDir, "fixtures", name), "utf8"));
+const BALANCES = readJson("balance.json");
+const CHANNELS = readJson("channels.json");
 const FIXTURES = {
   "/api/node": readJson("node.json"),
-  "/api/balance": readJson("balance.json")[0],
-  "/api/channels": readJson("channels.json"),
+  "/api/balance": BALANCES[0],
+  "/api/channels": CHANNELS,
   "/api/activity": readJson("activity.json")[0],
   "/api/address": readJson("address.json"),
 };
@@ -36,6 +38,27 @@ if (form) {
   if (input) { input.value = "${CODE.toString("hex")}"; form.requestSubmit(); }
 }
 </script>`;
+
+// Opens one channel's cooperative confirmation and its force-close disclosure.
+const OPEN_CLOSE = `<script type="module">
+const opening = setInterval(() => {
+  const close = document.querySelector("details.close");
+  const start = [...(close?.querySelectorAll("button") ?? [])].find((each) => each.textContent === "Close cooperatively");
+  if (!start || start.hidden) { return; }
+  clearInterval(opening);
+  close.open = true;
+  start.click();
+  close.querySelector("details").open = true;
+}, 20);
+</script>`;
+
+const VARIANTS = {
+  closeUnconfirmed: { balance: BALANCES[2] },
+  closeConfirm: { balance: BALANCES[1], channels: { channels: [CHANNELS.channels[3]] }, script: OPEN_CLOSE },
+  readOnly: { canSend: false },
+};
+// Shots run one at a time, so the page last served names the variant of the requests after it.
+let variant = {};
 
 function sign(key, nonceHex, status, body) {
   const nonce = Buffer.from(nonceHex || "", "hex");
@@ -58,7 +81,7 @@ const server = createServer((req, res) => {
   const url = new URL(req.url || "/", "http://127.0.0.1");
   if (req.method === "POST" && url.pathname === "/session") {
     return sendSigned(req, res, CODE, 200, {
-      can_send: true,
+      can_send: variant.canSend ?? true,
       token: TOKEN,
       key: KEY.toString("hex"),
     });
@@ -71,12 +94,14 @@ const server = createServer((req, res) => {
     return res.end(":\n\n");
   }
   if (req.method === "GET" && Object.hasOwn(FIXTURES, url.pathname)) {
-    return sendSigned(req, res, KEY, 200, FIXTURES[url.pathname]);
+    const varied = { "/api/balance": variant.balance, "/api/channels": variant.channels }[url.pathname];
+    return sendSigned(req, res, KEY, 200, varied ?? FIXTURES[url.pathname]);
   }
   if (url.pathname === "/" || url.pathname === "/index.html") {
     let html = readFileSync(join(pageDir, "index.html"), "utf8");
+    variant = VARIANTS[url.searchParams.get("variant")] ?? {};
     if (url.searchParams.get("open") === "1") {
-      html = html.replace("</body>", `${AUTO_OPEN}</body>`);
+      html = html.replace("</body>", `${AUTO_OPEN}${variant.script ?? ""}</body>`);
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     return res.end(html);
@@ -102,7 +127,11 @@ const STATES = [
   ["receive", "/?open=1#/receive"],
   ["send", "/?open=1#/send"],
   ["address", "/?open=1#/address"],
-  ["channels", "/?open=1#/channels"],
+  ["balance-close-unconfirmed", "/?open=1&variant=closeUnconfirmed#/balance"],
+  ["channels", "/?open=1#/channels", { mobile: "390,1150" }],
+  // Taller, so the force-close buttons at the foot of the card are in the shot.
+  ["channels-close-confirm", "/?open=1&variant=closeConfirm#/channels", { desktop: "1280,1200", mobile: "390,1500" }],
+  ["channels-readonly", "/?open=1&variant=readOnly#/channels", { mobile: "390,1150" }],
   ["activity", "/?open=1#/activity"],
 ];
 const VIEWPORTS = [
@@ -118,7 +147,7 @@ await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen
 const { port } = server.address();
 
 try {
-  for (const [name, path] of STATES) {
+  for (const [name, path, sizes = {}] of STATES) {
     for (const [vp, size] of VIEWPORTS) {
       const target = join(outDir, `${name}-${vp}.png`);
       rmSync(target, { force: true });
@@ -130,7 +159,7 @@ try {
           "--no-sandbox",
           "--hide-scrollbars",
           `--user-data-dir=${profileDir}`,
-          `--window-size=${size}`,
+          `--window-size=${sizes[vp] ?? size}`,
           "--virtual-time-budget=500",
           `--screenshot=${target}`,
           `http://127.0.0.1:${port}${path}`,

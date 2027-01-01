@@ -6,8 +6,8 @@ import * as decode from "./decode.js";
 
 /** The problem, then its numbers, which its detail only names. */
 export function said(problem: Problem): string {
-  const { estimateSatPerKvb, minFeeRateSatPerKvb, limitSatPerKvb, limitMsat, minMsat, maxMsat, requiredBalanceMsat } =
-    problem;
+  const { estimateSatPerKvb, minFeeRateSatPerKvb, limitSatPerKvb, limitMsat, minMsat, maxMsat } = problem;
+  const { requiredBalanceMsat, splice } = problem;
   return [
     `${problem.title}: ${problem.detail}`,
     estimateSatPerKvb === null ? null : `Estimate: ${formatSatPerKvb(estimateSatPerKvb)}.`,
@@ -17,6 +17,7 @@ export function said(problem: Problem): string {
     minMsat === null ? null : `Minimum: ${formatted(minMsat)}.`,
     maxMsat === null ? null : `Maximum: ${formatted(maxMsat)}.`,
     requiredBalanceMsat === null ? null : `Required balance: ${formatted(requiredBalanceMsat)}.`,
+    splice === null ? null : `Splice ${splice.txid}, confirmations: ${splice.confirmations}.`,
   ]
     .filter((part) => part !== null)
     .join(" ");

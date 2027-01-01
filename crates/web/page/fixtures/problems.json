@@ -42,5 +42,14 @@
     "detail": "A detail.",
     "causes": [],
     "max_msat": "80000000"
+  },
+  {
+    "type": "/problems/splice-unlocked",
+    "title": "A title",
+    "status": 409,
+    "detail": "A detail.",
+    "causes": [],
+    "confirmations": 2,
+    "txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
   }
 ]

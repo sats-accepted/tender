@@ -749,12 +749,16 @@ fn problems() -> Vec<ProblemDetails> {
             "amount-over-maximum",
             json!({ "max_msat": msat(80_000_000) }),
         ),
+        (
+            "splice-unlocked",
+            json!({ "txid": hash("ee"), "confirmations": 2 }),
+        ),
     ]
     .into_iter()
     .map(|(kind, fields)| ProblemDetails {
         kind: format!("/problems/{kind}"),
         title: "A title".to_string(),
-        status: 422,
+        status: if kind == "splice-unlocked" { 409 } else { 422 },
         detail: "A detail.".to_string(),
         causes: Vec::new(),
         fields: fields.as_object().cloned().unwrap_or_default(),
@@ -1739,6 +1743,27 @@ fn invalid_others() -> Vec<Value> {
     ]
 }
 
+fn invalid_closes() -> Vec<Value> {
+    let accepted = json!(close_responses().first());
+    let edited = |kind: &str, field: &str, value: Value| {
+        invalid(
+            kind,
+            "closeChannel",
+            with(accepted.clone(), |close| close[field] = value),
+        )
+    };
+    vec![
+        edited("EmptyField", "counterparty", json!("")),
+        edited("Malformed", "requested_mode", json!("mutual")),
+        edited("NotHex32", "channel_id", json!("c3")),
+        invalid(
+            "Malformed",
+            "closeChannel",
+            without(accepted, "requested_mode"),
+        ),
+    ]
+}
+
 fn invalid_activity() -> Vec<Value> {
     let pages = activity();
     let first = json!(pages.first());
@@ -1791,6 +1816,7 @@ fn invalids() -> Vec<Value> {
     [
         invalid_activity(),
         invalid_balances(),
+        invalid_closes(),
         invalid_events(),
         invalid_invoices(),
         invalid_onchain_payments(),

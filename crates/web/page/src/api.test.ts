@@ -277,7 +277,12 @@ test("a problem's numbers are read from the daemon's fields and said after its d
       [null, 11_000, null, null, null],
       [null, null, null, 294_000n, null],
       [null, null, null, null, 80_000_000n],
+      [null, null, null, null, null],
     ],
+  );
+  assert.deepEqual(
+    read.map((each) => each?.splice ?? null),
+    [null, null, null, null, null, { txid: "ee".repeat(32), confirmations: 2 }],
   );
   assert.deepEqual(
     read.map((each) => (each === null ? null : said(each).slice(`${each.title}: ${each.detail}`.length))),
@@ -287,7 +292,18 @@ test("a problem's numbers are read from the daemon's fields and said after its d
       " Minimum fee rate: 11 sat/vB.",
       " Limit: 294 sat.",
       " Maximum: 80000 sat.",
+      ` Splice ${"ee".repeat(32)}, confirmations: 2.`,
     ],
+  );
+});
+
+test("a close is posted to its channel's route with its mode", async () => {
+  const bridge = new FakeBridge(() => ({ status: 200, body: "{}", signedBy: KEY }));
+  const client = new Client(bridge.deps(), new MemoryStore(), await session());
+  await client.closeChannel("c3".repeat(32), "force");
+  assert.deepEqual(
+    bridge.sent.map((each) => [each.method, each.url, each.body]),
+    [["POST", `/api/channels/${"c3".repeat(32)}/close`, '{"mode":"force"}']],
   );
 });
 

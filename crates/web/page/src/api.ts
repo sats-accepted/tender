@@ -2,7 +2,7 @@
 // body is read, and the rule that ends a session for good.
 
 import { DecodeError, msat } from "./decode.js";
-import type { Msat, SatPerKvb } from "./domain.js";
+import type { CloseMode, Msat, SatPerKvb, SignedSplice } from "./domain.js";
 
 /** The parts of Web Storage the page keeps a session in. */
 export interface Store {
@@ -39,6 +39,8 @@ export interface Problem {
   readonly minMsat: Msat | null;
   readonly maxMsat: Msat | null;
   readonly requiredBalanceMsat: Msat | null;
+  /** The signed splice a `splice-unlocked` refusal waits on. */
+  readonly splice: SignedSplice | null;
 }
 
 export type Answer =
@@ -122,6 +124,16 @@ function amount(value: unknown): Msat | null {
   }
 }
 
+function splice(txid: unknown, confirmations: unknown): SignedSplice | null {
+  return typeof txid === "string" &&
+    unhex(txid, 32) !== null &&
+    typeof confirmations === "number" &&
+    Number.isSafeInteger(confirmations) &&
+    confirmations >= 0
+    ? { txid, confirmations }
+    : null;
+}
+
 export function problem(value: unknown): Problem | null {
   if (typeof value !== "object" || value === null) {
     return null;
@@ -144,6 +156,7 @@ export function problem(value: unknown): Problem | null {
         minMsat: amount(fields["min_msat"]),
         maxMsat: amount(fields["max_msat"]),
         requiredBalanceMsat: amount(fields["required_balance_msat"]),
+        splice: splice(fields["txid"], fields["confirmations"]),
       }
     : null;
 }
@@ -310,6 +323,10 @@ export class Client {
       return { kind: "ended" };
     }
     return parsed(status, bytes, location);
+  }
+
+  closeChannel(channelId: string, mode: CloseMode): Promise<Answer> {
+    return this.send("POST", `/api/channels/${channelId}/close`, { mode });
   }
 
   /**

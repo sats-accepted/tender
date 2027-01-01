@@ -1910,6 +1910,41 @@
     }
   },
   {
+    "decoder": "closeChannel",
+    "kind": "EmptyField",
+    "value": {
+      "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "counterparty": "",
+      "requested_mode": "cooperative"
+    }
+  },
+  {
+    "decoder": "closeChannel",
+    "kind": "Malformed",
+    "value": {
+      "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "requested_mode": "mutual"
+    }
+  },
+  {
+    "decoder": "closeChannel",
+    "kind": "NotHex32",
+    "value": {
+      "channel_id": "c3",
+      "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "requested_mode": "cooperative"
+    }
+  },
+  {
+    "decoder": "closeChannel",
+    "kind": "Malformed",
+    "value": {
+      "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  {
     "decoder": "event",
     "kind": "EventMissingClose",
     "value": {

@@ -2,6 +2,7 @@
 // as the CLI's output is for a terminal.
 
 import { balanceFormatted, formatSatPerKvb, formatted, signedFormatted } from "./amount.js";
+import type { Problem } from "./api.js";
 import type {
   ActivityCheckpoint,
   ActivityClosingType,
@@ -10,6 +11,8 @@ import type {
   ActivityPageItem,
   ActivityStatus,
   Channel,
+  CloseFundingNeeded,
+  CloseMode,
   Failure,
   InvoiceState,
   Msat,
@@ -27,7 +30,9 @@ import type {
   SignedSplice,
   Timestamp,
 } from "./domain.js";
+import type { CloseState } from "./channels.js";
 import { type Pending, chosenQuote } from "./onchain_send.js";
+import { said } from "./outcome.js";
 import type { LnurlContext, SendAllContext } from "./send.js";
 
 /** A time as `YYYY-MM-DDTHH:MM:SSZ`, as the API wrote it. */
@@ -129,6 +134,88 @@ export function channel(open: Channel): readonly string[] {
     funding,
     ...(kind.length === 0 ? [] : [`${kind.join(", ")}.`]),
   ];
+}
+
+/** Whether the deposit already arriving lets a waiting close broadcast once it confirms. */
+export function coveredByUnconfirmed({ min, unconfirmed }: CloseFundingNeeded): boolean {
+  return unconfirmed >= min;
+}
+
+export function closeFunding(needed: CloseFundingNeeded): string {
+  if (coveredByUnconfirmed(needed)) {
+    return (
+      `A channel close is waiting for your unconfirmed deposit of ${formatted(needed.unconfirmed)} ` +
+      "to confirm before it can broadcast."
+    );
+  }
+  const arriving = needed.unconfirmed > 0n ? `; ${formatted(needed.unconfirmed)} is unconfirmed so far` : "";
+  return (
+    "A channel close needs confirmed on-chain coins to pay its mining fee before it can broadcast. " +
+    `Deposit at least ${formatted(needed.min)} (${formatted(needed.recommended)} recommended) ` +
+    `to your on-chain wallet${arriving}.`
+  );
+}
+
+/** What a channel's card says of its close; empty while there is nothing to say. */
+export function closeStatus(close: CloseState): string {
+  switch (close.kind) {
+    case "ambiguous":
+      return `${close.message} The close may have started. Refresh and check Channels and Activity before trying again.`;
+    case "closed":
+      return closedStatus(close);
+    case "closing":
+      if (close.mode === "force") {
+        return "Force-closing; this updates when the node reports it closed.";
+      }
+      return close.already
+        ? "This channel was already closing; following until it closes. " +
+            "If your LSP does not come back, use Emergency force-close."
+        : "Closing cooperatively with your LSP. This updates when it closes.";
+    case "confirming":
+    case "idle":
+      return "";
+    case "submitting":
+      return "Asking to close.";
+  }
+}
+
+/** Whether a cooperative request ended some other way. */
+export function escalated(close: CloseState): boolean {
+  return close.kind === "closed" && close.asked === "cooperative" && close.type !== null && close.type !== "cooperative";
+}
+
+function closedStatus(close: Extract<CloseState, { kind: "closed" }>): string {
+  const { type } = close;
+  if (type === null) {
+    return "Channel closed; Activity says how.";
+  }
+  const how =
+    type === "cooperative"
+      ? "Channel closed cooperatively. The funds are spendable once the close confirms."
+      : type === "local_force"
+        ? "Channel force-closed by this wallet. Its funds stay timelocked until the delay passes."
+        : `Channel closed: ${CLOSING[type]}.`;
+  return escalated(close) ? `The cooperative close you asked for did not complete. ${how}` : how;
+}
+
+/** Plain browser copy for a refused close; daemon syntax like `mode: force` stays off the page. */
+export function closeProblem(problem: Problem, mode: CloseMode): string {
+  if (mode === "cooperative") {
+    switch (problem.type) {
+      case "/problems/peer-disconnected":
+        return "Your LSP is offline, so the channel cannot close cooperatively right now. Try again once it reconnects, or use Emergency force-close below.";
+      case "/problems/splice-starting":
+        return "A channel update is starting right now. Try again in a moment, or use Emergency force-close below.";
+      case "/problems/splice-unlocked":
+        if (problem.splice !== null) {
+          const { txid, confirmations } = problem.splice;
+          const unit = confirmations === 1 ? "confirmation" : "confirmations";
+          return `A channel update (transaction ${txid}, ${confirmations} ${unit}) has not finished confirming yet. Wait for it to confirm, or use Emergency force-close below.`;
+        }
+        return "A channel update is still in progress. Wait for it to finish, or use Emergency force-close below.";
+    }
+  }
+  return said(problem);
 }
 
 const SPEEDS: Record<FeePriority, string> = {

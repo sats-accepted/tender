@@ -491,3 +491,117 @@ test("preflight confirmation lines show LNURL target, clamped notice, and send-a
     "Max fee 2 sat (reserved from balance).",
   ]);
 });
+
+test("closeFunding covers every unconfirmed-coin boundary cleanly", () => {
+  const min = 546_000n as Msat;
+  const recommended = 1_200_000n as Msat;
+  assert.equal(text.coveredByUnconfirmed({ min, recommended, unconfirmed: 0n as Msat }), false);
+  assert.equal(text.coveredByUnconfirmed({ min, recommended, unconfirmed: 545_000n as Msat }), false);
+  assert.equal(text.coveredByUnconfirmed({ min, recommended, unconfirmed: 546_000n as Msat }), true);
+  assert.equal(text.coveredByUnconfirmed({ min, recommended, unconfirmed: 1_000_000n as Msat }), true);
+  assert.equal(
+    text.closeFunding({ min, recommended, unconfirmed: 0n as Msat }),
+    "A channel close needs confirmed on-chain coins to pay its mining fee before it can broadcast. Deposit at least 546 sat (1200 sat recommended) to your on-chain wallet.",
+  );
+  assert.equal(
+    text.closeFunding({ min, recommended, unconfirmed: 300_000n as Msat }),
+    "A channel close needs confirmed on-chain coins to pay its mining fee before it can broadcast. Deposit at least 546 sat (1200 sat recommended) to your on-chain wallet; 300 sat is unconfirmed so far.",
+  );
+  assert.equal(
+    text.closeFunding({ min, recommended, unconfirmed: 546_000n as Msat }),
+    "A channel close is waiting for your unconfirmed deposit of 546 sat to confirm before it can broadcast.",
+  );
+  assert.equal(
+    text.closeFunding({ min, recommended, unconfirmed: 1_000_000n as Msat }),
+    "A channel close is waiting for your unconfirmed deposit of 1000 sat to confirm before it can broadcast.",
+  );
+});
+
+test("closeStatus and escalated render every close state and escalation", () => {
+  assert.equal(text.closeStatus({ kind: "idle" }), "");
+  assert.equal(text.closeStatus({ kind: "confirming" }), "");
+  assert.equal(text.closeStatus({ kind: "submitting", mode: "cooperative", prior: { kind: "idle" } }), "Asking to close.");
+  assert.equal(
+    text.closeStatus({ kind: "closing", mode: "cooperative", already: false }),
+    "Closing cooperatively with your LSP. This updates when it closes.",
+  );
+  assert.equal(
+    text.closeStatus({ kind: "closing", mode: "cooperative", already: true }),
+    "This channel was already closing; following until it closes. If your LSP does not come back, use Emergency force-close.",
+  );
+  assert.equal(
+    text.closeStatus({ kind: "closing", mode: "force", already: false }),
+    "Force-closing; this updates when the node reports it closed.",
+  );
+  assert.equal(
+    text.closeStatus({ kind: "ambiguous", mode: "cooperative", message: "Lost answer." }),
+    "Lost answer. The close may have started. Refresh and check Channels and Activity before trying again.",
+  );
+  assert.equal(
+    text.closeStatus({ kind: "closed", asked: "cooperative", type: "cooperative" }),
+    "Channel closed cooperatively. The funds are spendable once the close confirms.",
+  );
+  assert.equal(text.escalated({ kind: "closed", asked: "cooperative", type: "cooperative" }), false);
+  assert.equal(
+    text.closeStatus({ kind: "closed", asked: "force", type: "local_force" }),
+    "Channel force-closed by this wallet. Its funds stay timelocked until the delay passes.",
+  );
+  assert.equal(text.escalated({ kind: "closed", asked: "force", type: "local_force" }), false);
+  assert.equal(
+    text.closeStatus({ kind: "closed", asked: "cooperative", type: "local_force" }),
+    "The cooperative close you asked for did not complete. Channel force-closed by this wallet. Its funds stay timelocked until the delay passes.",
+  );
+  assert.equal(text.escalated({ kind: "closed", asked: "cooperative", type: "local_force" }), true);
+  assert.equal(
+    text.closeStatus({ kind: "closed", asked: "cooperative", type: "remote_force" }),
+    "The cooperative close you asked for did not complete. Channel closed: forced by the peer.",
+  );
+  assert.equal(text.closeStatus({ kind: "closed", asked: "cooperative", type: null }), "Channel closed; Activity says how.");
+});
+
+test("closeProblem translates cooperative LSP refusals to plain browser copy", () => {
+  const base = {
+    title: "T",
+    status: 503,
+    detail: "or force-close with `mode: force`",
+    estimateSatPerKvb: null,
+    minFeeRateSatPerKvb: null,
+    limitSatPerKvb: null,
+    limitMsat: null,
+    minMsat: null,
+    maxMsat: null,
+    requiredBalanceMsat: null,
+    splice: null,
+  };
+  assert.equal(
+    text.closeProblem({ ...base, type: "/problems/peer-disconnected" }, "cooperative"),
+    "Your LSP is offline, so the channel cannot close cooperatively right now. Try again once it reconnects, or use Emergency force-close below.",
+  );
+  assert.equal(
+    text.closeProblem({ ...base, type: "/problems/splice-starting" }, "cooperative"),
+    "A channel update is starting right now. Try again in a moment, or use Emergency force-close below.",
+  );
+  assert.equal(
+    text.closeProblem(
+      { ...base, type: "/problems/splice-unlocked", status: 409, splice: { txid: "ee".repeat(32), confirmations: 1 } },
+      "cooperative",
+    ),
+    `A channel update (transaction ${"ee".repeat(32)}, 1 confirmation) has not finished confirming yet. Wait for it to confirm, or use Emergency force-close below.`,
+  );
+  assert.equal(
+    text.closeProblem(
+      { ...base, type: "/problems/splice-unlocked", status: 409, splice: { txid: "ee".repeat(32), confirmations: 2 } },
+      "cooperative",
+    ),
+    `A channel update (transaction ${"ee".repeat(32)}, 2 confirmations) has not finished confirming yet. Wait for it to confirm, or use Emergency force-close below.`,
+  );
+  assert.equal(
+    text.closeProblem({ ...base, type: "/problems/splice-unlocked", status: 409 }, "cooperative"),
+    "A channel update is still in progress. Wait for it to finish, or use Emergency force-close below.",
+  );
+  assert.equal(text.closeProblem({ ...base, type: "/problems/channel-busy" }, "cooperative"), "T: or force-close with `mode: force`");
+  assert.equal(
+    text.closeProblem({ ...base, type: "/problems/store-freshness-unproven", status: 409, detail: "Store freshness unproven." }, "force"),
+    "T: Store freshness unproven.",
+  );
+});

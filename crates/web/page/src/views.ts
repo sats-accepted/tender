@@ -6,13 +6,14 @@ import { formatSatPerKvb, formatted } from "./amount.js";
 import type {
   ActivityEntry,
   Balance,
-  Channel,
+  CloseFundingNeeded,
   FeePriority,
   Invoice,
   Msat,
   OnchainPayment,
   Payment,
 } from "./domain.js";
+import { type Card, type View as ChannelsView, cooperable, forceable } from "./channels.js";
 import type { View as DetailView } from "./onchain_detail.js";
 import {
   type Fields as OnchainFields,
@@ -76,10 +77,23 @@ export function copyable(value: string): HTMLElement {
   return shown;
 }
 
+/** The banner of a close that waits for on-chain coins. */
+function closeFunding(needed: CloseFundingNeeded): HTMLElement {
+  const covered = text.coveredByUnconfirmed(needed);
+  const banner = el("div", el("p", text.closeFunding(needed)));
+  banner.className = covered ? "notice" : "notice alert";
+  banner.setAttribute("role", covered ? "status" : "alert");
+  if (!covered) {
+    banner.append(el("p", link("#/address", "Get deposit address")));
+  }
+  return banner;
+}
+
 export function balance(read: Balance): Node[] {
   const parts = read.parts.map((part) => el("li", text.pending(part)));
   return [
     el("h2", "Balance"),
+    ...(read.closeNeedsCoins === null ? [] : [closeFunding(read.closeNeedsCoins)]),
     el("p", `${formatted(read.spendable)} spendable, ${formatted(read.pending)} pending.`),
     ...(parts.length === 0 ? [] : [el("ul", ...parts)]),
     ...(read.uncounted ? [el("p", "Some funds are counted in neither number.")] : []),
@@ -91,16 +105,160 @@ export function balance(read: Balance): Node[] {
   ];
 }
 
-export function channels(read: readonly Channel[], balance: Balance): Node[] {
-  const splices = balance.parts.flatMap((part) => (part.reason === "splicing" ? [el("li", text.pending(part))] : []));
-  return [
-    el("h2", "Channels"),
-    ...(read.length === 0
-      ? [el("p", "No channel yet: the first receive opens one.")]
-      : read.map((open) => el("section", el("h3", open.id), ...text.channel(open).map((line) => el("p", line))))),
-    el("h2", "Splices"),
-    splices.length === 0 ? el("p", "No splice in progress.") : el("ul", ...splices),
-  ];
+export interface CloseActions {
+  ask(id: string): void;
+  cancel(id: string): void;
+  acknowledge(id: string, acknowledged: boolean): void;
+  confirm(id: string): void;
+  force(id: string): void;
+}
+
+function classed<E extends HTMLElement>(made: E, name: string): E {
+  made.className = name;
+  return made;
+}
+
+/** One channel's card, made once and updated in place, so a read moves no button. */
+function channelCard(
+  id: string,
+  canSend: boolean,
+  actions: CloseActions,
+): { readonly root: HTMLElement; show(card: Card): void } {
+  const lines = [el("p"), el("p"), el("p"), el("p")];
+  const status = classed(el("p"), "close-status");
+  status.setAttribute("role", "status");
+  const root = classed(el("section", el("h3", id), ...lines, status), "channel");
+  const showLines = (card: Card): void => {
+    const said = card.channel === null ? [] : text.channel(card.channel);
+    lines.forEach((each, index) => {
+      each.textContent = said[index] ?? "";
+      each.hidden = said[index] === undefined;
+    });
+    status.textContent = card.refusal === null ? text.closeStatus(card.close) : card.refusal.message;
+    status.hidden = status.textContent === "";
+    status.classList.toggle("alert", card.refusal !== null || text.escalated(card.close));
+  };
+  if (!canSend) {
+    return { root, show: showLines };
+  }
+  const start = button("Close cooperatively", "button", () => actions.ask(id));
+  const cancel = classed(button("Cancel", "button", () => actions.cancel(id)), "primary");
+  const confirm = classed(button("Confirm cooperative close", "button", () => actions.confirm(id)), "demoted");
+  const confirmation = el(
+    "div",
+    el("p", "Your LSP must be online. The LSP pays the closing fee, and your funds return on chain once the close confirms."),
+    classed(el("p", cancel, confirm), "close-actions"),
+  );
+  const closing = el("p", "This channel is already closing with your LSP.");
+  const acknowledged = el("input");
+  acknowledged.type = "checkbox";
+  acknowledged.addEventListener("change", () => actions.acknowledge(id, acknowledged.checked));
+  const force = classed(button("Force-close channel", "button", () => actions.force(id)), "danger");
+  const keep = classed(
+    button("Cancel", "button", () => {
+      emergency.open = false;
+      actions.cancel(id);
+    }),
+    "primary",
+  );
+  const emergency = el(
+    "details",
+    el("summary", "Emergency force-close (only if LSP is unreachable)"),
+    el(
+      "p",
+      "Use only if your LSP cannot be reached or will not finish closing. Your funds stay locked on chain " +
+        "until the channel timelock expires, and you may need confirmed on-chain coins to pay the mining fee " +
+        "to broadcast the close.",
+    ),
+    el("label", acknowledged, " I understand my funds will be timelocked and may need on-chain coins to broadcast"),
+    classed(el("p", keep, force), "close-actions"),
+  );
+  const close = classed(
+    el(
+      "details",
+      el("summary", "Close channel"),
+      el(
+        "p",
+        "To withdraw to an on-chain address while keeping your channel open, use Send → On-chain. ",
+        link("#/send", "Go to Send"),
+      ),
+      start,
+      confirmation,
+      closing,
+      emergency,
+    ),
+    "close",
+  );
+  root.append(close);
+  let pointed = false;
+  return {
+    root,
+    show: (card) => {
+      showLines(card);
+      const { kind } = card.close;
+      const already = card.channel?.state === "closing";
+      close.hidden = card.channel === null || kind === "closed";
+      start.hidden = !cooperable(card);
+      confirmation.hidden = kind !== "confirming";
+      closing.hidden = !(kind === "idle" && already);
+      acknowledged.checked = card.acknowledged;
+      acknowledged.disabled = !forceable(card);
+      force.disabled = !(card.acknowledged && forceable(card));
+      const pointing = card.refusal?.pointToForce === true;
+      // Opened once, so a later read does not undo the user's collapsing it.
+      if (pointing && !pointed) {
+        emergency.open = true;
+      }
+      pointed = pointing;
+      emergency.classList.toggle("pointed", pointing);
+    },
+  };
+}
+
+/** The channels page, its cards kept across reads. */
+export function channelsPage(
+  canSend: boolean,
+  actions: CloseActions,
+): { readonly root: HTMLElement; show(view: ChannelsView): void } {
+  const banner = el("div");
+  const none = el("p", "No channel yet: the first receive opens one.");
+  none.hidden = true;
+  const list = el("div");
+  const splicing = el("div");
+  const cards = new Map<string, ReturnType<typeof channelCard>>();
+  let funding = "";
+  return {
+    root: el("div", el("h2", "Channels"), banner, none, list, el("h2", "Splices"), splicing),
+    show: (view) => {
+      const needed = view.balance.closeNeedsCoins;
+      // Made again only when it says something else, so an alert is not announced on every read.
+      const said = needed === null ? "" : text.closeFunding(needed);
+      if (said !== funding) {
+        funding = said;
+        banner.replaceChildren(...(needed === null ? [] : [closeFunding(needed)]));
+      }
+      for (const [id, made] of cards) {
+        if (!view.cards.some((card) => card.id === id)) {
+          made.root.remove();
+          cards.delete(id);
+        }
+      }
+      view.cards.forEach((card) => {
+        let made = cards.get(card.id);
+        if (made === undefined) {
+          made = channelCard(card.id, canSend, actions);
+          cards.set(card.id, made);
+          list.append(made.root);
+        }
+        made.show(card);
+      });
+      none.hidden = view.cards.length > 0;
+      const splices = view.balance.parts.flatMap((part) =>
+        part.reason === "splicing" ? [el("li", text.pending(part))] : [],
+      );
+      splicing.replaceChildren(splices.length === 0 ? el("p", "No splice in progress.") : el("ul", ...splices));
+    },
+  };
 }
 
 /** An invoice: what to pay, as text and as a QR code, then its state. */

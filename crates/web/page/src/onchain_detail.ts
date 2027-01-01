@@ -263,32 +263,49 @@ export class OnchainDetailFlow {
         }
         return;
       case "value":
-        await this.#accepted(before, posted.value.bumpId);
+        await this.#accepted(before, posted.value);
     }
   }
 
-  async #accepted(before: string, named: string | null): Promise<void> {
-    const after = await this.#get();
+  async #accepted(before: string, accepted: OnchainPayment): Promise<void> {
+    if (this.#phase.kind !== "submitting") {
+      return;
+    }
+    this.#take(++this.#asked, accepted);
+    const { stale } = this.#phase;
+    // An answer repeating the id shown before the press names an earlier bump, not this one.
+    const active = accepted.bumpId === stale ? null : accepted.bumpId;
+    const bump: Bump = { active, stale };
+    // A splice handover with a new bump id names its own confirming baseline (spec 01).
+    const baseline = active !== null && accepted.state.kind === "confirming" ? accepted.state.txid : before;
+    let after: Outcome<OnchainPayment>;
+    try {
+      after = await this.#get();
+    } catch (error) {
+      if (!this.#left && this.#phase.kind === "submitting") {
+        this.#unknown(baseline, ACCEPTED, bump);
+        this.source.failed(error);
+      }
+      return;
+    }
     if (this.#left || this.#phase.kind !== "submitting") {
       return;
     }
-    const { reports, interrupted, stale } = this.#phase;
-    // An answer repeating the id shown before the press names an earlier bump, not this one.
-    const bump: Bump = { active: named === stale ? null : named, stale };
+    const { reports, interrupted } = this.#phase;
     if (after.kind !== "value") {
-      this.#unknown(before, after.kind === "said" ? `${ACCEPTED} ${after.message}` : ACCEPTED, bump);
+      this.#unknown(baseline, after.kind === "said" ? `${ACCEPTED} ${after.message}` : ACCEPTED, bump);
       return;
     }
     const failed = reports.find((report) => about(bump, report) !== false);
-    const done = over(this.#payment ?? after.value, before);
+    const done = over(this.#payment ?? after.value, baseline);
     if (done !== null) {
       this.#idle(done);
     } else if (failed !== undefined) {
       this.#idle(bumpFailed(failed.failure));
     } else if (interrupted) {
-      this.#unknown(before, INTERRUPTED, bump);
+      this.#unknown(baseline, INTERRUPTED, bump);
     } else {
-      this.#phase = { kind: "negotiating", before, bump };
+      this.#phase = { kind: "negotiating", before: baseline, bump };
       this.#note = NEGOTIATING;
       this.#show();
     }

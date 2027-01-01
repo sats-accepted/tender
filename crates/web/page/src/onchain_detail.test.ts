@@ -660,3 +660,120 @@ test("a refused retry knows the earlier bump by the id its read showed", async (
     }
   }
 });
+
+const EARLIER_ROUND = { ...CONFIRMING, txid: "d".repeat(64) };
+
+test("a splice handover rebases on the 200 confirming txid when an earlier round signed first", async () => {
+  const { flow, last, get, post, read } = await postedOverOlder();
+  const handover = { ...EARLIER_ROUND, bump_id: OURS };
+  await post(ok(handover));
+  await get(ok(handover));
+  assert.deepEqual([last().phase, last().note], ["negotiating", NEGOTIATING]);
+  const state = last().payment?.state;
+  assert.equal(state?.kind === "confirming" ? state.txid : null, EARLIER_ROUND.txid);
+
+  flow.event(failureOf(OLDER));
+  assert.equal(last().phase, "negotiating");
+
+  flow.refresh();
+  await read({ ...REPLACED, bump_id: OURS });
+  assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
+});
+
+test("a fast-signing splice bump replacing the rebased handover txid ends immediately", async () => {
+  const { last, get, post } = await postedOverOlder();
+  await post(ok({ ...EARLIER_ROUND, bump_id: OURS }));
+  await get(ok({ ...REPLACED, bump_id: OURS }));
+  assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
+});
+
+test("a splice handover whose post-200 read fails or throws keeps the rebased baseline and bump id", async () => {
+  for (const mode of ["502", "throws"] as const) {
+    const { flow, gets, failures, last, get, post, read } = await postedOverOlder();
+    const handover = { ...EARLIER_ROUND, bump_id: OURS };
+    await post(ok(handover));
+    if (mode === "throws") {
+      gets.at(-1)?.fail(new Error("broke"));
+      await settle();
+      assert.equal(failures.length, 1);
+    } else {
+      await get(refusal(DAEMON_FAILED, 502));
+    }
+    assert.equal(last().phase, "unknown", mode);
+    assert.ok(last().note?.startsWith(ACCEPTED), `${mode}: ${last().note ?? "missing"}`);
+    const state = last().payment?.state;
+    assert.equal(state?.kind === "confirming" ? state.txid : null, EARLIER_ROUND.txid);
+
+    flow.refresh();
+    await read(handover);
+    assert.equal(last().phase, "unknown", mode);
+
+    flow.event(failureOf(OLDER));
+    assert.equal(last().phase, "unknown", mode);
+
+    flow.event(failureOf(OURS));
+    assert.deepEqual([last().phase, last().note], ["idle", FAILED], mode);
+  }
+});
+
+test("direct bumps and repeated stale bump ids keep the pre-bump txid as baseline", async () => {
+  for (const answer of [ok(REPLACED), ok({ ...REPLACED, bump_id: OLDER })]) {
+    const { last, get, post } = await postedOverOlder();
+    await post(answer);
+    await get(answer);
+    assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
+  }
+});
+
+test("a terminal splice handover ends immediately against the pre-bump txid", async () => {
+  const { last, get, post } = await postedOverOlder();
+  const confirmed = { ...wire("confirmed"), txid: REPLACED.txid, bump_id: OURS };
+  await post(ok(confirmed));
+  await get(ok(confirmed));
+  assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}; the send is confirmed.`]);
+});
+
+test("a 200 already showing replacement or terminal state settles even when the follow-up read fails or throws", async () => {
+  const confirmed = { ...wire("confirmed"), txid: REPLACED.txid, bump_id: OURS };
+  const cases: readonly [Wire, string][] = [
+    [REPLACED, `Replaced with txid ${REPLACED.txid}.`],
+    [confirmed, `Replaced with txid ${REPLACED.txid}; the send is confirmed.`],
+  ];
+  for (const [body, note] of cases) {
+    for (const mode of ["502", "throws"] as const) {
+      const { gets, failures, last, get, post } = await postedOverOlder();
+      await post(ok(body));
+      if (mode === "throws") {
+        gets.at(-1)?.fail(new Error("broke"));
+        await settle();
+        assert.equal(failures.length, 1);
+      } else {
+        await get(refusal(DAEMON_FAILED, 502));
+      }
+      assert.deepEqual([last().phase, last().note], ["idle", note], `${body.state} ${mode}`);
+    }
+  }
+});
+
+test("a refresh started before the 200 cannot overwrite it, and a refresh during the follow-up read wins", async () => {
+  const { flow, last, get, post, read } = await postedOverOlder();
+  flow.refresh();
+  const handover = { ...EARLIER_ROUND, bump_id: OURS };
+  await post(ok(handover));
+  await read(CONFIRMING, 1);
+  flow.refresh();
+  await read({ ...REPLACED, bump_id: OURS }, 2);
+  await get(ok(handover));
+  assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
+  assert.deepEqual(last().payment, decode.onchainPayment({ ...REPLACED, bump_id: OURS }));
+});
+
+test("leave before a thrown follow-up read drops the error", async () => {
+  const { flow, gets, views, failures, post } = await postedOverOlder();
+  await post(ok({ ...EARLIER_ROUND, bump_id: OURS }));
+  flow.leave();
+  const shownCount = views.length;
+  gets.at(-1)?.fail(new Error("broke"));
+  await settle();
+  assert.deepEqual([views.length, failures.length], [shownCount, 0]);
+});

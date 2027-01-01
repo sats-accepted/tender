@@ -1038,17 +1038,24 @@ detection.
   - On a press the page reads the send, to learn the `txid` the bump sets out
     to replace. It posts nothing if that read fails or the send is no longer
     `confirming`. It posts once, never again by itself, and reads the send
-    again after a `200`.
+    again after a `200`. Where the `200` carries a new `bump_id` (different from
+    any `bump_id` shown before the press) and a `confirming` state, the page
+    uses that `200` response's `txid` as the baseline to replace, so an earlier
+    splice round signing between the pre-bump read and the `POST` neither masks
+    the new bump nor leaves the shown send stale; direct bumps, terminal
+    handovers and older daemons without a new `bump_id` keep the pre-bump `txid`
+    as baseline.
   - The bump is over once a read shows another `txid`, or a send that is
     `confirmed`, `conflicted` or `failed`. An
     `onchain_payment_bump_failed` event for the send with the `bump_id` of the
     `200` also ends it, including one that arrives before the read after the
     `200` finishes. Until then a `200` leaves the bump negotiating, and the
     button disabled.
-  - The outcome is unknown if the read after a `200` fails, or if events may
-    have been missed since the press (`lagged`, or the stream opening again)
-    and a read does not show the bump over. A refresh the user asks for, or
-    one on window focus, does not make it unknown.
+  - The outcome is unknown if the read after a `200` fails and the `200` itself
+    does not already show the bump over, or if events may have been missed since
+    the press (`lagged`, or the stream opening again) and a read does not show
+    the bump over. A refresh the user asks for, or one on window focus, does not
+    make it unknown.
   - The outcome of the `POST` itself is unknown unless its answer is a `200`
     or a refusal that proves no bump started: a `400`, a `409` other than
     `/problems/onchain-payment-bump-in-progress`, a `422`, a `502` that sent

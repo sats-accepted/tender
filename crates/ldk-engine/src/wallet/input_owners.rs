@@ -54,7 +54,7 @@ use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum};
 
 use crate::io::{
-    INPUT_OWNERS_PERSISTENCE_KEY, INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
+    BatchOp, INPUT_OWNERS_PERSISTENCE_KEY, INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
     INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY,
 };
 use crate::types::{ChainMonitor, ChannelManager, DynStore};
@@ -1139,25 +1139,32 @@ impl InputOwnersStore {
         }
     }
 
-    pub(crate) async fn write(&self, owners: &InputOwners) -> Result<(), lightning::io::Error> {
-        self.write_value(INPUT_OWNERS_PERSISTENCE_KEY, owners.encode())
-            .await
+    pub(crate) fn write_op(&self, owners: &InputOwners) -> BatchOp {
+        BatchOp::Put {
+            primary_namespace: INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            secondary_namespace: INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            key: INPUT_OWNERS_PERSISTENCE_KEY.to_string(),
+            buf: owners.encode(),
+        }
     }
 
-    /// Marks the record as written. Only after a write of it, or a store that never held a record
-    /// would look like one that lost it.
+    pub(crate) fn marker_op(&self) -> BatchOp {
+        BatchOp::Put {
+            primary_namespace: INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            secondary_namespace: INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            key: INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY.to_string(),
+            buf: vec![1],
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn write_marker(&self) -> Result<(), lightning::io::Error> {
-        self.write_value(INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY, vec![1])
-            .await
-    }
-
-    async fn write_value(&self, key: &str, value: Vec<u8>) -> Result<(), lightning::io::Error> {
         lightning::util::persist::KVStore::write(
             &*self.kv_store,
             INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
             INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
-            key,
-            value,
+            INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY,
+            vec![1],
         )
         .await
     }

@@ -1800,11 +1800,12 @@ impl Wallet {
         };
 
         let synced = synced_tx_from_payment(txid, &payment);
-        stores.insert_or_update_payment(payment.clone()).await?;
+        let track_pending = payment_status == PaymentStatus::Pending;
+        stores
+            .upsert_onchain_payment_and_tracker(payment, track_pending, Vec::new(), None)
+            .await?;
 
-        if payment_status == PaymentStatus::Pending {
-            self.upsert_tracked_payment(&stores, payment, Vec::new())
-                .await?;
+        if track_pending {
             Ok((synced, None))
         } else {
             // The transaction was first observed already confirmed through the reorg
@@ -4620,13 +4621,14 @@ impl Wallet {
                     ConfirmationStatus::Unconfirmed,
                 )
             };
-            stores.insert_or_update_payment(new_payment.clone()).await?;
-            self.upsert_tracked_payment(&stores, new_payment, conflicting_txids)
+            stores
+                .upsert_onchain_payment_and_tracker(
+                    new_payment,
+                    true,
+                    conflicting_txids,
+                    (stray_id != payment_id).then_some(stray_id),
+                )
                 .await?;
-            if stray_id != payment_id {
-                stores.remove_tracked_payment(&stray_id).await?;
-                stores.remove_payment(&stray_id).await?;
-            }
         }
         Ok(())
     }
@@ -22325,7 +22327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_partly_written_round_is_persisted_evicted() {
+    async fn a_failed_local_chain_write_rolls_back_the_bdk_batch() {
         let fail_store = FailSwitchStore::failing_only_key(
             crate::io::BDK_WALLET_LOCAL_CHAIN_PRIMARY_NAMESPACE,
             crate::io::BDK_WALLET_LOCAL_CHAIN_KEY,
@@ -22335,7 +22337,7 @@ mod tests {
         let coin = locked_coin(&wallet, 1).await;
         let round = round_spending(&wallet, coin, 39_000).await;
         sign_rounds(&wallet, &[&round]).await;
-        // A block not yet written, so the apply's change set carries the chain after the graph.
+        // A block not yet written, so the apply's change set carries both graph and chain.
         insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 2), 9);
 
         fail_store.fail_writes.store(true, Ordering::Release);
@@ -22353,7 +22355,7 @@ mod tests {
             .unwrap()
             .tx_graph()
             .get_tx(round.compute_txid())
-            .is_some());
+            .is_none());
         assert!(!is_canonical(&wallet, round.compute_txid()));
     }
 
@@ -23553,18 +23555,22 @@ mod tests {
                 FailStopRecord::InputOwners
             ))
         );
-        assert!(owners_on_record(&store).await.is_empty());
+        assert!(read_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY)
+            .await
+            .is_none());
         assert!(
             read_owners_key(&store, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY)
                 .await
                 .is_none()
         );
+        assert!(all_locked(&wallet, &[leftover]));
 
         drop(wallet);
         failing.fail_writes.store(false, Ordering::Release);
         let wallet = new_test_wallet(Arc::clone(&store), true).await;
         stub_funding_view(&wallet, LdkView::default());
         wallet.sweep_locks_at_start().await.unwrap();
+        assert!(owners_on_record(&store).await.is_empty());
         assert!(
             read_owners_key(&store, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY)
                 .await
@@ -23945,8 +23951,6 @@ mod tests {
             vec![
                 FailStopOperation::WalletFlush,
                 FailStopOperation::InputOwnersWrite,
-                FailStopOperation::InputOwnersWrite,
-                FailStopOperation::OwnedLockWrite,
             ]
         );
     }
@@ -28907,5 +28911,660 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![txid3]
         );
+    }
+
+    #[derive(Clone)]
+    struct BatchSpyStore {
+        inner: Arc<InMemoryStore>,
+        recorded_batches: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+        gate: Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+        read_gate: Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+        reads_since_batch: Arc<std::sync::atomic::AtomicUsize>,
+        fail_before: Arc<AtomicBool>,
+        fail_after: Arc<AtomicBool>,
+        gate_after_commit: Arc<AtomicBool>,
+    }
+
+    impl BatchSpyStore {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(InMemoryStore::new()),
+                recorded_batches: Arc::new(Mutex::new(Vec::new())),
+                gate: Arc::new(Mutex::new(None)),
+                read_gate: Arc::new(Mutex::new(None)),
+                reads_since_batch: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_before: Arc::new(AtomicBool::new(false)),
+                fail_after: Arc::new(AtomicBool::new(false)),
+                gate_after_commit: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn arm_gate(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *self.gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+            (entered, release)
+        }
+
+        fn arm_read_gate(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *self.read_gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+            (entered, release)
+        }
+
+        fn reads_since_batch(&self) -> usize {
+            self.reads_since_batch.load(Ordering::Acquire)
+        }
+
+        fn take_batches(&self) -> Vec<Vec<(String, String)>> {
+            std::mem::take(&mut *self.recorded_batches.lock().unwrap())
+        }
+    }
+
+    impl KVStore for BatchSpyStore {
+        fn read(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+        ) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
+            self.reads_since_batch.fetch_add(1, Ordering::AcqRel);
+            let inner = Arc::clone(&self.inner);
+            let p = primary_namespace.to_string();
+            let s = secondary_namespace.to_string();
+            let k = key.to_string();
+            let gate = self.read_gate.lock().unwrap().take();
+            async move {
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                KVStore::read(&*inner, &p, &s, &k).await
+            }
+        }
+
+        fn write(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+            buf: Vec<u8>,
+        ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+            KVStore::write(
+                &*self.inner,
+                primary_namespace,
+                secondary_namespace,
+                key,
+                buf,
+            )
+        }
+
+        fn remove(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+            lazy: bool,
+        ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+            KVStore::remove(
+                &*self.inner,
+                primary_namespace,
+                secondary_namespace,
+                key,
+                lazy,
+            )
+        }
+
+        fn list(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+        ) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send {
+            KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+        }
+    }
+
+    impl PaginatedKVStore for BatchSpyStore {
+        fn list_paginated(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            page_token: Option<PageToken>,
+        ) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+        {
+            PaginatedKVStore::list_paginated(
+                &*self.inner,
+                primary_namespace,
+                secondary_namespace,
+                page_token,
+            )
+        }
+    }
+
+    impl crate::io::BatchKVStore for BatchSpyStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let inner = Arc::clone(&self.inner);
+            let keys: Vec<(String, String)> = ops
+                .iter()
+                .map(|op| {
+                    let (p, _, k) = op.key_parts();
+                    (p.to_string(), k.to_string())
+                })
+                .collect();
+            self.recorded_batches.lock().unwrap().push(keys);
+            self.reads_since_batch.store(0, Ordering::Release);
+            let gate = self.gate.lock().unwrap().take();
+            let fail_before = self.fail_before.load(Ordering::Acquire);
+            let fail_after = self.fail_after.load(Ordering::Acquire);
+            let gate_after_commit = self.gate_after_commit.load(Ordering::Acquire);
+            async move {
+                let mut gate = gate;
+                if !gate_after_commit {
+                    if let Some((entered, release)) = gate.take() {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                }
+                if fail_before {
+                    return Err(io::Error::new(io::ErrorKind::Other, "injected before"));
+                }
+                crate::io::BatchKVStore::write_batch(&*inner, ops).await?;
+                if gate_after_commit {
+                    if let Some((entered, release)) = gate.take() {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                }
+                if fail_after {
+                    return Err(io::Error::new(io::ErrorKind::Other, "injected after"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_record_signed_round_mid_write_keeps_signed_inputs_locked() {
+        let spy = BatchSpyStore::new();
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(spy.clone()));
+        let (cell, _woken) = FailStopCell::new(None);
+        let wallet = new_test_wallet_stopping_on(store, false, Arc::clone(&cell)).await;
+        wallet.set_channel_liveness(TestLiveness::empty());
+        let x = owner_coin(&wallet, 1, 1);
+        let funding = foreign_funding(9);
+        let round = splice_round(funding, &[x], 1);
+        stub_funding_view(
+            &wallet,
+            view_of(1, Some(funding), vec![], &[round.compute_txid()]),
+        );
+
+        let (entered, _release) = spy.arm_gate();
+        {
+            let signed = [x];
+            let record_fut = wallet.record_signed_round(owner_chan(1), &round, &signed, funding);
+            tokio::select! {
+                _ = record_fut => panic!("record_signed_round should stay parked at gate"),
+                _ = entered.notified() => {},
+            }
+        }
+
+        assert!(all_locked(&wallet, &[x]));
+        let stop = cell.get().expect("cancelled write must fail-stop");
+        assert_eq!(stop.operation, FailStopOperation::InputOwnersWrite);
+        assert_eq!(stop.cause, crate::fail_stop::FailStopCause::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn pausing_or_failing_unlock_batch_keeps_coins_locked_and_leaves_staged_empty() {
+        let spy = BatchSpyStore::new();
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(spy.clone()));
+        let (cell, _woken) = FailStopCell::new(None);
+        let wallet = new_test_wallet_stopping_on(store, false, Arc::clone(&cell)).await;
+        wallet.set_channel_liveness(TestLiveness::empty());
+        let x = owner_coin(&wallet, 1, 1);
+        let funding = foreign_funding(9);
+        let stub = stub_funding_view(
+            &wallet,
+            view_of(1, Some(funding), vec![(None, vec![x])], &[]),
+        );
+        reserve(&wallet, 1, &[x]).await;
+        set_view(&stub, view_of(1, Some(funding), vec![], &[]));
+
+        // Pause the unlock batch: `x` must remain locked until commit, and a concurrent
+        // `wallet.inner` staged change (e.g. close_bump internal address reveal) must be
+        // preserved into `persister` while `wallet.inner.staged()` ends `None`.
+        let (entered, release) = spy.arm_gate();
+        let wallet_ref = &wallet;
+        let retire_task = async {
+            wallet_ref.reconcile_owners(owner_chan(1)).await.unwrap();
+        };
+        let observer_task = async {
+            entered.notified().await;
+            assert!(all_locked(wallet_ref, &[x]));
+            {
+                let mut locked = wallet_ref.inner.lock().unwrap();
+                let _ = locked.reveal_next_address(KeychainKind::Internal);
+            }
+            release.notify_one();
+        };
+        tokio::join!(retire_task, observer_task);
+
+        assert!(none_locked(&wallet, &[x]));
+        assert!(wallet.inner.lock().unwrap().staged().is_none());
+        assert!(wallet.persister.lock().await.has_pending());
+        wallet
+            .persister
+            .lock()
+            .await
+            .persist_staged()
+            .await
+            .unwrap();
+
+        // Failing an unlock batch keeps live coins locked and sets fail-stop.
+        let y = owner_coin(&wallet, 2, 2);
+        set_view(&stub, view_of(1, Some(funding), vec![(None, vec![y])], &[]));
+        reserve(&wallet, 1, &[y]).await;
+        set_view(&stub, view_of(1, Some(funding), vec![], &[]));
+        spy.fail_before.store(true, Ordering::Release);
+        assert_eq!(
+            wallet.reconcile_owners(owner_chan(1)).await,
+            Err(OwnerError::FailStopped)
+        );
+        assert!(all_locked(&wallet, &[y]));
+        assert_eq!(
+            cell.get().map(|stop| stop.operation),
+            Some(FailStopOperation::InputOwnersWrite)
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_locks_batch_with_empty_bdk_changeset_omits_locked_outpoints_write() {
+        let spy = BatchSpyStore::new();
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(spy.clone()));
+        let wallet = new_test_wallet(store, false).await;
+        wallet.set_channel_liveness(TestLiveness::empty());
+        let x = owner_coin(&wallet, 1, 1);
+        stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
+        let open = test_funding_tx(&wallet, 50_000).await.unwrap();
+        let _ = spy.take_batches();
+
+        // `prepare_broadcast` changes only `input_owners`, with no lock changes.
+        let package = BroadcastPackage::for_test(vec![(open, None)]);
+        assert!(wallet.prepare_broadcast(package).await.is_ok());
+        let batches = spy.take_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0],
+            vec![(
+                INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+                INPUT_OWNERS_PERSISTENCE_KEY.to_string(),
+            )]
+        );
+
+        // RBF `record_signed_round` reusing an already-locked coin omits `bdk_wallet/locked_outpoints`.
+        let y = owner_coin(&wallet, 2, 2);
+        let funding = foreign_funding(9);
+        reserve(&wallet, 2, &[y]).await;
+        let round1 = splice_round(funding, &[y], 1);
+        let round2 = splice_round(funding, &[y], 2);
+        let _ = spy.take_batches();
+        wallet
+            .record_signed_round(owner_chan(2), &round1, &[y], funding)
+            .await
+            .unwrap();
+        wallet
+            .record_signed_round(owner_chan(2), &round2, &[y], funding)
+            .await
+            .unwrap();
+        let batches = spy.take_batches();
+        assert_eq!(batches.len(), 2);
+        for batch in batches {
+            assert_eq!(
+                batch,
+                vec![(
+                    INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+                    INPUT_OWNERS_PERSISTENCE_KEY.to_string(),
+                )]
+            );
+        }
+        assert!(all_locked(&wallet, &[x, y]));
+    }
+
+    #[tokio::test]
+    async fn owned_locks_batch_flushes_prior_failed_release_and_rollback_delta() {
+        // Case 1: failed `release_inputs_and_outputs` leaves `{x: false}` in
+        // `pending_change_set.locked_outpoints`; the next owners batch (with empty
+        // `unlock_after_commit`) must still flush `bdk_wallet/locked_outpoints`.
+        let failing = FailSwitchStore::failing_only(BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE);
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
+        let wallet = new_test_wallet(Arc::clone(&store), false).await;
+        wallet.set_channel_liveness(TestLiveness::empty());
+        let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+        wallet.lock_outpoints(vec![x]).await.unwrap();
+        reserve(&wallet, 1, &[y]).await;
+
+        failing.fail_writes.store(true, Ordering::Release);
+        assert!(wallet
+            .release_inputs_and_outputs(vec![x], Vec::new())
+            .await
+            .is_err());
+        failing.fail_writes.store(false, Ordering::Release);
+
+        let funding = foreign_funding(9);
+        let round = splice_round(funding, &[y], 1);
+        wallet
+            .record_signed_round(owner_chan(1), &round, &[y], funding)
+            .await
+            .unwrap();
+        assert!(wallet.inner.lock().unwrap().staged().is_none());
+
+        let expected_in_mem: HashSet<OutPoint> = wallet
+            .inner
+            .lock()
+            .unwrap()
+            .list_locked_outpoints()
+            .collect();
+        assert_eq!(expected_in_mem, [y].into());
+        drop(wallet);
+
+        let reopened = new_test_wallet(Arc::clone(&store), true).await;
+        let persisted_locks: HashSet<OutPoint> = reopened
+            .inner
+            .lock()
+            .unwrap()
+            .list_locked_outpoints()
+            .collect();
+        assert_eq!(persisted_locks, expected_in_mem);
+
+        // Case 2: a stranded rollback delta left staged on `wallet.inner` (as after a failed
+        // `persist_new_locks` rollback) is unconditionally drained and flushed by an owners batch.
+        reopened.set_channel_liveness(TestLiveness::empty());
+        let z = owner_coin(&reopened, 3, 3);
+        reopened.lock_outpoints(vec![z]).await.unwrap();
+        {
+            let mut locked = reopened.inner.lock().unwrap();
+            locked.unlock_outpoint(z);
+            assert!(locked.staged().is_some());
+        }
+        let round2 = splice_round(funding, &[y], 2);
+        reopened
+            .record_signed_round(owner_chan(1), &round2, &[y], funding)
+            .await
+            .unwrap();
+        assert!(reopened.inner.lock().unwrap().staged().is_none());
+        drop(reopened);
+
+        let reopened2 = new_test_wallet(store, true).await;
+        let persisted_locks2: HashSet<OutPoint> = reopened2
+            .inner
+            .lock()
+            .unwrap()
+            .list_locked_outpoints()
+            .collect();
+        assert_eq!(persisted_locks2, [y].into());
+    }
+
+    #[tokio::test]
+    async fn onchain_payment_and_tracker_batch_rolls_back_and_resyncs_caches_on_ambiguous_failure()
+    {
+        let spy = BatchSpyStore::new();
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(spy.clone()));
+        let wallet = new_test_wallet(Arc::clone(&store), false).await;
+
+        let tx1 = wallet_paying_tx(&wallet, 10);
+        let txid1 = tx1.compute_txid();
+        let id1 = PaymentId(txid1.to_byte_array());
+        let payment1 = PaymentDetails::new(
+            id1,
+            PaymentKind::Onchain {
+                txid: txid1,
+                status: ConfirmationStatus::Unconfirmed,
+                tx_type: None,
+            },
+            Some(50_000_000),
+            Some(1_000),
+            PaymentDirection::Inbound,
+            PaymentStatus::Pending,
+        );
+
+        // 1. Definite pre-commit failure: neither payment nor tracker is persisted or cached.
+        spy.fail_before.store(true, Ordering::Release);
+        {
+            let stores = wallet.payment_stores.lock().await;
+            assert_eq!(
+                stores
+                    .upsert_onchain_payment_and_tracker(payment1.clone(), true, Vec::new(), None)
+                    .await,
+                Err(Error::PersistenceFailed)
+            );
+        }
+        spy.fail_before.store(false, Ordering::Release);
+        assert_eq!(wallet.payment_stores.payment(&id1).await.unwrap(), None);
+        assert_eq!(
+            wallet.payment_stores.tracked_payment(&id1).await.unwrap(),
+            None
+        );
+        assert!(wallet
+            .payment_stores
+            .tracked_payments(|_| true)
+            .await
+            .is_empty());
+
+        // Retry succeeds atomically in one batch.
+        let _ = spy.take_batches();
+        {
+            let stores = wallet.payment_stores.lock().await;
+            stores
+                .upsert_onchain_payment_and_tracker(payment1.clone(), true, Vec::new(), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(spy.take_batches().len(), 1);
+        assert!(wallet.payment_stores.payment(&id1).await.unwrap().is_some());
+        assert!(wallet
+            .payment_stores
+            .tracked_payment(&id1)
+            .await
+            .unwrap()
+            .is_some());
+
+        // 2. Ambiguous post-commit failure (`fail_after`) including stray removal: caches
+        // invalidate/re-sync immediately to match durable disk state.
+        let tx2 = wallet_paying_tx(&wallet, 11);
+        let txid2 = tx2.compute_txid();
+        let id2 = PaymentId(txid2.to_byte_array());
+        let payment2 = PaymentDetails::new(
+            id2,
+            PaymentKind::Onchain {
+                txid: txid2,
+                status: ConfirmationStatus::Unconfirmed,
+                tx_type: None,
+            },
+            Some(60_000_000),
+            Some(2_000),
+            PaymentDirection::Outbound,
+            PaymentStatus::Pending,
+        );
+        spy.fail_after.store(true, Ordering::Release);
+        {
+            let stores = wallet.payment_stores.lock().await;
+            assert_eq!(
+                stores
+                    .upsert_onchain_payment_and_tracker(
+                        payment2.clone(),
+                        true,
+                        vec![txid1],
+                        Some(id1),
+                    )
+                    .await,
+                Err(Error::PersistenceFailed)
+            );
+        }
+        spy.fail_after.store(false, Ordering::Release);
+        assert_eq!(wallet.payment_stores.payment(&id1).await.unwrap(), None);
+        assert_eq!(
+            wallet.payment_stores.tracked_payment(&id1).await.unwrap(),
+            None
+        );
+        assert!(wallet.payment_stores.payment(&id2).await.unwrap().is_some());
+        assert!(wallet
+            .payment_stores
+            .tracked_payment(&id2)
+            .await
+            .unwrap()
+            .is_some());
+        let tracked_ids: Vec<PaymentId> = wallet
+            .payment_stores
+            .tracked_payments(|_| true)
+            .await
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(tracked_ids, vec![id2]);
+
+        // 3. Cancellation after commit: Drop guard invalidates LRU and marks KeepAll stale so
+        // subsequent `tracked_payments` and `tracked_payment` re-sync from disk.
+        let tx3 = wallet_paying_tx(&wallet, 12);
+        let txid3 = tx3.compute_txid();
+        let id3 = PaymentId(txid3.to_byte_array());
+        let payment3 = PaymentDetails::new(
+            id3,
+            PaymentKind::Onchain {
+                txid: txid3,
+                status: ConfirmationStatus::Unconfirmed,
+                tx_type: None,
+            },
+            Some(70_000_000),
+            Some(3_000),
+            PaymentDirection::Outbound,
+            PaymentStatus::Pending,
+        );
+        spy.gate_after_commit.store(true, Ordering::Release);
+        let (entered, _release) = spy.arm_gate();
+        {
+            let stores = wallet.payment_stores.lock().await;
+            let upsert_fut =
+                stores.upsert_onchain_payment_and_tracker(payment3, true, Vec::new(), Some(id2));
+            tokio::select! {
+                _ = upsert_fut => panic!("upsert should stay parked after commit"),
+                _ = entered.notified() => {},
+            }
+        }
+        spy.gate_after_commit.store(false, Ordering::Release);
+        let tracked_ids: Vec<PaymentId> = wallet
+            .payment_stores
+            .tracked_payments(|_| true)
+            .await
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(tracked_ids, vec![id3]);
+        assert_eq!(wallet.payment_stores.payment(&id2).await.unwrap(), None);
+        assert!(wallet.payment_stores.payment(&id3).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn onchain_payment_and_tracker_cancel_during_resync_leaves_no_stale_entry() {
+        let spy = BatchSpyStore::new();
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(spy.clone()));
+        let wallet = new_test_wallet(Arc::clone(&store), false).await;
+
+        let tx1 = wallet_paying_tx(&wallet, 20);
+        let txid1 = tx1.compute_txid();
+        let id1 = PaymentId(txid1.to_byte_array());
+        let payment1 = PaymentDetails::new(
+            id1,
+            PaymentKind::Onchain {
+                txid: txid1,
+                status: ConfirmationStatus::Unconfirmed,
+                tx_type: None,
+            },
+            Some(40_000_000),
+            Some(1_000),
+            PaymentDirection::Inbound,
+            PaymentStatus::Pending,
+        );
+        {
+            let stores = wallet.payment_stores.lock().await;
+            stores
+                .upsert_onchain_payment_and_tracker(payment1, true, Vec::new(), None)
+                .await
+                .unwrap();
+        }
+
+        let tx2 = wallet_paying_tx(&wallet, 21);
+        let txid2 = tx2.compute_txid();
+        let id2 = PaymentId(txid2.to_byte_array());
+        let payment2 = PaymentDetails::new(
+            id2,
+            PaymentKind::Onchain {
+                txid: txid2,
+                status: ConfirmationStatus::Unconfirmed,
+                tx_type: None,
+            },
+            Some(55_000_000),
+            Some(1_500),
+            PaymentDirection::Outbound,
+            PaymentStatus::Pending,
+        );
+
+        // Ambiguous post-commit failure: `upsert_onchain_payment_and_tracker` must mark touched
+        // ids stale synchronously on drop without awaiting any re-sync read.
+        spy.fail_after.store(true, Ordering::Release);
+        {
+            let stores = wallet.payment_stores.lock().await;
+            let err = stores
+                .upsert_onchain_payment_and_tracker(payment2, true, vec![txid1], Some(id1))
+                .await;
+            assert_eq!(err, Err(Error::PersistenceFailed));
+        }
+        spy.fail_after.store(false, Ordering::Release);
+        assert_eq!(spy.reads_since_batch(), 0);
+
+        // First lazy re-sync via `tracked_payments` parks on `read_gate` and is cancelled mid-read.
+        let (entered, _release) = spy.arm_read_gate();
+        {
+            let list_fut = wallet.payment_stores.tracked_payments(|_| true);
+            tokio::select! {
+                _ = list_fut => panic!("tracked_payments should park on read_gate"),
+                _ = entered.notified() => {},
+            }
+        }
+
+        // Second lazy re-sync via `tracked_payment` also parks and is cancelled mid-read.
+        let (entered2, _release2) = spy.arm_read_gate();
+        {
+            let get_fut = wallet.payment_stores.tracked_payment(&id2);
+            tokio::select! {
+                _ = get_fut => panic!("tracked_payment should park on read_gate"),
+                _ = entered2.notified() => {},
+            }
+        }
+
+        // Subsequent reads re-sync from durable storage and never serve the stale pre-batch entry.
+        let tracked_ids: Vec<PaymentId> = wallet
+            .payment_stores
+            .tracked_payments(|_| true)
+            .await
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(tracked_ids, vec![id2]);
+        assert_eq!(
+            wallet.payment_stores.tracked_payment(&id1).await.unwrap(),
+            None
+        );
+        assert!(wallet
+            .payment_stores
+            .tracked_payment(&id2)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(wallet.payment_stores.payment(&id1).await.unwrap(), None);
+        assert!(wallet.payment_stores.payment(&id2).await.unwrap().is_some());
     }
 }

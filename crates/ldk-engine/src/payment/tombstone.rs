@@ -16,8 +16,7 @@ use lightning::impl_writeable_tlv_based;
 use lightning::ln::channelmanager::PaymentId;
 use lightning_types::payment::PaymentHash;
 
-use crate::data_store::{DataStore, KeepLeastRecentlyUsed, StorableObject};
-use crate::fail_stop::{FailStopCell, FailStopOperation};
+use crate::data_store::{DataStore, DataStoreWriteGuard, KeepLeastRecentlyUsed, StorableObject};
 use crate::logger::LdkLogger;
 use crate::payment::attempt::attempt_id;
 use crate::Error;
@@ -69,27 +68,10 @@ where
         self.0.get(id).await
     }
 
-    /// Records that the payment `id` was removed at `attempt`, keeping a larger attempt already
-    /// recorded, so no removal can lower it (J8). A payment-path write (J11).
-    pub(crate) async fn record(
+    pub(crate) async fn write_lock(
         &self,
-        id: PaymentId,
-        attempt: u32,
-        fail_stop: &FailStopCell,
-    ) -> Result<(), Error> {
-        self.0
-            .mutate_guarded(
-                &id,
-                fail_stop,
-                FailStopOperation::TombstoneWrite,
-                id,
-                |current| match current {
-                    Some(current) if current.attempt >= attempt => None,
-                    _ => Some(OutboundTombstone { id, attempt }),
-                },
-            )
-            .await
-            .map(|_| ())
+    ) -> DataStoreWriteGuard<'_, OutboundTombstone, L, KeepLeastRecentlyUsed> {
+        self.0.write_lock().await
     }
 }
 

@@ -20,7 +20,8 @@ use lightning::ln::channelmanager::PaymentId;
 
 use crate::fail_stop::{FailStopCell, FailStopGuard, FailStopOperation};
 use crate::io::utils::process_kv_store_reads;
-use crate::logger::{log_debug, log_error, LdkLogger};
+use crate::io::BatchOp;
+use crate::logger::{log_debug, log_error, log_warn, LdkLogger};
 use crate::types::DynStore;
 use crate::Error;
 
@@ -102,15 +103,6 @@ pub(crate) trait StorableObjectId: Clone + std::hash::Hash + PartialEq + Eq + Si
 
 pub(crate) trait StorableObjectUpdate<SO: StorableObject> {
     fn id(&self) -> SO::Id;
-}
-
-/// How [`DataStore::remove_with`] deletes the object once its closure allows it.
-#[derive(PartialEq, Eq, Debug, Clone, Copy)]
-pub(crate) enum Removal {
-    /// As a payment-path delete (J11): guarded, and refused once the node is fail-stopped.
-    Guarded,
-    /// As any other delete.
-    Plain,
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -262,7 +254,12 @@ impl<SO: StorableObject> LruCache<SO> {
 /// The in-memory part of a [`DataStore`].
 enum ObjectCache<SO: StorableObject> {
     None,
-    KeepAll(HashMap<SO::Id, SO>),
+    KeepAll {
+        entries: HashMap<SO::Id, SO>,
+        /// Keys whose authoritative cache state was invalidated by an ambiguous or cancelled
+        /// write, forcing the next read or listing to re-sync from the backing store.
+        stale: HashSet<SO::Id>,
+    },
     BoundedLru(LruCache<SO>),
 }
 
@@ -270,9 +267,12 @@ impl<SO: StorableObject> ObjectCache<SO> {
     fn new(cache_limit: CacheLimit, objects: Vec<SO>) -> Self {
         match cache_limit {
             CacheLimit::Disabled => Self::None,
-            CacheLimit::Unbounded => Self::KeepAll(HashMap::from_iter(
-                objects.into_iter().map(|object| (object.id(), object)),
-            )),
+            CacheLimit::Unbounded => Self::KeepAll {
+                entries: HashMap::from_iter(
+                    objects.into_iter().map(|object| (object.id(), object)),
+                ),
+                stale: HashSet::new(),
+            },
             CacheLimit::Bounded(capacity) => {
                 let mut lru = LruCache::new(capacity);
                 for object in objects {
@@ -284,14 +284,45 @@ impl<SO: StorableObject> ObjectCache<SO> {
     }
 
     fn is_keep_all(&self) -> bool {
-        matches!(self, Self::KeepAll(_))
+        matches!(self, Self::KeepAll { .. })
+    }
+
+    fn is_stale(&self, id: &SO::Id) -> bool {
+        match self {
+            Self::KeepAll { stale, .. } => stale.contains(id),
+            Self::None | Self::BoundedLru(_) => false,
+        }
+    }
+
+    fn has_stale(&self) -> bool {
+        match self {
+            Self::KeepAll { stale, .. } => !stale.is_empty(),
+            Self::None | Self::BoundedLru(_) => false,
+        }
+    }
+
+    fn stale_ids(&self) -> Vec<SO::Id> {
+        match self {
+            Self::KeepAll { stale, .. } => stale.iter().cloned().collect(),
+            Self::None | Self::BoundedLru(_) => Vec::new(),
+        }
+    }
+
+    fn mark_stale(&mut self, id: &SO::Id) {
+        match self {
+            Self::None => {}
+            Self::KeepAll { stale, .. } => {
+                stale.insert(id.clone());
+            }
+            Self::BoundedLru(lru) => lru.remove(id),
+        }
     }
 
     /// Returns the cached object for `id`, marking it as most recently used.
     fn get(&mut self, id: &SO::Id) -> Option<SO> {
         match self {
             Self::None => None,
-            Self::KeepAll(objects) => objects.get(id).cloned(),
+            Self::KeepAll { entries, .. } => entries.get(id).cloned(),
             Self::BoundedLru(lru) => lru.get(id),
         }
     }
@@ -300,7 +331,7 @@ impl<SO: StorableObject> ObjectCache<SO> {
     fn peek(&self, id: &SO::Id) -> Option<SO> {
         match self {
             Self::None => None,
-            Self::KeepAll(objects) => objects.get(id).cloned(),
+            Self::KeepAll { entries, .. } => entries.get(id).cloned(),
             Self::BoundedLru(lru) => lru.entries.get(id).map(|(object, _)| object.clone()),
         }
     }
@@ -309,7 +340,7 @@ impl<SO: StorableObject> ObjectCache<SO> {
     fn contains(&self, id: &SO::Id) -> bool {
         match self {
             Self::None => false,
-            Self::KeepAll(objects) => objects.contains_key(id),
+            Self::KeepAll { entries, .. } => entries.contains_key(id),
             Self::BoundedLru(lru) => lru.entries.contains_key(id),
         }
     }
@@ -317,8 +348,9 @@ impl<SO: StorableObject> ObjectCache<SO> {
     fn insert(&mut self, id: SO::Id, object: SO) {
         match self {
             Self::None => {}
-            Self::KeepAll(objects) => {
-                objects.insert(id, object);
+            Self::KeepAll { entries, stale } => {
+                stale.remove(&id);
+                entries.insert(id, object);
             }
             Self::BoundedLru(lru) => lru.insert(id, object),
         }
@@ -327,8 +359,9 @@ impl<SO: StorableObject> ObjectCache<SO> {
     fn remove(&mut self, id: &SO::Id) {
         match self {
             Self::None => {}
-            Self::KeepAll(objects) => {
-                objects.remove(id);
+            Self::KeepAll { entries, stale } => {
+                stale.remove(id);
+                entries.remove(id);
             }
             Self::BoundedLru(lru) => lru.remove(id),
         }
@@ -339,7 +372,7 @@ impl<SO: StorableObject> ObjectCache<SO> {
     fn filter<F: FnMut(&&SO) -> bool>(&self, f: F) -> Vec<SO> {
         match self {
             Self::None => Vec::new(),
-            Self::KeepAll(objects) => objects.values().filter(f).cloned().collect(),
+            Self::KeepAll { entries, .. } => entries.values().filter(f).cloned().collect(),
             Self::BoundedLru(lru) => lru
                 .entries
                 .values()
@@ -354,7 +387,7 @@ impl<SO: StorableObject> ObjectCache<SO> {
     fn len(&self) -> usize {
         match self {
             Self::None => 0,
-            Self::KeepAll(objects) => objects.len(),
+            Self::KeepAll { entries, .. } => entries.len(),
             Self::BoundedLru(lru) => lru.entries.len(),
         }
     }
@@ -446,7 +479,7 @@ where
 
         let known_absent = {
             let cache = self.cache.lock().expect("lock");
-            cache.is_keep_all() && !cache.contains(id)
+            cache.is_keep_all() && !cache.contains(id) && !cache.is_stale(id)
         };
         if known_absent {
             return Ok(());
@@ -563,13 +596,18 @@ where
             let _guard = self.mutation_lock.read().await;
             let locked_cache = self.cache.lock().expect("lock");
             for (idx, id) in unique_ids.iter().enumerate() {
-                match locked_cache.peek(id) {
-                    Some(object) => slots.push(PeekRead::Found(object)),
-                    None => {
-                        // Also the placeholder for a slot the reads below overwrite.
-                        slots.push(PeekRead::Absent);
-                        if !locked_cache.is_keep_all() {
-                            missing.push((idx, id.encode_to_hex_str()));
+                if locked_cache.is_stale(id) {
+                    slots.push(PeekRead::Absent);
+                    missing.push((idx, id.encode_to_hex_str()));
+                } else {
+                    match locked_cache.peek(id) {
+                        Some(object) => slots.push(PeekRead::Found(object)),
+                        None => {
+                            // Also the placeholder for a slot the reads below overwrite.
+                            slots.push(PeekRead::Absent);
+                            if !locked_cache.is_keep_all() {
+                                missing.push((idx, id.encode_to_hex_str()));
+                            }
                         }
                     }
                 }
@@ -691,72 +729,20 @@ where
         Ok(Some(new_object))
     }
 
-    /// Removes the object under `id` if `f`, awaited on it under the mutation lock, allows it, so
-    /// no writer can land between the decision and the delete. Returns whether it removed one.
-    pub(crate) async fn remove_with<F, Fut>(
-        &self,
-        id: &SO::Id,
-        fail_stop: &FailStopCell,
-        payment_id: PaymentId,
-        f: F,
-    ) -> Result<bool, Error>
-    where
-        F: FnOnce(SO) -> Fut,
-        Fut: Future<Output = Result<Removal, Error>>,
-    {
+    /// Acquires exclusive write access to this store for composing a multi-store atomic batch.
+    pub(crate) async fn write_lock(&self) -> DataStoreWriteGuard<'_, SO, L, P> {
+        DataStoreWriteGuard {
+            store: self,
+            _guard: self.mutation_lock.write().await,
+        }
+    }
+
+    /// Like [`Self::write_lock`], recording the lock request for payment-path lock tests.
+    pub(crate) async fn write_lock_counted(&self) -> DataStoreWriteGuard<'_, SO, L, P> {
         #[cfg(test)]
         self.lock_requests
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _guard = self.mutation_lock.write().await;
-        fail_stop.admit()?;
-        let Some(current) = self
-            .lookup(id)
-            .await
-            .map_err(DataStoreReadError::into_persistence_error)?
-        else {
-            return Ok(false);
-        };
-        let removal = f(current).await?;
-
-        let store_key = id.encode_to_hex_str();
-        let removed = match removal {
-            Removal::Guarded => {
-                fail_stop.admit()?;
-                let armed = fail_stop.arm(FailStopOperation::RecordDelete, payment_id);
-                let removed = KVStore::remove(
-                    &*self.kv_store,
-                    &self.primary_namespace,
-                    &self.secondary_namespace,
-                    &store_key,
-                    false,
-                )
-                .await;
-                armed.observe(removed)
-            }
-            Removal::Plain => {
-                KVStore::remove(
-                    &*self.kv_store,
-                    &self.primary_namespace,
-                    &self.secondary_namespace,
-                    &store_key,
-                    false,
-                )
-                .await
-            }
-        };
-        removed.map_err(|e| {
-            log_error!(
-                self.logger,
-                "Removing object data for key {}/{}/{} failed due to: {}",
-                &self.primary_namespace,
-                &self.secondary_namespace,
-                store_key,
-                e
-            );
-            Error::PersistenceFailed
-        })?;
-        self.cache.lock().expect("lock").remove(id);
-        Ok(true)
+        self.write_lock().await
     }
 
     /// Like [`Self::mutate`], for a payment-path write (J11): refused with
@@ -1033,31 +1019,66 @@ where
     }
 
     /// Returns the object stored under `id`, reading through to the [`KVStore`] if the cache is
-    /// not authoritative and misses.
+    /// not authoritative (or was invalidated for `id`) and misses.
     ///
     /// The caller must hold `mutation_lock`.
     async fn lookup(&self, id: &SO::Id) -> Result<Option<SO>, DataStoreReadError> {
-        let (cached_object, is_keep_all) = {
+        let (cached_object, authoritative_miss) = {
             let mut locked_cache = self.cache.lock().expect("lock");
-            (locked_cache.get(id), locked_cache.is_keep_all())
+            if locked_cache.is_stale(id) {
+                (None, false)
+            } else {
+                (locked_cache.get(id), locked_cache.is_keep_all())
+            }
         };
 
         if let Some(object) = cached_object {
             return Ok(Some(object));
         }
-        if is_keep_all {
+        if authoritative_miss {
             return Ok(None);
         }
 
         let Some(bytes) = self.read_raw(id).await? else {
+            let mut locked_cache = self.cache.lock().expect("lock");
+            locked_cache.remove(id);
             return Ok(None);
         };
         let object = self.decode(id, &bytes)?;
-        self.cache
-            .lock()
-            .expect("lock")
-            .insert(id.clone(), object.clone());
+        let mut locked_cache = self.cache.lock().expect("lock");
+        locked_cache.insert(id.clone(), object.clone());
         Ok(Some(object))
+    }
+
+    /// Re-syncs `id` against durable storage under an already-held write lock.
+    ///
+    /// Returns `false` if reading or decoding failed, leaving `id` marked stale.
+    async fn resync_locked(&self, id: &SO::Id) -> bool {
+        let is_keep_all = self.cache.lock().expect("lock").is_keep_all();
+        if !is_keep_all {
+            self.cache.lock().expect("lock").remove(id);
+            return true;
+        }
+        match self.read_raw(id).await {
+            Ok(Some(bytes)) => match self.decode(id, &bytes) {
+                Ok(object) => {
+                    self.cache.lock().expect("lock").insert(id.clone(), object);
+                    true
+                }
+                Err(_) => {
+                    self.cache.lock().expect("lock").mark_stale(id);
+                    false
+                }
+            },
+            Ok(None) => {
+                self.cache.lock().expect("lock").remove(id);
+                true
+            }
+            Err(_) => {
+                self.cache.lock().expect("lock").mark_stale(id);
+                false
+            }
+        }
     }
 
     /// Returns whether an object is stored under `id`, without deserializing it or caching it.
@@ -1065,15 +1086,19 @@ where
     /// The caller must hold `mutation_lock`.
     #[cfg(test)]
     async fn contains(&self, id: &SO::Id) -> Result<bool, Error> {
-        let (is_cached, is_keep_all) = {
+        let (is_cached, authoritative_miss) = {
             let locked_cache = self.cache.lock().expect("lock");
-            (locked_cache.contains(id), locked_cache.is_keep_all())
+            if locked_cache.is_stale(id) {
+                (false, false)
+            } else {
+                (locked_cache.contains(id), locked_cache.is_keep_all())
+            }
         };
 
         if is_cached {
             return Ok(true);
         }
-        if is_keep_all {
+        if authoritative_miss {
             return Ok(false);
         }
 
@@ -1254,8 +1279,101 @@ where
     /// store would mean reading its entire namespace back, which is exactly what such a store
     /// exists to avoid.
     pub(crate) async fn list_filter<F: FnMut(&&SO) -> bool>(&self, f: F) -> Vec<SO> {
+        let has_stale = {
+            let _guard = self.mutation_lock.read().await;
+            self.cache.lock().expect("lock").has_stale()
+        };
+        if has_stale {
+            let _guard = self.mutation_lock.write().await;
+            let stale_ids = self.cache.lock().expect("lock").stale_ids();
+            for id in stale_ids {
+                if !self.resync_locked(&id).await {
+                    log_warn!(
+                        self.logger,
+                        "Failed to re-sync stale cache entry {}/{}/{}; list_filter may return stale state",
+                        &self.primary_namespace,
+                        &self.secondary_namespace,
+                        id.encode_to_hex_str(),
+                    );
+                }
+            }
+        }
         let _guard = self.mutation_lock.read().await;
         self.cache.lock().expect("lock").filter(f)
+    }
+}
+
+/// Exclusive write access to one [`DataStore`], for composing atomic multi-store batches.
+#[must_use = "dropping the guard releases the mutation lock"]
+pub(crate) struct DataStoreWriteGuard<'a, SO: StorableObject, L: Deref, P: CachePolicy>
+where
+    L::Target: LdkLogger,
+{
+    store: &'a DataStore<SO, L, P>,
+    _guard: tokio::sync::RwLockWriteGuard<'a, ()>,
+}
+
+impl<SO: StorableObject, L: Deref, P: CachePolicy> DataStoreWriteGuard<'_, SO, L, P>
+where
+    L::Target: LdkLogger,
+{
+    pub(crate) async fn lookup(&self, id: &SO::Id) -> Result<Option<SO>, DataStoreReadError> {
+        self.store.lookup(id).await
+    }
+
+    pub(crate) fn is_known_absent(&self, id: &SO::Id) -> bool {
+        let cache = self.store.cache.lock().expect("lock");
+        cache.is_keep_all() && !cache.contains(id) && !cache.is_stale(id)
+    }
+
+    pub(crate) fn put_op(&self, object: &SO) -> BatchOp {
+        let (key, buf) = DataStore::<SO, L, P>::encode_object(object);
+        BatchOp::Put {
+            primary_namespace: self.store.primary_namespace.clone(),
+            secondary_namespace: self.store.secondary_namespace.clone(),
+            key,
+            buf,
+        }
+    }
+
+    pub(crate) fn remove_op(&self, id: &SO::Id) -> BatchOp {
+        BatchOp::Remove {
+            primary_namespace: self.store.primary_namespace.clone(),
+            secondary_namespace: self.store.secondary_namespace.clone(),
+            key: id.encode_to_hex_str(),
+        }
+    }
+
+    pub(crate) fn commit_insert(&self, object: SO) {
+        self.store
+            .cache
+            .lock()
+            .expect("lock")
+            .insert(object.id(), object);
+    }
+
+    pub(crate) fn commit_remove(&self, id: &SO::Id) {
+        self.store.cache.lock().expect("lock").remove(id);
+    }
+
+    pub(crate) fn invalidate(&self, id: &SO::Id) {
+        self.store.cache.lock().expect("lock").mark_stale(id);
+    }
+
+    pub(crate) fn kv_store(&self) -> &DynStore {
+        &*self.store.kv_store
+    }
+
+    pub(crate) fn logger(&self) -> &L {
+        &self.store.logger
+    }
+
+    pub(crate) fn primary_namespace(&self) -> &str {
+        &self.store.primary_namespace
+    }
+
+    pub(crate) fn secondary_namespace(&self) -> &str {
+        &self.store.secondary_namespace
     }
 }
 

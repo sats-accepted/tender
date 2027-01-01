@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use bdk_chain::Merge;
 use bdk_wallet::{AsyncWalletPersister, ChangeSet, WalletEvent};
-use bitcoin::Txid;
+use bitcoin::{OutPoint, Txid};
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::types::ChannelId;
 use lightning::util::persist::KVStore;
@@ -21,13 +21,14 @@ use lightning::util::ser::{Readable, Writeable};
 use crate::event::{EventCommit, SpliceDiscardReason};
 
 use crate::io::utils::{
-    read_bdk_wallet_change_set, write_bdk_wallet_change_descriptor, write_bdk_wallet_descriptor,
-    write_bdk_wallet_indexer, write_bdk_wallet_local_chain, write_bdk_wallet_locked_outpoints,
-    write_bdk_wallet_network, write_bdk_wallet_tx_graph,
+    bdk_wallet_change_descriptor_put_op, bdk_wallet_descriptor_put_op, bdk_wallet_indexer_put_op,
+    bdk_wallet_local_chain_put_op, bdk_wallet_locked_outpoints_put_op, bdk_wallet_network_put_op,
+    bdk_wallet_tx_graph_put_op, read_bdk_wallet_change_set,
 };
 use crate::io::{
-    BDK_WALLET_ADDRESS_POOL_KEY, BDK_WALLET_ADDRESS_POOL_PRIMARY_NAMESPACE,
-    BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE, PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+    format_batch_summary, BatchKVStore, BatchOp, BDK_WALLET_ADDRESS_POOL_KEY,
+    BDK_WALLET_ADDRESS_POOL_PRIMARY_NAMESPACE, BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE,
+    PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
     PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
 };
 use crate::logger::{log_error, LdkLogger, Logger};
@@ -133,11 +134,45 @@ impl KVStoreWalletPersister {
         logger: &Arc<Logger>,
         change_set: &ChangeSet,
     ) -> Result<(), std::io::Error> {
-        if change_set.is_empty() {
+        Self::persist_with_extra_ops_inner(
+            latest_change_set_opt,
+            kv_store,
+            logger,
+            change_set,
+            Vec::new(),
+            &[],
+        )
+        .await
+    }
+
+    async fn persist_with_extra_ops_inner(
+        latest_change_set_opt: &mut Option<ChangeSet>,
+        kv_store: &Arc<DynStore>,
+        logger: &Arc<Logger>,
+        change_set: &ChangeSet,
+        extra_ops: Vec<BatchOp>,
+        unlock_after_commit: &[OutPoint],
+    ) -> Result<(), std::io::Error> {
+        if change_set.is_empty() && extra_ops.is_empty() && unlock_after_commit.is_empty() {
             return Ok(());
         }
 
         let kv_store = kv_store.as_ref();
+
+        if change_set.is_empty() && unlock_after_commit.is_empty() {
+            let batch_summary = format_batch_summary(extra_ops.iter().map(BatchOp::key_parts));
+            return BatchKVStore::write_batch(&*kv_store, extra_ops)
+                .await
+                .map_err(|e| {
+                    log_error!(
+                        logger,
+                        "Failed to persist wallet batch ({}): {}",
+                        batch_summary,
+                        e
+                    );
+                    e.into()
+                });
+        }
 
         // We're allowed to fail here if we're not initialized, BDK docs state: "This method can fail if the
         // persister is not initialized."
@@ -148,24 +183,20 @@ impl KVStoreWalletPersister {
             )
         })?;
 
-        // Check that we'd never accidentally override any persisted data if the change set doesn't
-        // match our descriptor/change_descriptor/network.
+        // Validate immutable fields before mutating in-memory state or building the batch.
         if let Some(descriptor) = change_set.descriptor.as_ref() {
             if latest_change_set.descriptor.is_some()
                 && latest_change_set.descriptor.as_ref() != Some(descriptor)
             {
                 debug_assert!(false, "Wallet descriptor must never change");
                 log_error!(
-					logger,
-					"Wallet change set doesn't match persisted descriptor. This should never happen."
-				);
+                    logger,
+                    "Wallet change set doesn't match persisted descriptor. This should never happen."
+                );
                 return Err(std::io::Error::new(
-					std::io::ErrorKind::InvalidData,
-					"Wallet change set doesn't match persisted descriptor. This should never happen."
-				));
-            } else {
-                latest_change_set.descriptor = Some(descriptor.clone());
-                write_bdk_wallet_descriptor(&descriptor, &*kv_store, Arc::clone(&logger)).await?;
+                    std::io::ErrorKind::InvalidData,
+                    "Wallet change set doesn't match persisted descriptor. This should never happen.",
+                ));
             }
         }
 
@@ -175,21 +206,13 @@ impl KVStoreWalletPersister {
             {
                 debug_assert!(false, "Wallet change_descriptor must never change");
                 log_error!(
-					logger,
-					"Wallet change set doesn't match persisted change_descriptor. This should never happen."
-				);
+                    logger,
+                    "Wallet change set doesn't match persisted change_descriptor. This should never happen."
+                );
                 return Err(std::io::Error::new(
-					std::io::ErrorKind::InvalidData,
-					"Wallet change set doesn't match persisted change_descriptor. This should never happen."
-				));
-            } else {
-                latest_change_set.change_descriptor = Some(change_descriptor.clone());
-                write_bdk_wallet_change_descriptor(
-                    &change_descriptor,
-                    &*kv_store,
-                    Arc::clone(&logger),
-                )
-                .await?;
+                    std::io::ErrorKind::InvalidData,
+                    "Wallet change set doesn't match persisted change_descriptor. This should never happen.",
+                ));
             }
         }
 
@@ -204,10 +227,24 @@ impl KVStoreWalletPersister {
                     std::io::ErrorKind::InvalidData,
                     "Wallet change set doesn't match persisted network. This should never happen.",
                 ));
-            } else {
-                latest_change_set.network = Some(network);
-                write_bdk_wallet_network(&network, &*kv_store, Arc::clone(&logger)).await?;
             }
+        }
+
+        let mut ops = extra_ops;
+
+        if let Some(descriptor) = change_set.descriptor.as_ref() {
+            latest_change_set.descriptor = Some(descriptor.clone());
+            ops.push(bdk_wallet_descriptor_put_op(descriptor));
+        }
+
+        if let Some(change_descriptor) = change_set.change_descriptor.as_ref() {
+            latest_change_set.change_descriptor = Some(change_descriptor.clone());
+            ops.push(bdk_wallet_change_descriptor_put_op(change_descriptor));
+        }
+
+        if let Some(network) = change_set.network {
+            latest_change_set.network = Some(network);
+            ops.push(bdk_wallet_network_put_op(&network));
         }
 
         debug_assert!(
@@ -217,58 +254,65 @@ impl KVStoreWalletPersister {
             "descriptor, change_descriptor, and network are mandatory ChangeSet fields"
         );
 
-        // Merge and persist the sub-changesets individually if necessary.
-        //
-        // According to the BDK team the individual sub-changesets can be persisted
-        // individually/non-atomically, "(h)owever, the localchain tip is used by block-by-block
-        // chain sources as a reference as to where to sync from, so I would persist that last", "I
-        // would write in this order: indexer, tx_graph, local_chain", which is why we follow this
-        // particular order.
         if !change_set.indexer.is_empty() {
             latest_change_set.indexer.merge(change_set.indexer.clone());
-            write_bdk_wallet_indexer(&latest_change_set.indexer, &*kv_store, Arc::clone(&logger))
-                .await?;
+            ops.push(bdk_wallet_indexer_put_op(&latest_change_set.indexer));
         }
 
         if !change_set.tx_graph.is_empty() {
             latest_change_set
                 .tx_graph
                 .merge(change_set.tx_graph.clone());
-            write_bdk_wallet_tx_graph(&latest_change_set.tx_graph, &*kv_store, Arc::clone(&logger))
-                .await?;
+            ops.push(bdk_wallet_tx_graph_put_op(&latest_change_set.tx_graph));
         }
 
-        // Written after the transaction graph so that an interrupted write remains conservative: an
-        // input may stay locked, but can never become available before its spending transaction is
-        // durable.
+        // Compute `next_locks` on a clone so `latest_change_set.locked_outpoints` advances only on
+        // commit. Omit the key only when both the pending lock delta is empty and
+        // `unlock_after_commit` changes nothing.
+        let mut next_locks = latest_change_set.locked_outpoints.clone();
         if !change_set.locked_outpoints.is_empty() {
-            latest_change_set
-                .locked_outpoints
-                .merge(change_set.locked_outpoints.clone());
-            // Released locks carry no information once merged, so they are dropped rather than
-            // accumulated in the persisted set.
-            latest_change_set
-                .locked_outpoints
-                .outpoints
-                .retain(|_, is_locked| *is_locked);
-            write_bdk_wallet_locked_outpoints(
-                &latest_change_set.locked_outpoints,
-                &*kv_store,
-                Arc::clone(&logger),
-            )
-            .await?;
+            next_locks.merge(change_set.locked_outpoints.clone());
+        }
+        let mut unlock_changed = false;
+        for outpoint in unlock_after_commit {
+            if matches!(next_locks.outpoints.remove(outpoint), Some(true)) {
+                unlock_changed = true;
+            }
+        }
+        next_locks.outpoints.retain(|_, is_locked| *is_locked);
+        let write_locks = !change_set.locked_outpoints.is_empty() || unlock_changed;
+        if write_locks {
+            ops.push(bdk_wallet_locked_outpoints_put_op(&next_locks));
         }
 
         if !change_set.local_chain.is_empty() {
             latest_change_set
                 .local_chain
                 .merge(change_set.local_chain.clone());
-            write_bdk_wallet_local_chain(
+            ops.push(bdk_wallet_local_chain_put_op(
                 &latest_change_set.local_chain,
-                &*kv_store,
-                Arc::clone(&logger),
-            )
-            .await?;
+            ));
+        }
+
+        if ops.is_empty() {
+            return Ok(());
+        }
+
+        let batch_summary = format_batch_summary(ops.iter().map(BatchOp::key_parts));
+        BatchKVStore::write_batch(&*kv_store, ops)
+            .await
+            .map_err(|e| {
+                log_error!(
+                    logger,
+                    "Failed to persist wallet batch ({}): {}",
+                    batch_summary,
+                    e
+                );
+                std::io::Error::from(e)
+            })?;
+
+        if write_locks {
+            latest_change_set.locked_outpoints = next_locks;
         }
 
         Ok(())
@@ -317,11 +361,24 @@ impl KVStoreWalletPersister {
     /// Persists the pending change set, retaining it for retry on failure, then releases staged
     /// event commits synchronously.
     pub(super) async fn persist_staged(&mut self) -> Result<(), std::io::Error> {
-        Self::persist_inner(
+        self.persist_staged_with_extra_ops(Vec::new(), &[]).await
+    }
+
+    /// Persists `extra_ops` atomically alongside any pending change set and deferred
+    /// `unlock_after_commit` removals, retaining pending state for retry on failure and releasing
+    /// staged event commits synchronously only on commit.
+    pub(super) async fn persist_staged_with_extra_ops(
+        &mut self,
+        extra_ops: Vec<BatchOp>,
+        unlock_after_commit: &[OutPoint],
+    ) -> Result<(), std::io::Error> {
+        Self::persist_with_extra_ops_inner(
             &mut self.latest_change_set,
             &self.kv_store,
             &self.logger,
             &self.pending_change_set,
+            extra_ops,
+            unlock_after_commit,
         )
         .await?;
         let _ = std::mem::take(&mut self.pending_change_set);

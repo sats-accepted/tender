@@ -419,20 +419,15 @@ where
         Self(store)
     }
 
-    /// Opens the entry for `id` at `attempt`, replacing any entry under the key. A payment-path
-    /// write (J11).
-    pub(crate) async fn open(
+    pub(crate) async fn write_lock(
         &self,
-        id: PaymentId,
-        attempt: u32,
-        fail_stop: &FailStopCell,
-    ) -> Result<(), Error> {
-        self.0
-            .mutate_guarded(&id, fail_stop, FailStopOperation::IndexWrite, id, |_| {
-                Some(ReservationEntry { id, attempt })
-            })
-            .await
-            .map(|_| ())
+    ) -> crate::data_store::DataStoreWriteGuard<'_, ReservationEntry, L, KeepAllEntries> {
+        self.0.write_lock().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_for_test(&self, id: PaymentId, attempt: u32) -> Result<(), Error> {
+        self.0.insert(ReservationEntry { id, attempt }).await
     }
 
     /// Removes the entry for `id` only while it holds `attempt` (J10). A payment-path delete

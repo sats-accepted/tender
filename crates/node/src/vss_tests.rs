@@ -504,7 +504,7 @@ fn a_fail_stopped_wallet_stops_at_once_and_keeps_the_lease() {
             "{sent:?}"
         );
         let stop = wallet.node.fail_stop().map(|stop| stop.operation);
-        assert_eq!(stop, Some(FailStopOperation::IndexWrite));
+        assert_eq!(stop, Some(FailStopOperation::ReserveWrite));
         drop(
             wallet
                 .detached

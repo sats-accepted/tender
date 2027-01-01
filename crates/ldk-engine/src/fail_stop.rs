@@ -27,8 +27,6 @@ use crate::Error;
 pub enum FailStopOperation {
     /// The delete of a reservation's index entry when its send ends.
     IndexRemoval,
-    /// The write of a reservation's index entry, before its record.
-    IndexWrite,
     /// The write of the wallet's record of which owner holds each locked output, or of the marker
     /// that it was written.
     InputOwnersWrite,
@@ -50,11 +48,12 @@ pub enum FailStopOperation {
     /// The write that records as succeeded a send LDK lists as fulfilled but the record does
     /// not show.
     RepairWrite,
-    /// The write of a reservation's Pending record, before its hand-off.
+    /// The atomic write of a reservation's index entry and Pending payment record, before its
+    /// hand-off.
     ReserveWrite,
     /// The write that records as failed an attempt LDK refused at its hand-off.
     RollbackWrite,
-    /// A removal's write of a send's tombstone.
+    /// A removal's atomic write of a send's tombstone and delete of its payment record.
     TombstoneWrite,
     /// The write of the wallet's pending changes before an owner change reads the depths they
     /// show.
@@ -101,7 +100,6 @@ impl fmt::Display for FailStopOperation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
             Self::IndexRemoval => "reservation index removal",
-            Self::IndexWrite => "reservation index write",
             Self::InputOwnersWrite => "input owners write",
             Self::OwnedLockWrite => "owned lock write",
             Self::PaymentFailedWrite => "payment failure write",

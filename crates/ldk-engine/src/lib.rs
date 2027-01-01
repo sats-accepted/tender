@@ -6669,20 +6669,20 @@ pub(crate) mod fail_stop_tests {
                 (
                     RESERVATIONS,
                     Fault::BeforeCommit,
-                    FailStopOperation::IndexWrite,
+                    FailStopOperation::ReserveWrite,
                     (None, None),
                 ),
                 (
                     RESERVATIONS,
                     Fault::AfterCommit,
-                    FailStopOperation::IndexWrite,
-                    (None, Some(1)),
+                    FailStopOperation::ReserveWrite,
+                    (Some((Some(1), PaymentStatus::Pending)), Some(1)),
                 ),
                 (
                     PAYMENTS,
                     Fault::BeforeCommit,
                     FailStopOperation::ReserveWrite,
-                    (None, Some(1)),
+                    (None, None),
                 ),
                 (
                     PAYMENTS,
@@ -7238,7 +7238,7 @@ pub(crate) mod fail_stop_tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let counted = Arc::clone(&calls);
             let handler: Box<dyn Fn(&FailStop) + Send + Sync> = Box::new(move |stop| {
-                assert_eq!(stop.operation, FailStopOperation::IndexWrite);
+                assert_eq!(stop.operation, FailStopOperation::ReserveWrite);
                 counted.fetch_add(1, Ordering::SeqCst);
             });
             let Pair {
@@ -7278,7 +7278,7 @@ pub(crate) mod fail_stop_tests {
                 (
                     RESERVATIONS,
                     KvCall::Write,
-                    FailStopOperation::IndexWrite,
+                    FailStopOperation::ReserveWrite,
                     true,
                 ),
                 (

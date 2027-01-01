@@ -688,7 +688,7 @@ pub(crate) fn check_namespace_key_validity(
 macro_rules! impl_read_write_change_set_type {
     (
 		$read_name:ident,
-		$write_name:ident,
+		$put_op_name:ident,
 		$change_set_type:ty,
 		$primary_namespace:expr,
 		$secondary_namespace:expr,
@@ -737,41 +737,20 @@ macro_rules! impl_read_write_change_set_type {
             }
         }
 
-        pub(crate) async fn $write_name<L: Deref>(
-            value: &$change_set_type,
-            kv_store: &DynStore,
-            logger: L,
-        ) -> Result<(), std::io::Error>
-        where
-            L::Target: LdkLogger,
-        {
-            let data = ChangeSetSerWrapper(value).encode();
-            KVStore::write(
-                &*kv_store,
-                $primary_namespace,
-                $secondary_namespace,
-                $key,
-                data,
-            )
-            .await
-            .map_err(|e| {
-                log_error!(
-                    logger,
-                    "Writing data to key {}/{}/{} failed due to: {}",
-                    $primary_namespace,
-                    $secondary_namespace,
-                    $key,
-                    e
-                );
-                e.into()
-            })
+        pub(crate) fn $put_op_name(value: &$change_set_type) -> crate::io::BatchOp {
+            crate::io::BatchOp::Put {
+                primary_namespace: $primary_namespace.to_string(),
+                secondary_namespace: $secondary_namespace.to_string(),
+                key: $key.to_string(),
+                buf: ChangeSetSerWrapper(value).encode(),
+            }
         }
     };
 }
 
 impl_read_write_change_set_type!(
     read_bdk_wallet_descriptor,
-    write_bdk_wallet_descriptor,
+    bdk_wallet_descriptor_put_op,
     Descriptor<DescriptorPublicKey>,
     BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE,
     BDK_WALLET_DESCRIPTOR_SECONDARY_NAMESPACE,
@@ -780,7 +759,7 @@ impl_read_write_change_set_type!(
 
 impl_read_write_change_set_type!(
     read_bdk_wallet_change_descriptor,
-    write_bdk_wallet_change_descriptor,
+    bdk_wallet_change_descriptor_put_op,
     Descriptor<DescriptorPublicKey>,
     BDK_WALLET_CHANGE_DESCRIPTOR_PRIMARY_NAMESPACE,
     BDK_WALLET_CHANGE_DESCRIPTOR_SECONDARY_NAMESPACE,
@@ -789,7 +768,7 @@ impl_read_write_change_set_type!(
 
 impl_read_write_change_set_type!(
     read_bdk_wallet_network,
-    write_bdk_wallet_network,
+    bdk_wallet_network_put_op,
     Network,
     BDK_WALLET_NETWORK_PRIMARY_NAMESPACE,
     BDK_WALLET_NETWORK_SECONDARY_NAMESPACE,
@@ -798,7 +777,7 @@ impl_read_write_change_set_type!(
 
 impl_read_write_change_set_type!(
     read_bdk_wallet_local_chain,
-    write_bdk_wallet_local_chain,
+    bdk_wallet_local_chain_put_op,
     BdkLocalChainChangeSet,
     BDK_WALLET_LOCAL_CHAIN_PRIMARY_NAMESPACE,
     BDK_WALLET_LOCAL_CHAIN_SECONDARY_NAMESPACE,
@@ -807,7 +786,7 @@ impl_read_write_change_set_type!(
 
 impl_read_write_change_set_type!(
     read_bdk_wallet_tx_graph,
-    write_bdk_wallet_tx_graph,
+    bdk_wallet_tx_graph_put_op,
     BdkTxGraphChangeSet<ConfirmationBlockTime>,
     BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE,
     BDK_WALLET_TX_GRAPH_SECONDARY_NAMESPACE,
@@ -816,7 +795,7 @@ impl_read_write_change_set_type!(
 
 impl_read_write_change_set_type!(
     read_bdk_wallet_locked_outpoints,
-    write_bdk_wallet_locked_outpoints,
+    bdk_wallet_locked_outpoints_put_op,
     BdkLockedOutpointsChangeSet,
     BDK_WALLET_LOCKED_OUTPOINTS_PRIMARY_NAMESPACE,
     BDK_WALLET_LOCKED_OUTPOINTS_SECONDARY_NAMESPACE,
@@ -825,7 +804,7 @@ impl_read_write_change_set_type!(
 
 impl_read_write_change_set_type!(
     read_bdk_wallet_indexer,
-    write_bdk_wallet_indexer,
+    bdk_wallet_indexer_put_op,
     BdkIndexerChangeSet,
     BDK_WALLET_INDEXER_PRIMARY_NAMESPACE,
     BDK_WALLET_INDEXER_SECONDARY_NAMESPACE,

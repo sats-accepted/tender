@@ -8695,12 +8695,16 @@ pub(crate) mod tests {
                 );
                 let stop = node.fail_stop().unwrap();
                 assert_eq!(stop.operation, FailStopOperation::TombstoneWrite);
-                let tombstone = if after_commit { tombstone_at(1) } else { None };
-                assert_eq!(persisted(&store), (true, tombstone.clone()));
+                let expected = if after_commit {
+                    (false, tombstone_at(1))
+                } else {
+                    (true, None)
+                };
+                assert_eq!(persisted(&store), expected);
 
                 store.reset_faults();
                 assert_eq!(node.remove_payment(&record_id()), Err(Error::FailStopped));
-                assert_eq!(persisted(&store), (true, tombstone));
+                assert_eq!(persisted(&store), expected);
                 drop(node);
 
                 let (rebuilt, _) = node_and_event_handler_with_store(store.clone());
@@ -8711,9 +8715,49 @@ pub(crate) mod tests {
 
         #[test]
         fn a_failed_record_delete_after_its_tombstone_fail_stops_the_node() {
+            // Without an existing tombstone, tombstone write + payment delete commit atomically
+            // under `TombstoneWrite`.
             for after_commit in [false, true] {
                 let store = SharedBarrierTestStore::new();
                 let (node, _) = node_and_event_handler_with_store(store.clone());
+                seed(
+                    &node,
+                    PaymentDirection::Outbound,
+                    PaymentStatus::Failed,
+                    Some(1),
+                );
+                let flag = if after_commit {
+                    &store.fail_payment_removes_after_commit
+                } else {
+                    &store.fail_payment_removes
+                };
+                flag.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    node.remove_payment(&record_id()),
+                    Err(Error::PersistenceFailed)
+                );
+                let stop = node.fail_stop().unwrap();
+                assert_eq!(stop.operation, FailStopOperation::TombstoneWrite);
+                let expected = if after_commit {
+                    (false, tombstone_at(1))
+                } else {
+                    (true, None)
+                };
+                assert_eq!(persisted(&store), expected);
+            }
+
+            // When a tombstone at >= attempt is already durable, the lone payment delete is
+            // guarded under `RecordDelete`.
+            for after_commit in [false, true] {
+                let store = SharedBarrierTestStore::new();
+                let (node, _) = node_and_event_handler_with_store(store.clone());
+                seed(
+                    &node,
+                    PaymentDirection::Outbound,
+                    PaymentStatus::Failed,
+                    Some(1),
+                );
+                node.remove_payment(&record_id()).unwrap();
                 seed(
                     &node,
                     PaymentDirection::Outbound,
@@ -8738,9 +8782,22 @@ pub(crate) mod tests {
 
         #[test]
         fn a_dropped_removal_fail_stops_the_node_as_cancelled() {
-            for delete in [false, true] {
+            for (pre_seeded_tombstone, gate_delete, expected_op) in [
+                (false, false, FailStopOperation::TombstoneWrite),
+                (false, true, FailStopOperation::TombstoneWrite),
+                (true, true, FailStopOperation::RecordDelete),
+            ] {
                 let store = SharedBarrierTestStore::new();
                 let (node, _) = node_and_event_handler_with_store(store.clone());
+                if pre_seeded_tombstone {
+                    seed(
+                        &node,
+                        PaymentDirection::Outbound,
+                        PaymentStatus::Failed,
+                        Some(0),
+                    );
+                    node.remove_payment(&record_id()).unwrap();
+                }
                 seed(
                     &node,
                     PaymentDirection::Outbound,
@@ -8749,7 +8806,7 @@ pub(crate) mod tests {
                 );
                 let entered = Arc::new(tokio::sync::Notify::new());
                 let release = Arc::new(tokio::sync::Notify::new());
-                let barrier = if delete {
+                let barrier = if gate_delete {
                     &store.payment_remove_barrier
                 } else {
                     &store.tombstone_write_barrier
@@ -8769,12 +8826,7 @@ pub(crate) mod tests {
                     }
                 });
                 let stop = node.fail_stop().unwrap();
-                let operation = if delete {
-                    FailStopOperation::RecordDelete
-                } else {
-                    FailStopOperation::TombstoneWrite
-                };
-                assert_eq!(stop.operation, operation);
+                assert_eq!(stop.operation, expected_op);
                 assert_eq!(stop.cause, FailStopCause::Cancelled);
                 assert_eq!(node.remove_payment(&record_id()), Err(Error::FailStopped));
             }
@@ -9186,7 +9238,7 @@ pub(crate) mod tests {
             let index_entry = |node: &crate::Node| {
                 let index = node.reservations.index();
                 node.runtime
-                    .block_on(index.open(record_id(), 1, &node.fail_stop))
+                    .block_on(index.insert_for_test(record_id(), 1))
                     .unwrap();
             };
 

@@ -796,30 +796,49 @@ impl SpliceWatch {
             || (tip_moved && !live.watches.is_empty());
 
         let persist_res: Result<(), io::Error> = async {
-            for watch in settled {
-                let written = KVStore::write(
-                    &*self.kv_store,
-                    SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
-                    SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE,
-                    &settled_key(&watch.spent),
-                    watch.encode(),
-                )
-                .await;
-                // After a failure it stays live with every watch not yet written, so the next update
-                // writes them.
-                written?;
-                self.state.lock().expect("lock").settle(watch);
-            }
-
-            if write_live {
-                KVStore::write(
-                    &*self.kv_store,
-                    SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
-                    SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE,
-                    SPLICE_WATCH_LIVE_KEY,
-                    live.encode(),
-                )
-                .await?;
+            let max_settled_per_batch = if write_live {
+                crate::io::MAX_BATCH_OPS - 1
+            } else {
+                crate::io::MAX_BATCH_OPS
+            };
+            let mut settled_iter = settled.into_iter().peekable();
+            let mut wrote_live = !write_live;
+            while settled_iter.peek().is_some() || !wrote_live {
+                let mut chunk_watches = Vec::new();
+                let mut ops = Vec::new();
+                while chunk_watches.len() < max_settled_per_batch {
+                    let Some(watch) = settled_iter.next() else {
+                        break;
+                    };
+                    ops.push(crate::io::BatchOp::Put {
+                        primary_namespace: SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+                        secondary_namespace: SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE.to_string(),
+                        key: settled_key(&watch.spent),
+                        buf: watch.encode(),
+                    });
+                    chunk_watches.push(watch);
+                }
+                let include_live = !wrote_live && settled_iter.peek().is_none();
+                if include_live {
+                    ops.push(crate::io::BatchOp::Put {
+                        primary_namespace: SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+                        secondary_namespace: SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE.to_string(),
+                        key: SPLICE_WATCH_LIVE_KEY.to_string(),
+                        buf: live.encode(),
+                    });
+                }
+                if !ops.is_empty() {
+                    crate::io::BatchKVStore::write_batch(&*self.kv_store, ops).await?;
+                }
+                if !chunk_watches.is_empty() {
+                    let mut state = self.state.lock().expect("lock");
+                    for watch in chunk_watches {
+                        state.settle(watch);
+                    }
+                }
+                if include_live {
+                    wrote_live = true;
+                }
             }
             writer.live_persisted = true;
             Ok(())
@@ -2432,5 +2451,73 @@ mod tests {
             node.splice_tx_status(&splice_txid),
             Some(SpliceTxStatus::Unconfirmed)
         );
+    }
+
+    #[test]
+    fn settled_and_live_commit_in_one_atomic_batch() {
+        let store = SharedBarrierTestStore::new();
+        let (node, _sink) = node_over_with_sink(store.clone());
+        let both = [spending(funding(), 1), spending(funding(), 2)];
+        node.runtime
+            .block_on(node.splice_watch.watch_async(
+                round(&both[0], 1),
+                node.channel_manager.current_best_block(),
+            ))
+            .unwrap();
+        let deferred = DeferredConfirm::new(Arc::clone(&node.splice_watch));
+        deferred.transactions_confirmed(&header(), &[(0, &both[1])], 1);
+        deferred.best_block_updated(&header(), 1);
+        node.runtime
+            .block_on(node.splice_watch.apply_confirm_ops())
+            .unwrap();
+
+        // Failing the settle batch leaves neither settled record nor updated live record persisted.
+        store.fail(
+            SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
+            KvCall::Write,
+            Fault::BeforeCommit,
+        );
+        deferred.best_block_updated(&header(), ANTI_REORG_DELAY);
+        assert!(node
+            .runtime
+            .block_on(node.splice_watch.apply_confirm_ops())
+            .is_err());
+        store.reset_faults();
+        let settled_keys = node
+            .runtime
+            .block_on(KVStore::list(
+                &store,
+                SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
+                SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE,
+            ))
+            .unwrap();
+        assert!(settled_keys.is_empty());
+        assert_eq!(
+            stored_live(&store, &node)
+                .expect("live watch stored")
+                .watches
+                .len(),
+            1
+        );
+        assert_eq!(live_watches(&node), 1);
+
+        // Retry commits settled + live together and clears live watches.
+        node.runtime
+            .block_on(node.splice_watch.apply_confirm_ops())
+            .unwrap();
+        let settled_keys = node
+            .runtime
+            .block_on(KVStore::list(
+                &store,
+                SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
+                SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE,
+            ))
+            .unwrap();
+        assert_eq!(settled_keys, vec![settled_key(&funding())]);
+        assert!(stored_live(&store, &node)
+            .expect("live watch stored")
+            .watches
+            .is_empty());
+        assert_eq!(live_watches(&node), 0);
     }
 }

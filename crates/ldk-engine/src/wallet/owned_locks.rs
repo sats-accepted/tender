@@ -308,53 +308,71 @@ impl Wallet {
         Some((excluded, rounds))
     }
 
-    /// Writes `after` and then, in one step, makes it the in-memory copy and updates the opens not
-    /// to send, before any lock moves.
-    async fn write_owners(
+    /// Commits `extra_ops` and staged wallet lock changes in one atomic batch, updating in-memory
+    /// owners and applying deferred unlocks only once the batch is acknowledged.
+    async fn persist_owners_and_locks(
         &self,
-        before: &InputOwners,
-        after: &InputOwners,
+        persister: &mut KVStoreWalletPersister,
+        extra_ops: Vec<crate::io::BatchOp>,
+        unlock_after_commit: &[OutPoint],
+        owners_update: Option<(&InputOwners, &InputOwners)>,
+        mark_settled: bool,
+        unlock_reason: &str,
     ) -> Result<(), OwnerError> {
-        let armed = self.input_owners.fail_stop.arm_on(
-            FailStopOperation::InputOwnersWrite,
-            FailStopRecord::InputOwners,
-        );
-        armed
-            .observe(self.input_owners.store.write(after).await)
-            .map_err(|e| {
-                log_error!(
-                    self.logger,
-                    "Failed to write the wallet's input owners: {}",
-                    e
-                );
-                OwnerError::FailStopped
-            })?;
-        let mut memory = self.input_owners.memory.lock().expect("lock");
-        memory.unsent.extend(before.unsent_opens_retired(after));
-        for txid in after.open_txids() {
-            memory.unsent.remove(&txid);
+        let (operation, record) = if !extra_ops.is_empty() {
+            (
+                FailStopOperation::InputOwnersWrite,
+                FailStopRecord::InputOwners,
+            )
+        } else {
+            (FailStopOperation::OwnedLockWrite, FailStopRecord::Wallet)
+        };
+        let armed = self.input_owners.fail_stop.arm_on(operation, record);
+        let persisted = persister
+            .persist_staged_with_extra_ops(extra_ops, unlock_after_commit)
+            .await
+            .map_err(lightning::io::Error::from);
+        armed.observe(persisted).map_err(|e| {
+            log_error!(
+                self.logger,
+                "Failed to persist wallet input owners and locks: {}",
+                e
+            );
+            OwnerError::FailStopped
+        })?;
+        if owners_update.is_some() || mark_settled {
+            let mut memory = self.input_owners.memory.lock().expect("lock");
+            if let Some((before, after)) = owners_update {
+                memory.unsent.extend(before.unsent_opens_retired(after));
+                for txid in after.open_txids() {
+                    memory.unsent.remove(&txid);
+                }
+                memory.owners = after.clone();
+            }
+            if mark_settled {
+                memory.settled = true;
+            }
         }
-        memory.owners = after.clone();
-        Ok(())
-    }
-
-    /// Marks that the owners were written, after a write of them.
-    async fn mark_owners_written(&self) -> Result<(), OwnerError> {
-        let armed = self.input_owners.fail_stop.arm_on(
-            FailStopOperation::InputOwnersWrite,
-            FailStopRecord::InputOwners,
-        );
-        armed
-            .observe(self.input_owners.store.write_marker().await)
-            .map_err(|e| {
-                log_error!(
-                    self.logger,
-                    "Failed to mark the wallet's input owners as written: {}",
-                    e
-                );
-                OwnerError::FailStopped
-            })?;
-        self.input_owners.memory.lock().expect("lock").settled = true;
+        if !unlock_after_commit.is_empty() {
+            let mut locked_wallet = self.inner.lock().expect("lock");
+            // Preserve any staged wallet change that landed while the batch awaited (for example a
+            // concurrent close-bump internal address reveal) before discarding the unlock delta.
+            if let Some(concurrent_staged) = locked_wallet.take_staged() {
+                persister.stage(concurrent_staged);
+            }
+            for outpoint in unlock_after_commit {
+                if locked_wallet.is_outpoint_locked(*outpoint) {
+                    log_info!(
+                        self.logger,
+                        "Unlocking wallet output {}: {}",
+                        outpoint,
+                        unlock_reason
+                    );
+                    locked_wallet.unlock_outpoint(*outpoint);
+                }
+            }
+            let _ = locked_wallet.take_staged();
+        }
         Ok(())
     }
 
@@ -418,10 +436,7 @@ impl Wallet {
             let changed = change(before.clone(), view.as_ref());
             changed.retire(&scope, view.as_ref(), &wallet_chain(&locked_wallet))
         };
-        if after != before {
-            self.write_owners(&before, &after).await?;
-        }
-        {
+        let unlock_after_commit = {
             let mut locked_wallet = self.inner.lock().expect("lock");
             let owned = after.owned();
             for outpoint in &owned {
@@ -429,23 +444,35 @@ impl Wallet {
                     locked_wallet.lock_outpoint(*outpoint);
                 }
             }
-            let released = before.owned().into_iter().chain(extra_unlock);
-            for outpoint in released.filter(|outpoint| !owned.contains(outpoint)) {
-                if locked_wallet.is_outpoint_locked(outpoint) {
-                    log_info!(
-                        self.logger,
-                        "Unlocking wallet output {}: no owner holds it",
-                        outpoint
-                    );
-                    locked_wallet.unlock_outpoint(outpoint);
-                }
-            }
             if let Some(staged) = locked_wallet.take_staged() {
                 locked_persister.stage(staged);
             }
-        }
-        self.persist_guarded(&mut locked_persister, FailStopOperation::OwnedLockWrite)
-            .await
+            let mut unlock_after_commit = Vec::new();
+            let released = before.owned().into_iter().chain(extra_unlock);
+            for outpoint in released.filter(|outpoint| !owned.contains(outpoint)) {
+                if locked_wallet.is_outpoint_locked(outpoint)
+                    && !unlock_after_commit.contains(&outpoint)
+                {
+                    unlock_after_commit.push(outpoint);
+                }
+            }
+            unlock_after_commit
+        };
+        let owners_changed = after != before;
+        let extra_ops = if owners_changed {
+            vec![self.input_owners.store.write_op(&after)]
+        } else {
+            Vec::new()
+        };
+        self.persist_owners_and_locks(
+            &mut locked_persister,
+            extra_ops,
+            &unlock_after_commit,
+            owners_changed.then_some((&before, &after)),
+            false,
+            "no owner holds it",
+        )
+        .await
     }
 
     async fn settle(
@@ -730,15 +757,27 @@ impl Wallet {
             }
             after
         };
-        if after != before {
-            self.write_owners(&before, &after).await.map_err(|_| {
+        let owners_changed = after != before;
+        let extra_ops = if owners_changed {
+            vec![self.input_owners.store.write_op(&after)]
+        } else {
+            Vec::new()
+        };
+        self.persist_owners_and_locks(
+            &mut locked_persister,
+            extra_ops,
+            &[],
+            owners_changed.then_some((&before, &after)),
+            false,
+            "no owner holds it",
+        )
+        .await
+        .map_err(|_| {
+            if owners_changed {
                 log_error!(self.logger, "Failed to record splice round {}", txid);
-                SignedRoundError::FailStopped
-            })?;
-        }
-        self.persist_guarded(&mut locked_persister, FailStopOperation::OwnedLockWrite)
-            .await
-            .map_err(|_| SignedRoundError::FailStopped)
+            }
+            SignedRoundError::FailStopped
+        })
     }
 
     /// O: records the channel open `txid` the wallet built, before LDK gets it.
@@ -874,7 +913,8 @@ impl Wallet {
             };
             plan_sweep(input, &wallet_chain(&locked_wallet))
         };
-        if !settled || plan.owners != owners {
+        let owners_changed = !settled || plan.owners != owners;
+        if owners_changed {
             if let Some(lost) = self.input_owners.rebuilt.as_ref().filter(|_| !settled) {
                 log_error!(
 					self.logger,
@@ -884,30 +924,39 @@ impl Wallet {
 					ANTI_REORG_DELAY
 				);
             }
-            self.write_owners(&owners, &plan.owners).await?;
         }
-        if !settled {
-            self.mark_owners_written().await?;
-        }
-        {
+        let unlock_after_commit = {
             let mut locked_wallet = self.inner.lock().expect("lock");
             for outpoint in &plan.lock {
-                locked_wallet.lock_outpoint(*outpoint);
-            }
-            for outpoint in &plan.unlock {
-                log_info!(
-                    self.logger,
-                    "Unlocking wallet output {}: nothing holds it",
-                    outpoint
-                );
-                locked_wallet.unlock_outpoint(*outpoint);
+                if !locked_wallet.is_outpoint_locked(*outpoint) {
+                    locked_wallet.lock_outpoint(*outpoint);
+                }
             }
             if let Some(staged) = locked_wallet.take_staged() {
                 locked_persister.stage(staged);
             }
+            plan.unlock
+                .iter()
+                .copied()
+                .filter(|outpoint| locked_wallet.is_outpoint_locked(*outpoint))
+                .collect::<Vec<_>>()
+        };
+        let mut extra_ops = Vec::new();
+        if owners_changed {
+            extra_ops.push(self.input_owners.store.write_op(&plan.owners));
         }
-        self.persist_guarded(&mut locked_persister, FailStopOperation::OwnedLockWrite)
-            .await
+        if !settled {
+            extra_ops.push(self.input_owners.store.marker_op());
+        }
+        self.persist_owners_and_locks(
+            &mut locked_persister,
+            extra_ops,
+            &unlock_after_commit,
+            owners_changed.then_some((&owners, &plan.owners)),
+            !settled,
+            "nothing holds it",
+        )
+        .await
     }
 
     /// The inputs the wallet recorded for its outbound channels' fundings, or `None` to keep every

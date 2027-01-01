@@ -129,7 +129,6 @@ pub(crate) fn validate_batch_ops(ops: &[BatchOp]) -> io::Result<()> {
 }
 
 /// Formats a bounded op-count and key summary for batch error messages and logs.
-#[cfg(feature = "storage-vss")]
 pub(crate) fn format_batch_summary<'a, I>(keys: I) -> String
 where
     I: IntoIterator<Item = (&'a str, &'a str, &'a str)>,

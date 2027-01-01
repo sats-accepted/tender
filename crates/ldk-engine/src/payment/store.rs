@@ -17,6 +17,7 @@ use lightning::ln::channelmanager::{PaymentId, RecentPaymentDetails};
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
 use lightning::offers::offer::OfferId;
+use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
 use lightning::{
     _init_and_read_len_prefixed_tlv_fields, impl_writeable_tlv_based,
@@ -26,17 +27,19 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use lightning_types::string::UntrustedString;
 
 use crate::data_store::{
-    DataStore, DataStorePage, DataStoreReadError, DataStoreUpdateResult, KeepLeastRecentlyUsed,
-    PeekRead, Removal, StorableObject, StorableObjectId, StorableObjectUpdate, UpdatableObject,
+    DataStore, DataStorePage, DataStoreReadError, DataStoreUpdateResult, DataStoreWriteGuard,
+    KeepLeastRecentlyUsed, PeekRead, StorableObject, StorableObjectId, StorableObjectUpdate,
+    UpdatableObject,
 };
 use crate::fail_stop::{FailStopCell, FailStopOperation};
-use crate::logger::{LdkLogger, Logger};
+use crate::io::BatchKVStore;
+use crate::logger::{log_error, LdkLogger, Logger};
 use crate::payment::attempt::{plan_removal, RemovalPlan};
 use crate::payment::reservation::{
     decide_reserve, listed_for, may_end, reconcile, refuse_existing, Ended, Reconcile,
     RepairTemplate, ReservationEntry, ReservationIndex, ReserveDecision, ReserveOutcome,
 };
-use crate::payment::tombstone::TombstoneStore;
+use crate::payment::tombstone::{OutboundTombstone, TombstoneStore};
 use crate::types::DynStore;
 use crate::{hex_utils, Error};
 
@@ -598,13 +601,19 @@ where
         self.0.remove(id).await
     }
 
+    pub(crate) async fn write_lock(
+        &self,
+    ) -> DataStoreWriteGuard<'_, StoredPaymentDetails, L, KeepLeastRecentlyUsed> {
+        self.0.write_lock().await
+    }
+
     #[cfg(test)]
     pub(crate) fn lock_requests(&self) -> usize {
         self.0.lock_requests()
     }
 
-    /// Reserves the template record's key for a new attempt, deciding and writing under the
-    /// mutation lock (J2): the index entry, then the Pending record (J1). `recent` is LDK's
+    /// Reserves the template record's key for a new attempt, deciding under the mutation lock (J2)
+    /// and committing the index entry and Pending record atomically (J1). `recent` is LDK's
     /// `list_recent_payments`, read under the lock for J9 when `hash` is given.
     pub(crate) async fn reserve<R: FnOnce() -> Vec<RecentPaymentDetails>>(
         &self,
@@ -616,47 +625,84 @@ where
         recent: R,
     ) -> Result<ReserveOutcome, Error> {
         let id = template.record.id;
-        let mut outcome = None;
-        let outcome_ref = &mut outcome;
-        self.0
-            .mutate_with_guarded(&id, fail_stop, id, |current| async move {
-                if let Some(refusal) = refuse_existing(current.as_ref()) {
-                    *outcome_ref = Some(ReserveOutcome::Refused(refusal));
-                    return Ok(None);
-                }
-                let removed = tombstones.get(&id).await?;
-                let listed = hash
-                    .map(|hash| listed_for(&recent(), &hash))
-                    .unwrap_or_default();
-                let decision = decide_reserve(
-                    current.as_ref(),
-                    removed.as_ref(),
-                    &listed,
-                    hash.as_ref(),
-                    template,
-                );
-                match decision {
-                    ReserveDecision::Refuse(refusal) => {
-                        *outcome_ref = Some(ReserveOutcome::Refused(refusal));
-                        Ok(None)
-                    }
-                    ReserveDecision::Repair { mut record } => {
-                        record.details.stamp();
-                        let attempt = record.attempt.unwrap_or(0);
-                        *outcome_ref = Some(ReserveOutcome::Repaired { attempt });
-                        Ok(Some((record, FailStopOperation::RepairWrite)))
-                    }
-                    ReserveDecision::Reserve { attempt } => {
-                        index.open(id, attempt, fail_stop).await?;
-                        *outcome_ref = Some(ReserveOutcome::Reserved { attempt });
-                        let record =
-                            StoredPaymentDetails::new_attempt(template.record.clone(), attempt);
-                        Ok(Some((record, FailStopOperation::ReserveWrite)))
-                    }
-                }
-            })
-            .await?;
-        Ok(outcome.expect("the reserve closure ran"))
+        let payment_guard = self.0.write_lock_counted().await;
+        fail_stop.admit()?;
+        let current = payment_guard
+            .lookup(&id)
+            .await
+            .map_err(DataStoreReadError::into_persistence_error)?;
+        if let Some(refusal) = refuse_existing(current.as_ref()) {
+            return Ok(ReserveOutcome::Refused(refusal));
+        }
+        let removed = tombstones.get(&id).await?;
+        let listed = hash
+            .map(|hash| listed_for(&recent(), &hash))
+            .unwrap_or_default();
+        let decision = decide_reserve(
+            current.as_ref(),
+            removed.as_ref(),
+            &listed,
+            hash.as_ref(),
+            template,
+        );
+        match decision {
+            ReserveDecision::Refuse(refusal) => Ok(ReserveOutcome::Refused(refusal)),
+            ReserveDecision::Repair { mut record } => {
+                record.details.stamp();
+                let attempt = record.attempt.unwrap_or(0);
+                let store_key = record.id().encode_to_hex_str();
+                let data = record.encode();
+                // Armed after `payment_guard`, so it drops first and sets fail-stop before unlock.
+                let armed = fail_stop.arm(FailStopOperation::RepairWrite, id);
+                let written = KVStore::write(
+                    payment_guard.kv_store(),
+                    payment_guard.primary_namespace(),
+                    payment_guard.secondary_namespace(),
+                    &store_key,
+                    data,
+                )
+                .await;
+                armed.observe(written).map_err(|e| {
+                    log_error!(
+                        payment_guard.logger(),
+                        "Write for key {}/{}/{} failed due to: {}",
+                        payment_guard.primary_namespace(),
+                        payment_guard.secondary_namespace(),
+                        store_key,
+                        e
+                    );
+                    payment_guard.invalidate(&id);
+                    Error::PersistenceFailed
+                })?;
+                payment_guard.commit_insert(record);
+                Ok(ReserveOutcome::Repaired { attempt })
+            }
+            ReserveDecision::Reserve { attempt } => {
+                // Lock order: `payment_store.mutation_lock` -> `index.mutation_lock`.
+                let index_guard = index.write_lock().await;
+                fail_stop.admit()?;
+                let entry = ReservationEntry { id, attempt };
+                let record = StoredPaymentDetails::new_attempt(template.record.clone(), attempt);
+                let ops = vec![index_guard.put_op(&entry), payment_guard.put_op(&record)];
+                // Armed after both lock guards, so it drops first on cancellation.
+                let armed = fail_stop.arm(FailStopOperation::ReserveWrite, id);
+                let written = BatchKVStore::write_batch(payment_guard.kv_store(), ops).await;
+                armed.observe(written).map_err(|e| {
+                    log_error!(
+                        payment_guard.logger(),
+                        "Reservation batch write for payment {} failed due to: {}",
+                        id,
+                        e
+                    );
+                    index_guard.invalidate(&id);
+                    payment_guard.invalidate(&id);
+                    Error::PersistenceFailed
+                })?;
+                index_guard.commit_insert(entry);
+                payment_guard.commit_insert(record);
+                Ok(ReserveOutcome::Reserved { attempt })
+            }
+        }
     }
 
     /// Writes Failed with `reason` over the record only while it is Pending at `attempt` (r1), and
@@ -752,28 +798,112 @@ where
         Ok(released)
     }
 
-    /// Removes the record under `id`. A finished outbound Lightning send leaves its tombstone,
-    /// written first, and the record is deleted only once that write is acknowledged (J8, J11);
-    /// one still in flight is refused with [`Error::PaymentInFlight`].
+    /// Removes the record under `id`. A finished outbound Lightning send commits its tombstone and
+    /// deletes the record atomically when the tombstone must advance (J8, J11), or deletes the
+    /// record alone when a higher or equal tombstone is already durable; one still in flight is
+    /// refused with [`Error::PaymentInFlight`].
     pub(crate) async fn remove_leaving_tombstone(
         &self,
         id: &PaymentId,
         tombstones: &TombstoneStore<L>,
         fail_stop: &FailStopCell,
     ) -> Result<(), Error> {
-        self.0
-            .remove_with(id, fail_stop, *id, |stored| async move {
-                match plan_removal(&stored) {
-                    RemovalPlan::InFlight => Err(Error::PaymentInFlight),
-                    RemovalPlan::Plain => Ok(Removal::Plain),
-                    RemovalPlan::Tombstone { attempt } => {
-                        tombstones.record(*id, attempt, fail_stop).await?;
-                        Ok(Removal::Guarded)
-                    }
-                }
-            })
+        let payment_guard = self.0.write_lock_counted().await;
+        fail_stop.admit()?;
+        let Some(current) = payment_guard
+            .lookup(id)
             .await
-            .map(|_| ())
+            .map_err(DataStoreReadError::into_persistence_error)?
+        else {
+            return Ok(());
+        };
+        match plan_removal(&current) {
+            RemovalPlan::InFlight => Err(Error::PaymentInFlight),
+            RemovalPlan::Plain => {
+                let store_key = id.encode_to_hex_str();
+                KVStore::remove(
+                    payment_guard.kv_store(),
+                    payment_guard.primary_namespace(),
+                    payment_guard.secondary_namespace(),
+                    &store_key,
+                    false,
+                )
+                .await
+                .map_err(|e| {
+                    log_error!(
+                        payment_guard.logger(),
+                        "Removing object data for key {}/{}/{} failed due to: {}",
+                        payment_guard.primary_namespace(),
+                        payment_guard.secondary_namespace(),
+                        store_key,
+                        e
+                    );
+                    Error::PersistenceFailed
+                })?;
+                payment_guard.commit_remove(id);
+                Ok(())
+            }
+            RemovalPlan::Tombstone { attempt } => {
+                // Lock order: `payment_store.mutation_lock` -> `tombstones.mutation_lock`.
+                let tombstone_guard = tombstones.write_lock().await;
+                fail_stop.admit()?;
+                let current_tombstone = tombstone_guard
+                    .lookup(id)
+                    .await
+                    .map_err(DataStoreReadError::into_persistence_error)?;
+                let updated_tombstone = match current_tombstone {
+                    Some(existing) if existing.attempt >= attempt => None,
+                    _ => Some(OutboundTombstone { id: *id, attempt }),
+                };
+                if let Some(tombstone) = updated_tombstone {
+                    let ops = vec![
+                        tombstone_guard.put_op(&tombstone),
+                        payment_guard.remove_op(id),
+                    ];
+                    let armed = fail_stop.arm(FailStopOperation::TombstoneWrite, *id);
+                    let written = BatchKVStore::write_batch(payment_guard.kv_store(), ops).await;
+                    armed.observe(written).map_err(|e| {
+                        log_error!(
+                            payment_guard.logger(),
+                            "Removing payment {} with tombstone failed due to: {}",
+                            id,
+                            e
+                        );
+                        tombstone_guard.invalidate(id);
+                        payment_guard.invalidate(id);
+                        Error::PersistenceFailed
+                    })?;
+                    tombstone_guard.commit_insert(tombstone);
+                    payment_guard.commit_remove(id);
+                    Ok(())
+                } else {
+                    let store_key = id.encode_to_hex_str();
+                    let armed = fail_stop.arm(FailStopOperation::RecordDelete, *id);
+                    let removed = KVStore::remove(
+                        payment_guard.kv_store(),
+                        payment_guard.primary_namespace(),
+                        payment_guard.secondary_namespace(),
+                        &store_key,
+                        false,
+                    )
+                    .await;
+                    armed.observe(removed).map_err(|e| {
+                        log_error!(
+                            payment_guard.logger(),
+                            "Removing object data for key {}/{}/{} failed due to: {}",
+                            payment_guard.primary_namespace(),
+                            payment_guard.secondary_namespace(),
+                            store_key,
+                            e
+                        );
+                        payment_guard.invalidate(id);
+                        Error::PersistenceFailed
+                    })?;
+                    payment_guard.commit_remove(id);
+                    Ok(())
+                }
+            }
+        }
     }
 
     #[cfg(test)]

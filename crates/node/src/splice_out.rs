@@ -34,7 +34,7 @@ use tokio::task::JoinError;
 use tokio::time::Instant;
 
 use crate::activity;
-use crate::activity_store::ActivityStore;
+use crate::activity_store::{ActivityStore, CommitExtraOpsOnly};
 use crate::channels::{ChannelState, closing};
 use crate::detached::DetachedTasks;
 use crate::kv::{KvError, KvStore, SpliceInRecordState};
@@ -43,6 +43,7 @@ use crate::onchain_sends::{
     OnchainSendState, OtherSends, PreparedState, Queued, Recorded, Request, Seen, SeenSigned,
     SendOracle, SendQuery, SendView, SettleError, SignedPhase, broadcast_prepared_best_effort,
     has_unrounded_send, is_active_candidate, public_bump_id, send_view_on_node,
+    write_onchain_send_op,
 };
 use crate::pay::Attempt;
 use crate::receive::SLOT_WAIT;
@@ -1762,12 +1763,7 @@ async fn bump_direct<N: SpliceOutNode>(
         Err(source) => return Err(BumpOnchainError::new(id, BumpOnchainReason::Lost(source))),
         Ok(Ok(DirectBumpOutcome::Prepared(prepared))) => {
             let signed = send.with_prepared(prepared);
-            kv.write_onchain_send(&held, &signed)
-                .await
-                .map_err(|source| {
-                    BumpOnchainError::new(id, BumpOnchainReason::SignedUnrecorded(source))
-                })?;
-            if let Err(source) = activity::record_onchain_send(
+            activity::record_onchain_send_with_ops(
                 &activity,
                 id,
                 &signed,
@@ -1775,11 +1771,11 @@ async fn bump_direct<N: SpliceOutNode>(
                 activity::OnchainSendWriteMode::Upsert,
                 activity::OnchainSendFinalization::Defer,
                 activity::unix_now_secs(),
+                vec![write_onchain_send_op(id, &signed)],
+                CommitExtraOpsOnly,
             )
             .await
-            {
-                log::warn!("recording activity entry for bumped direct send {id}: {source}");
-            }
+            .map_err(|err| BumpOnchainError::new(id, BumpOnchainReason::SignedUnrecorded(err)))?;
             kv.onchain_sends.clear_settled(&held, &signed);
             return Ok(finish_direct_bump_broadcast(
                 &kv, &node, &held, signed, &view, op_id, prepared,
@@ -6779,5 +6775,60 @@ pub(crate) mod tests {
                 ..
             } if *address == testnet
         ));
+    }
+
+    #[test]
+    fn failed_direct_bump_prepared_batch_leaves_onchain_payment_and_activity_unchanged() {
+        let memory = Arc::new(Memory::default());
+        let seed_kv = interleaved(&memory, usize::MAX);
+        let seed_activity = ActivityStore::new(seed_kv.clone());
+        seed_direct_confirming(&seed_kv, 0, 1, 7);
+        let before_send = read(&seed_kv, ID);
+        block_on(activity::record_onchain_send(
+            &seed_activity,
+            ID,
+            &before_send,
+            &SendView::default(),
+            activity::OnchainSendWriteMode::Upsert,
+            activity::OnchainSendFinalization::Defer,
+            10,
+        ))
+        .unwrap();
+        let activity_id = tender_core::activity::ActivityId::OnchainSend(ID);
+        let before_entry = block_on(seed_activity.read_entry(activity_id))
+            .unwrap()
+            .unwrap();
+
+        let prepared = direct_prepared(9, 50_000, 1_400, FeeRate::from_sat_per_kwu(2_500));
+        let node = FakeNode::over(Ldk::default());
+        node.set(|fake| fake.direct_bump_answer = DirectBumpAnswer::Prepared(prepared));
+
+        // Fail the prepared-bump batch when it writes ACTIVITY_SECONDARY (the second write in bump_direct).
+        let plan = crate::faults::parse(&format!("write tender/activity/os_{ID} 1 fail")).unwrap();
+        let faulty_kv = KvStore::from_store(
+            crate::faults::FaultyStore::new(
+                tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSyncWrapper(
+                    Arc::clone(&memory),
+                ),
+                plan,
+                None,
+            )
+            .unwrap(),
+        );
+        let err = bump(&faulty_kv, &node, ID, 10).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            BumpOnchainReason::SignedUnrecorded(KvError::Io { .. })
+        ));
+        assert_eq!(node.fake().direct_broadcasts, []);
+        // Neither onchain_payments/<id> (still pending_direct_bump = Some(1), no prepared txid)
+        // nor activity/os_<id> advanced.
+        let after_send = read(&seed_kv, ID);
+        assert_eq!(after_send.pending_direct_bump(), Some(1));
+        assert_eq!(after_send.latest_direct_bump_for_test(), None);
+        assert_eq!(
+            block_on(seed_activity.read_entry(activity_id)).unwrap(),
+            Some(before_entry)
+        );
     }
 }

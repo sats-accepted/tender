@@ -2,8 +2,8 @@
 //! the wallet's event loop, tracking active `tender / splice_ins` records, and reacting to
 //! discarded rounds and confirmed conflicts.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use tender_core::activity::{FINALIZATION_DEPTH, SpliceInActivityStatus};
@@ -29,7 +29,10 @@ use tokio::task::JoinError;
 
 use crate::activity;
 use crate::activity::{SpliceInFinalizePolicy, SpliceInRowUpdate};
-use crate::activity_store::{ActivityStore, ActivityStoreError};
+use crate::activity_store::{
+    ActivityStore, ActivityStoreError, CommitExtraOpsOnly, ModifyBatchError,
+    PreCommitActivityFailure,
+};
 use crate::channels::ChannelState;
 use crate::invoices::bought_open;
 use crate::kv::{
@@ -120,6 +123,83 @@ pub(crate) enum SpliceInEvent {
     Failed { reason: SpliceInFailure },
     Held { part: HeldPart },
     Started { txid: Txid },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AmbiguousSpliceIn {
+    event: SpliceInEvent,
+    txid: Option<Txid>,
+}
+
+/// Transition intents held across ambiguous splice-in removal batch failures until a retry
+/// observes the record already removed on disk.
+#[derive(Clone, Default)]
+pub(crate) struct AmbiguousSpliceIns(Arc<Mutex<HashMap<UserSpliceId, AmbiguousSpliceIn>>>);
+
+impl AmbiguousSpliceIns {
+    fn record(&self, id: UserSpliceId, entry: AmbiguousSpliceIn) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, entry);
+    }
+
+    fn clear(&self, id: UserSpliceId) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    fn take_by_id(&self, id: UserSpliceId) -> Option<SpliceInEvent> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
+            .map(|entry| entry.event)
+    }
+
+    fn take_absent_matching(
+        &self,
+        live_ids: &HashSet<UserSpliceId>,
+        mut predicate: impl FnMut(&AmbiguousSpliceIn) -> bool,
+    ) -> Vec<SpliceInEvent> {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let matched: Vec<UserSpliceId> = map
+            .iter()
+            .filter(|(id, entry)| !live_ids.contains(id) && predicate(entry))
+            .map(|(&id, _)| id)
+            .collect();
+        matched
+            .into_iter()
+            .filter_map(|id| map.remove(&id).map(|entry| entry.event))
+            .collect()
+    }
+}
+
+struct AmbiguousSpliceInGuard<'a> {
+    committed: bool,
+    entry: AmbiguousSpliceIn,
+    id: UserSpliceId,
+    store: &'a AmbiguousSpliceIns,
+}
+
+impl Drop for AmbiguousSpliceInGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.store.record(self.id, self.entry);
+        }
+    }
+}
+
+fn map_splice_batch_err(id: UserSpliceId, err: ModifyBatchError) -> SpliceInStoreError {
+    match err {
+        ModifyBatchError::Activity(source) => SpliceInStoreError::Activity {
+            source: Box::new(source),
+            user_splice_id: id,
+        },
+        ModifyBatchError::BatchWrite(source) => SpliceInStoreError::Kv(source),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -494,54 +574,6 @@ async fn remove_or_pass_over(kv: &KvStore, id: UserSpliceId) -> Result<(), KvErr
     }
 }
 
-async fn remove_splice_in_and_emit(
-    kv: &KvStore,
-    id: UserSpliceId,
-    event: SpliceInEvent,
-    out_events: &mut Vec<SpliceInEvent>,
-    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
-) -> Result<(), KvError> {
-    match remove_or_pass_over(kv, id).await {
-        Ok(()) => {
-            ambiguous_removals.retain(|(pending_id, _)| *pending_id != id);
-            if !out_events.contains(&event) {
-                out_events.push(event);
-            }
-            Ok(())
-        }
-        Err(err) => {
-            if !ambiguous_removals
-                .iter()
-                .any(|(pending_id, pending_ev)| *pending_id == id && *pending_ev == event)
-            {
-                ambiguous_removals.push((id, event));
-            }
-            Err(err)
-        }
-    }
-}
-
-async fn reconcile_ambiguous_removals(
-    kv: &KvStore,
-    out_events: &mut Vec<SpliceInEvent>,
-    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
-) -> Result<(), KvError> {
-    while let Some(&(id, event)) = ambiguous_removals.first() {
-        match read_splice_in_lookup(kv, id).await? {
-            RecordLookup::Missing => {
-                if !out_events.contains(&event) {
-                    out_events.push(event);
-                }
-                ambiguous_removals.remove(0);
-            }
-            RecordLookup::Corrupt | RecordLookup::Found(_) => {
-                ambiguous_removals.remove(0);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// A splice-in to start on `target`.
 struct Start {
     target: ChannelTarget,
@@ -646,20 +678,20 @@ async fn finish_pending_post_start(
                 RecordLookup::Found(mut live) => {
                     live.contribution = recorded.or(live.contribution);
                     let is_signed = matches!(live.state, SpliceInRecordState::Signed { .. });
-                    write_or_pass_over(kv, &live).await?;
                     if is_signed && let Some(recorded) = recorded {
-                        activity::backfill_splice_in_contribution(
+                        activity::backfill_splice_in_contribution_with_ops(
                             activity,
                             user_splice_id,
                             recorded,
                             false,
                             activity::unix_now_secs(),
+                            vec![kv::write_splice_in_op(&live)],
+                            CommitExtraOpsOnly,
                         )
                         .await
-                        .map_err(|source| SpliceInError::Activity {
-                            source: Box::new(source),
-                            user_splice_id,
-                        })?;
+                        .map_err(SpliceInError::Kv)?;
+                    } else {
+                        write_or_pass_over(kv, &live).await?;
                     }
                 }
                 RecordLookup::Missing => {
@@ -692,6 +724,7 @@ async fn finish_pending_post_start(
             ) {
                 remove_or_pass_over(kv, user_splice_id).await?;
             }
+            kv.splice_in_ambiguous.clear(user_splice_id);
             emit_event
         }
     };
@@ -1030,7 +1063,7 @@ async fn on_splice_negotiated_locked(
         snap.contribution
     };
     record.state = SpliceInRecordState::Signed { candidates };
-    activity::record_splice_in_signed(
+    activity::record_splice_in_signed_with_ops(
         activity,
         id,
         contribution.or(record.contribution),
@@ -1040,13 +1073,11 @@ async fn on_splice_negotiated_locked(
         snap.best_height,
         SpliceInRowUpdate::UpsertUnfinalized,
         activity::unix_now_secs(),
+        vec![kv::write_splice_in_op(&record)],
+        PreCommitActivityFailure::AbortBatch,
     )
     .await
-    .map_err(|source| SpliceInStoreError::Activity {
-        source: Box::new(source),
-        user_splice_id: id,
-    })?;
-    write_or_pass_over(kv, &record).await?;
+    .map_err(|err| map_splice_batch_err(id, err))?;
     out_events.push(SpliceInEvent::Started { txid });
     Ok(())
 }
@@ -1090,13 +1121,19 @@ async fn on_splice_negotiation_failed_locked(
     user_splice_id: Option<UserSpliceId>,
     reason: Option<&SpliceFailureReason>,
     out_events: &mut Vec<SpliceInEvent>,
-    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
 ) -> Result<(), SpliceInStoreError> {
     let Some(id) = user_splice_id else {
         return Ok(());
     };
-    let RecordLookup::Found(record) = read_splice_in_lookup(kv, id).await? else {
-        return Ok(());
+    let record = match read_splice_in_lookup(kv, id).await? {
+        RecordLookup::Corrupt => return Ok(()),
+        RecordLookup::Found(record) => record,
+        RecordLookup::Missing => {
+            if let Some(event) = kv.splice_in_ambiguous.take_by_id(id) {
+                out_events.push(event);
+            }
+            return Ok(());
+        }
     };
     match reason {
         Some(SpliceFailureReason::CounterpartyAborted { msg }) => {
@@ -1112,31 +1149,35 @@ async fn on_splice_negotiation_failed_locked(
         log::warn!("splice-in {id} keeps its signed candidates after a failed fee bump");
         return Ok(());
     }
+    let event = SpliceInEvent::Failed {
+        reason: SpliceInFailure::from(reason),
+    };
+    let mut guard = AmbiguousSpliceInGuard {
+        committed: false,
+        entry: AmbiguousSpliceIn { event, txid: None },
+        id,
+        store: &kv.splice_in_ambiguous,
+    };
     if record.contribution.is_some() {
-        activity::record_splice_in_failed(
+        activity::record_splice_in_failed_with_ops(
             activity,
             id,
             record.contribution,
             None,
             SpliceInActivityStatus::Failed,
             activity::unix_now_secs(),
+            vec![kv::remove_splice_in_op(id)],
+            PreCommitActivityFailure::AbortBatch,
         )
         .await
-        .map_err(|source| SpliceInStoreError::Activity {
-            source: Box::new(source),
-            user_splice_id: id,
-        })?;
+        .map_err(|err| map_splice_batch_err(id, err))?;
+    } else {
+        kv.write_batch_kv(vec![kv::remove_splice_in_op(id)]).await?;
     }
-    remove_splice_in_and_emit(
-        kv,
-        id,
-        SpliceInEvent::Failed {
-            reason: SpliceInFailure::from(reason),
-        },
-        out_events,
-        ambiguous_removals,
-    )
-    .await?;
+    guard.committed = true;
+    drop(guard);
+    kv.splice_in_ambiguous.clear(id);
+    out_events.push(event);
     Ok(())
 }
 
@@ -1148,22 +1189,13 @@ async fn on_splice_negotiation_failed_with(
 ) -> Result<Option<SpliceInEvent>, SpliceInStoreError> {
     let _guard = kv.splice_in_lock.lock().await;
     let mut events = Vec::new();
-    let mut ambiguous = Vec::new();
-    on_splice_negotiation_failed_locked(
-        kv,
-        activity,
-        user_splice_id,
-        reason,
-        &mut events,
-        &mut ambiguous,
-    )
-    .await?;
+    on_splice_negotiation_failed_locked(kv, activity, user_splice_id, reason, &mut events).await?;
     Ok(events.pop())
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "tracks discarded splice record state, confirmed events, and ambiguous removals under one lock"
+    clippy::too_many_lines,
+    reason = "handles discard lookup, ambiguous recovery, candidate replacement, and terminal removal batching"
 )]
 async fn on_splice_discarded_locked(
     kv: &KvStore,
@@ -1173,25 +1205,39 @@ async fn on_splice_discarded_locked(
     reason: SpliceDiscardReason,
     read_views: impl FnOnce(&[SpliceInRecord]) -> SignedViews,
     out_events: &mut Vec<SpliceInEvent>,
-    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
 ) -> Result<(), SpliceInStoreError> {
     let records = match (user_splice_id, txid) {
         (Some(id), _) => match read_splice_in_lookup(kv, id).await? {
+            RecordLookup::Corrupt => Vec::new(),
             RecordLookup::Found(record) => vec![record],
-            RecordLookup::Corrupt | RecordLookup::Missing => Vec::new(),
-        },
-        (None, Some(target)) => kv
-            .list_splice_ins()
-            .await?
-            .records
-            .into_iter()
-            .filter(|record| match &record.state {
-                SpliceInRecordState::Negotiating => false,
-                SpliceInRecordState::Signed { candidates } => {
-                    candidates.iter().any(|c| c.txid == target)
+            RecordLookup::Missing => {
+                if let Some(event) = kv.splice_in_ambiguous.take_by_id(id) {
+                    out_events.push(event);
                 }
-            })
-            .collect(),
+                Vec::new()
+            }
+        },
+        (None, Some(target)) => {
+            let all_records = kv.list_splice_ins().await?.records;
+            let live_ids: HashSet<UserSpliceId> =
+                all_records.iter().map(|r| r.user_splice_id).collect();
+            out_events.extend(
+                kv.splice_in_ambiguous
+                    .take_absent_matching(&live_ids, |entry| {
+                        entry.txid == Some(target)
+                            && matches!(entry.event, SpliceInEvent::Failed { .. })
+                    }),
+            );
+            all_records
+                .into_iter()
+                .filter(|record| match &record.state {
+                    SpliceInRecordState::Negotiating => false,
+                    SpliceInRecordState::Signed { candidates } => {
+                        candidates.iter().any(|c| c.txid == target)
+                    }
+                })
+                .collect()
+        }
         (None, None) => Vec::new(),
     };
     if records.is_empty() {
@@ -1202,10 +1248,6 @@ async fn on_splice_discarded_locked(
     let now_secs = activity::unix_now_secs();
     for mut record in records {
         let id = record.user_splice_id;
-        let failed = |source| SpliceInStoreError::Activity {
-            source: Box::new(source),
-            user_splice_id: id,
-        };
         let (contribution, discarded) = match &mut record.state {
             SpliceInRecordState::Negotiating if user_splice_id.is_some() => {
                 (record.contribution, txid)
@@ -1223,9 +1265,7 @@ async fn on_splice_discarded_locked(
                 if let Some(reported) = reported_candidate(candidates, |txid| seen.of(txid).status)
                 {
                     let view = seen.of(reported.txid);
-                    // The row first: replaying after a crash in between removes the same
-                    // candidate again.
-                    activity::record_splice_in_signed(
+                    activity::record_splice_in_signed_with_ops(
                         activity,
                         id,
                         reported.contribution.or(record.contribution),
@@ -1235,10 +1275,11 @@ async fn on_splice_discarded_locked(
                         best_height,
                         SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::Never),
                         now_secs,
+                        vec![kv::write_splice_in_op(&record)],
+                        PreCommitActivityFailure::AbortBatch,
                     )
                     .await
-                    .map_err(failed)?;
-                    write_or_pass_over(kv, &record).await?;
+                    .map_err(|err| map_splice_batch_err(id, err))?;
                     continue;
                 }
                 (
@@ -1247,26 +1288,34 @@ async fn on_splice_discarded_locked(
                 )
             }
         };
-        activity::record_splice_in_failed(
+        let event = SpliceInEvent::Failed {
+            reason: SpliceInFailure::from(reason),
+        };
+        let mut guard = AmbiguousSpliceInGuard {
+            committed: false,
+            entry: AmbiguousSpliceIn {
+                event,
+                txid: discarded,
+            },
+            id,
+            store: &kv.splice_in_ambiguous,
+        };
+        activity::record_splice_in_failed_with_ops(
             activity,
             id,
             contribution,
             discarded,
             activity::splice_discard_status(reason),
             now_secs,
+            vec![kv::remove_splice_in_op(id)],
+            PreCommitActivityFailure::AbortBatch,
         )
         .await
-        .map_err(failed)?;
-        remove_splice_in_and_emit(
-            kv,
-            id,
-            SpliceInEvent::Failed {
-                reason: SpliceInFailure::from(reason),
-            },
-            out_events,
-            ambiguous_removals,
-        )
-        .await?;
+        .map_err(|err| map_splice_batch_err(id, err))?;
+        guard.committed = true;
+        drop(guard);
+        kv.splice_in_ambiguous.clear(id);
+        out_events.push(event);
     }
     Ok(())
 }
@@ -1282,7 +1331,6 @@ async fn on_splice_discarded_with(
 ) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
     let _guard = kv.splice_in_lock.lock().await;
     let mut events = Vec::new();
-    let mut ambiguous = Vec::new();
     on_splice_discarded_locked(
         kv,
         activity,
@@ -1302,7 +1350,6 @@ async fn on_splice_discarded_with(
             SignedViews { best_height, views }
         },
         &mut events,
-        &mut ambiguous,
     )
     .await?;
     Ok(events)
@@ -1314,12 +1361,19 @@ async fn on_channel_ready_locked(
     funding_txid: Option<Txid>,
     read_tx: impl FnOnce(Txid) -> (Option<OnchainTxStatus>, Option<WalletTxDelta>, u32),
     out_events: &mut Vec<SpliceInEvent>,
-    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
 ) -> Result<(), SpliceInStoreError> {
     let Some(funding_txid) = funding_txid else {
         return Ok(());
     };
     let records = kv.list_splice_ins().await?.records;
+    let live_ids: HashSet<UserSpliceId> = records.iter().map(|r| r.user_splice_id).collect();
+    out_events.extend(
+        kv.splice_in_ambiguous
+            .take_absent_matching(&live_ids, |entry| {
+                entry.txid == Some(funding_txid)
+                    && matches!(entry.event, SpliceInEvent::Confirmed { .. })
+            }),
+    );
     if records.is_empty() {
         return Ok(());
     }
@@ -1330,9 +1384,20 @@ async fn on_channel_ready_locked(
             continue;
         };
         if let Some(locked) = candidates.iter().find(|c| c.txid == funding_txid) {
-            activity::record_splice_in_signed(
+            let id = record.user_splice_id;
+            let event = SpliceInEvent::Confirmed { txid: funding_txid };
+            let mut guard = AmbiguousSpliceInGuard {
+                committed: false,
+                entry: AmbiguousSpliceIn {
+                    event,
+                    txid: Some(funding_txid),
+                },
+                id,
+                store: &kv.splice_in_ambiguous,
+            };
+            activity::record_splice_in_signed_with_ops(
                 activity,
-                record.user_splice_id,
+                id,
                 locked.contribution.or(record.contribution),
                 funding_txid,
                 tx_status.clone(),
@@ -1340,20 +1405,15 @@ async fn on_channel_ready_locked(
                 best_height,
                 SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::AllowAll),
                 now_secs,
+                vec![kv::remove_splice_in_op(id)],
+                PreCommitActivityFailure::AbortBatch,
             )
             .await
-            .map_err(|source| SpliceInStoreError::Activity {
-                source: Box::new(source),
-                user_splice_id: record.user_splice_id,
-            })?;
-            remove_splice_in_and_emit(
-                kv,
-                record.user_splice_id,
-                SpliceInEvent::Confirmed { txid: funding_txid },
-                out_events,
-                ambiguous_removals,
-            )
-            .await?;
+            .map_err(|err| map_splice_batch_err(id, err))?;
+            guard.committed = true;
+            drop(guard);
+            kv.splice_in_ambiguous.clear(id);
+            out_events.push(event);
         }
     }
     Ok(())
@@ -1369,14 +1429,12 @@ async fn on_channel_ready_with(
 ) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
     let _guard = kv.splice_in_lock.lock().await;
     let mut events = Vec::new();
-    let mut ambiguous = Vec::new();
     on_channel_ready_locked(
         kv,
         activity,
         funding_txid,
         |_| (tx_status, tx_delta, best_height),
         &mut events,
-        &mut ambiguous,
     )
     .await?;
     Ok(events)
@@ -1423,6 +1481,10 @@ impl SignedViews {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "classifies signed candidates and batches terminal removal or status updates with ambiguous guards"
+)]
 async fn reconcile_signed_records_into(
     kv: &KvStore,
     activity: &ActivityStore,
@@ -1430,7 +1492,6 @@ async fn reconcile_signed_records_into(
     best_height: u32,
     mut classify: impl FnMut(Txid) -> SignedTxView,
     out_events: &mut Vec<SpliceInEvent>,
-    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
 ) -> Result<(), SpliceInStoreError> {
     let now_secs = activity::unix_now_secs();
     for record in records {
@@ -1438,10 +1499,6 @@ async fn reconcile_signed_records_into(
             continue;
         };
         let id = record.user_splice_id;
-        let failed = |source| SpliceInStoreError::Activity {
-            source: Box::new(source),
-            user_splice_id: id,
-        };
         let views: Vec<(Txid, SignedTxView)> = candidates
             .iter()
             .map(|candidate| (candidate.txid, classify(candidate.txid)))
@@ -1461,26 +1518,34 @@ async fn reconcile_signed_records_into(
         if let Some(last) = candidates.last()
             && all_conflicted
         {
-            activity::record_splice_in_failed(
+            let event = SpliceInEvent::Failed {
+                reason: SpliceInFailure::Conflicted,
+            };
+            let mut guard = AmbiguousSpliceInGuard {
+                committed: false,
+                entry: AmbiguousSpliceIn {
+                    event,
+                    txid: Some(last.txid),
+                },
+                id,
+                store: &kv.splice_in_ambiguous,
+            };
+            activity::record_splice_in_failed_with_ops(
                 activity,
                 id,
                 last.contribution.or(record.contribution),
                 Some(last.txid),
                 SpliceInActivityStatus::Conflicted,
                 now_secs,
+                vec![kv::remove_splice_in_op(id)],
+                PreCommitActivityFailure::AbortBatch,
             )
             .await
-            .map_err(failed)?;
-            remove_splice_in_and_emit(
-                kv,
-                id,
-                SpliceInEvent::Failed {
-                    reason: SpliceInFailure::Conflicted,
-                },
-                out_events,
-                ambiguous_removals,
-            )
-            .await?;
+            .map_err(|err| map_splice_batch_err(id, err))?;
+            guard.committed = true;
+            drop(guard);
+            kv.splice_in_ambiguous.clear(id);
+            out_events.push(event);
             continue;
         }
         let Some(reported) =
@@ -1496,30 +1561,54 @@ async fn reconcile_signed_records_into(
         } else {
             SpliceInFinalizePolicy::ConfirmedOnly
         });
-        activity::record_splice_in_signed(
-            activity,
-            id,
-            reported.contribution.or(record.contribution),
-            reported.txid,
-            view.status,
-            view.delta,
-            best_height,
-            update,
-            now_secs,
-        )
-        .await
-        .map_err(failed)?;
         if locked.is_some() {
-            remove_splice_in_and_emit(
-                kv,
-                id,
-                SpliceInEvent::Confirmed {
-                    txid: reported.txid,
+            let event = SpliceInEvent::Confirmed {
+                txid: reported.txid,
+            };
+            let mut guard = AmbiguousSpliceInGuard {
+                committed: false,
+                entry: AmbiguousSpliceIn {
+                    event,
+                    txid: Some(reported.txid),
                 },
-                out_events,
-                ambiguous_removals,
+                id,
+                store: &kv.splice_in_ambiguous,
+            };
+            activity::record_splice_in_signed_with_ops(
+                activity,
+                id,
+                reported.contribution.or(record.contribution),
+                reported.txid,
+                view.status,
+                view.delta,
+                best_height,
+                update,
+                now_secs,
+                vec![kv::remove_splice_in_op(id)],
+                PreCommitActivityFailure::AbortBatch,
             )
-            .await?;
+            .await
+            .map_err(|err| map_splice_batch_err(id, err))?;
+            guard.committed = true;
+            drop(guard);
+            kv.splice_in_ambiguous.clear(id);
+            out_events.push(event);
+        } else {
+            activity::record_splice_in_signed_with_ops(
+                activity,
+                id,
+                reported.contribution.or(record.contribution),
+                reported.txid,
+                view.status,
+                view.delta,
+                best_height,
+                update,
+                now_secs,
+                Vec::new(),
+                PreCommitActivityFailure::AbortBatch,
+            )
+            .await
+            .map_err(|err| map_splice_batch_err(id, err))?;
         }
     }
     Ok(())
@@ -1533,18 +1622,10 @@ async fn reconcile_signed_records(
     best_height: u32,
     classify: impl FnMut(Txid) -> SignedTxView,
 ) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
+    let _guard = kv.splice_in_lock.lock().await;
     let mut events = Vec::new();
-    let mut ambiguous = Vec::new();
-    reconcile_signed_records_into(
-        kv,
-        activity,
-        records,
-        best_height,
-        classify,
-        &mut events,
-        &mut ambiguous,
-    )
-    .await?;
+    reconcile_signed_records_into(kv, activity, records, best_height, classify, &mut events)
+        .await?;
     Ok(events)
 }
 
@@ -1623,21 +1704,31 @@ fn signed_views_sync(node: &Node, records: &[SpliceInRecord], lsp: PublicKey) ->
     SignedViews { best_height, views }
 }
 
-async fn reconcile_signed_into(
-    node: &Node,
+async fn reconcile_signed_with_views_into(
     kv: &KvStore,
     activity: &ActivityStore,
-    lsp: PublicKey,
+    read_views: impl FnOnce(&[SpliceInRecord]) -> SignedViews,
     out_events: &mut Vec<SpliceInEvent>,
-    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
-) -> Result<(), SpliceInError> {
+) -> Result<(), SpliceInStoreError> {
     let _guard = kv.splice_in_lock.lock().await;
     let records = kv.list_splice_ins().await?.records;
+    let live_ids: HashSet<UserSpliceId> = records.iter().map(|r| r.user_splice_id).collect();
+    out_events.extend(
+        kv.splice_in_ambiguous
+            .take_absent_matching(&live_ids, |entry| {
+                matches!(
+                    entry.event,
+                    SpliceInEvent::Confirmed { .. }
+                        | SpliceInEvent::Failed {
+                            reason: SpliceInFailure::Conflicted,
+                        }
+                )
+            }),
+    );
     if records.is_empty() {
         return Ok(());
     }
-    // Brief sync mutex reads on `Node` (no `spawn_blocking`) keep `splice_in_lock` non-blocking.
-    let seen = signed_views_sync(node, &records, lsp);
+    let seen = read_views(&records);
     reconcile_signed_records_into(
         kv,
         activity,
@@ -1645,7 +1736,23 @@ async fn reconcile_signed_into(
         seen.best_height,
         |txid| seen.of(txid),
         out_events,
-        ambiguous_removals,
+    )
+    .await
+}
+
+async fn reconcile_signed_into(
+    node: &Node,
+    kv: &KvStore,
+    activity: &ActivityStore,
+    lsp: PublicKey,
+    out_events: &mut Vec<SpliceInEvent>,
+) -> Result<(), SpliceInError> {
+    // Brief sync mutex reads on `Node` (no `spawn_blocking`) keep `splice_in_lock` non-blocking.
+    reconcile_signed_with_views_into(
+        kv,
+        activity,
+        |records| signed_views_sync(node, records, lsp),
+        out_events,
     )
     .await?;
     Ok(())
@@ -1657,6 +1764,7 @@ async fn reconcile_orphaned_negotiating_with(
     channels: &[ChannelDetails],
     is_splice_request_pending: impl Fn(UserSpliceId) -> bool,
 ) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
+    let _guard = kv.splice_in_lock.lock().await;
     let live_ids: HashSet<UserSpliceId> = channels
         .iter()
         .filter_map(|channel| channel.splice_details.as_ref())
@@ -1670,28 +1778,29 @@ async fn reconcile_orphaned_negotiating_with(
         if !matches!(record.state, SpliceInRecordState::Negotiating) {
             continue;
         }
-        let pending_in_ldk = live_ids.contains(&record.user_splice_id)
-            || is_splice_request_pending(record.user_splice_id);
+        let id = record.user_splice_id;
+        let pending_in_ldk = live_ids.contains(&id) || is_splice_request_pending(id);
         if !pending_in_ldk {
+            let event = SpliceInEvent::Failed {
+                reason: SpliceInFailure::Interrupted,
+            };
             if record.contribution.is_some() {
-                activity::record_splice_in_failed(
+                activity::record_splice_in_failed_with_ops(
                     activity,
-                    record.user_splice_id,
+                    id,
                     record.contribution,
                     None,
                     SpliceInActivityStatus::Failed,
                     activity::unix_now_secs(),
+                    vec![kv::remove_splice_in_op(id)],
+                    PreCommitActivityFailure::AbortBatch,
                 )
                 .await
-                .map_err(|source| SpliceInStoreError::Activity {
-                    source: Box::new(source),
-                    user_splice_id: record.user_splice_id,
-                })?;
+                .map_err(|err| map_splice_batch_err(id, err))?;
+            } else {
+                kv.write_batch_kv(vec![kv::remove_splice_in_op(id)]).await?;
             }
-            remove_or_pass_over(kv, record.user_splice_id).await?;
-            events.push(SpliceInEvent::Failed {
-                reason: SpliceInFailure::Interrupted,
-            });
+            events.push(event);
         }
     }
     Ok(events)
@@ -1731,11 +1840,10 @@ pub(crate) async fn handle_event_phase1(
     lsp: PublicKey,
     event: &Event,
     out_events: &mut Vec<SpliceInEvent>,
-    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
 ) -> Result<(), SpliceInError> {
     match event {
         Event::ChannelClosed { .. } | Event::OnchainWalletSynced { .. } => {
-            reconcile_signed_into(node, kv, activity, lsp, out_events, ambiguous_removals).await?;
+            reconcile_signed_into(node, kv, activity, lsp, out_events).await?;
         }
         Event::ChannelReady { funding_txo, .. } => {
             let _guard = kv.splice_in_lock.lock().await;
@@ -1753,7 +1861,6 @@ pub(crate) async fn handle_event_phase1(
                     )
                 },
                 out_events,
-                ambiguous_removals,
             )
             .await?;
         }
@@ -1772,7 +1879,6 @@ pub(crate) async fn handle_event_phase1(
                 *reason,
                 |records| signed_views_sync(node, records, lsp),
                 out_events,
-                ambiguous_removals,
             )
             .await?;
         }
@@ -1814,15 +1920,10 @@ pub(crate) async fn handle_event_phase1(
                 *user_splice_id,
                 reason.as_ref(),
                 out_events,
-                ambiguous_removals,
             )
             .await?;
         }
         _ => {}
-    }
-    if !ambiguous_removals.is_empty() {
-        let _guard = kv.splice_in_lock.lock().await;
-        reconcile_ambiguous_removals(kv, out_events, ambiguous_removals).await?;
     }
     Ok(())
 }
@@ -4384,7 +4485,6 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                     let mut ready_events = Vec::new();
-                    let mut ready_ambiguous = Vec::new();
                     {
                         let _guard = kv_race.splice_in_lock.lock().await;
                         on_channel_ready_locked(
@@ -4406,7 +4506,6 @@ pub(crate) mod tests {
                                 )
                             },
                             &mut ready_events,
-                            &mut ready_ambiguous,
                         )
                         .await
                         .unwrap();
@@ -4453,7 +4552,6 @@ pub(crate) mod tests {
 
             // Unmatched txid-only discard must skip node view queries completely.
             let mut unmatched_events = Vec::new();
-            let mut unmatched_ambiguous = Vec::new();
             let mut queried = false;
             {
                 let _guard = kv.splice_in_lock.lock().await;
@@ -4468,7 +4566,6 @@ pub(crate) mod tests {
                         SignedViews::default()
                     },
                     &mut unmatched_events,
-                    &mut unmatched_ambiguous,
                 )
                 .await
                 .unwrap();
@@ -4716,6 +4813,828 @@ pub(crate) mod tests {
                 })
             );
             assert!(pending.is_none());
+        });
+    }
+
+    #[test]
+    fn fault_fail_on_splice_in_batch_leaves_record_intact_and_retries_cleanly() {
+        let uid = UserSpliceId(801);
+        let plan = crate::faults::parse(&format!("write tender/activity/si_{:032x} 2 fail", uid.0))
+            .unwrap();
+        let kv = KvStore::from_store(
+            crate::faults::FaultyStore::new(
+                PaginatedKVStoreSyncWrapper(Arc::new(crate::kv::Memory::default())),
+                plan,
+                None,
+            )
+            .unwrap(),
+        );
+        let activity = ActivityStore::new(kv.clone());
+        let record = SpliceInRecord {
+            user_splice_id: uid,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: Some(RecordedContribution {
+                added: Sat(49_500),
+                fee: Sat(500),
+            }),
+            state: SpliceInRecordState::Signed {
+                candidates: vec![SpliceInCandidate {
+                    txid: txid(0x81),
+                    contribution: None,
+                }],
+            },
+        };
+        block_on(async {
+            kv.write_splice_in(&record).await.unwrap();
+            activity::record_splice_in_signed(
+                &activity,
+                uid,
+                record.contribution,
+                txid(0x81),
+                Some(OnchainTxStatus::Unconfirmed),
+                None,
+                100,
+                SpliceInRowUpdate::UpsertUnfinalized,
+                10,
+            )
+            .await
+            .unwrap();
+
+            // Fault::Fail on the atomic batch leaves splice_ins/<id> intact for replay.
+            let err = on_channel_ready_with(
+                &kv,
+                &activity,
+                Some(txid(0x81)),
+                Some(OnchainTxStatus::Confirmed {
+                    block_hash: BlockHash::all_zeros(),
+                    confirmations: 7,
+                    height: 100,
+                }),
+                None,
+                106,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, SpliceInStoreError::Kv(KvError::Io { .. })));
+            assert_eq!(kv.read_splice_in(uid).await.unwrap(), Some(record));
+
+            // Retry commits cleanly and emits Confirmed once.
+            let events = on_channel_ready_with(
+                &kv,
+                &activity,
+                Some(txid(0x81)),
+                Some(OnchainTxStatus::Confirmed {
+                    block_hash: BlockHash::all_zeros(),
+                    confirmations: 7,
+                    height: 100,
+                }),
+                None,
+                106,
+            )
+            .await
+            .unwrap();
+            assert_eq!(events, vec![SpliceInEvent::Confirmed { txid: txid(0x81) }]);
+            assert_eq!(kv.read_splice_in(uid).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies FailAfter preserves both ChannelReady Confirmed and SpliceDiscarded Failed on retry"
+    )]
+    fn fault_fail_after_preserves_confirmed_and_failed_events_on_retry() {
+        // Part A: ChannelReady removal hits FailAfter -> record removed on disk, Err returned,
+        // out_events empty, and retry emits Confirmed once.
+        let uid_ready = UserSpliceId(802);
+        let plan_a = crate::faults::parse(&format!(
+            "remove tender/splice_ins/{:032x} 1 fail-after",
+            uid_ready.0
+        ))
+        .unwrap();
+        let kv_a = KvStore::from_store(
+            crate::faults::FaultyStore::new(
+                PaginatedKVStoreSyncWrapper(Arc::new(crate::kv::Memory::default())),
+                plan_a,
+                None,
+            )
+            .unwrap(),
+        );
+        let activity_a = ActivityStore::new(kv_a.clone());
+        let record_a = SpliceInRecord {
+            user_splice_id: uid_ready,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: Some(RecordedContribution {
+                added: Sat(49_500),
+                fee: Sat(500),
+            }),
+            state: SpliceInRecordState::Signed {
+                candidates: vec![SpliceInCandidate {
+                    txid: txid(0x82),
+                    contribution: None,
+                }],
+            },
+        };
+        block_on(async {
+            kv_a.write_splice_in(&record_a).await.unwrap();
+            activity::record_splice_in_signed(
+                &activity_a,
+                uid_ready,
+                record_a.contribution,
+                txid(0x82),
+                Some(OnchainTxStatus::Unconfirmed),
+                None,
+                100,
+                SpliceInRowUpdate::UpsertUnfinalized,
+                10,
+            )
+            .await
+            .unwrap();
+
+            let mut out_events = Vec::new();
+            {
+                let _guard = kv_a.splice_in_lock.lock().await;
+                let err = on_channel_ready_locked(
+                    &kv_a,
+                    &activity_a,
+                    Some(txid(0x82)),
+                    |_| {
+                        (
+                            Some(OnchainTxStatus::Confirmed {
+                                block_hash: BlockHash::all_zeros(),
+                                confirmations: 7,
+                                height: 100,
+                            }),
+                            None,
+                            106,
+                        )
+                    },
+                    &mut out_events,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(err, SpliceInStoreError::Kv(KvError::Io { .. })));
+            }
+            assert_eq!(out_events, []);
+            assert_eq!(kv_a.read_splice_in(uid_ready).await.unwrap(), None);
+
+            // Retry observes record already removed on disk and emits Confirmed once.
+            let retry_events = on_channel_ready_with(
+                &kv_a,
+                &activity_a,
+                Some(txid(0x82)),
+                Some(OnchainTxStatus::Confirmed {
+                    block_hash: BlockHash::all_zeros(),
+                    confirmations: 7,
+                    height: 100,
+                }),
+                None,
+                106,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                retry_events,
+                vec![SpliceInEvent::Confirmed { txid: txid(0x82) }]
+            );
+            // Subsequent call emits nothing.
+            let second_events =
+                on_channel_ready_with(&kv_a, &activity_a, Some(txid(0x82)), None, None, 106)
+                    .await
+                    .unwrap();
+            assert_eq!(second_events, []);
+        });
+
+        // Part B: SpliceDiscarded removal hits FailAfter -> record removed on disk, Err returned,
+        // out_events empty, and retry emits Failed once.
+        let uid_disc = UserSpliceId(803);
+        let plan_b = crate::faults::parse(&format!(
+            "remove tender/splice_ins/{:032x} 1 fail-after",
+            uid_disc.0
+        ))
+        .unwrap();
+        let kv_b = KvStore::from_store(
+            crate::faults::FaultyStore::new(
+                PaginatedKVStoreSyncWrapper(Arc::new(crate::kv::Memory::default())),
+                plan_b,
+                None,
+            )
+            .unwrap(),
+        );
+        let activity_b = ActivityStore::new(kv_b.clone());
+        let record_b = SpliceInRecord {
+            user_splice_id: uid_disc,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: Some(RecordedContribution {
+                added: Sat(49_500),
+                fee: Sat(500),
+            }),
+            state: SpliceInRecordState::Signed {
+                candidates: vec![SpliceInCandidate {
+                    txid: txid(0x83),
+                    contribution: None,
+                }],
+            },
+        };
+        block_on(async {
+            kv_b.write_splice_in(&record_b).await.unwrap();
+            let mut out_events = Vec::new();
+            {
+                let _guard = kv_b.splice_in_lock.lock().await;
+                let err = on_splice_discarded_locked(
+                    &kv_b,
+                    &activity_b,
+                    Some(uid_disc),
+                    Some(txid(0x83)),
+                    SpliceDiscardReason::Abandoned,
+                    |_| SignedViews::default(),
+                    &mut out_events,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(err, SpliceInStoreError::Kv(KvError::Io { .. })));
+            }
+            assert_eq!(out_events, []);
+            assert_eq!(kv_b.read_splice_in(uid_disc).await.unwrap(), None);
+
+            let retry_events = on_splice_discarded_with(
+                &kv_b,
+                &activity_b,
+                Some(uid_disc),
+                Some(txid(0x83)),
+                SpliceDiscardReason::Abandoned,
+                100,
+                |_| SignedTxView::unseen(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                retry_events,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Abandoned,
+                }]
+            );
+        });
+    }
+
+    #[test]
+    fn fault_fail_after_preserves_txid_only_discard_failed_event_on_retry() {
+        let uid = UserSpliceId(804);
+        let plan = crate::faults::parse(&format!(
+            "remove tender/splice_ins/{:032x} 1 fail-after",
+            uid.0
+        ))
+        .unwrap();
+        let kv = KvStore::from_store(
+            crate::faults::FaultyStore::new(
+                PaginatedKVStoreSyncWrapper(Arc::new(crate::kv::Memory::default())),
+                plan,
+                None,
+            )
+            .unwrap(),
+        );
+        let activity = ActivityStore::new(kv.clone());
+        let record = SpliceInRecord {
+            user_splice_id: uid,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: Some(RecordedContribution {
+                added: Sat(49_500),
+                fee: Sat(500),
+            }),
+            state: SpliceInRecordState::Signed {
+                candidates: vec![SpliceInCandidate {
+                    txid: txid(0x84),
+                    contribution: None,
+                }],
+            },
+        };
+        block_on(async {
+            kv.write_splice_in(&record).await.unwrap();
+            let mut out_events = Vec::new();
+            {
+                let _guard = kv.splice_in_lock.lock().await;
+                let err = on_splice_discarded_locked(
+                    &kv,
+                    &activity,
+                    None,
+                    Some(txid(0x84)),
+                    SpliceDiscardReason::Abandoned,
+                    |_| SignedViews::default(),
+                    &mut out_events,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(err, SpliceInStoreError::Kv(KvError::Io { .. })));
+            }
+            assert_eq!(out_events, []);
+            assert_eq!(kv.read_splice_in(uid).await.unwrap(), None);
+
+            let retry_events = on_splice_discarded_with(
+                &kv,
+                &activity,
+                None,
+                Some(txid(0x84)),
+                SpliceDiscardReason::Abandoned,
+                100,
+                |_| SignedTxView::unseen(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                retry_events,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Abandoned,
+                }]
+            );
+
+            let second_events = on_splice_discarded_with(
+                &kv,
+                &activity,
+                None,
+                Some(txid(0x84)),
+                SpliceDiscardReason::Abandoned,
+                100,
+                |_| SignedTxView::unseen(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(second_events, []);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies reconcile_signed FailAfter recovery for both Confirmed and Conflicted"
+    )]
+    fn fault_fail_after_preserves_reconcile_signed_confirmed_and_conflicted_events_on_retry() {
+        // Part A: Confirmed (Locked) removal hits FailAfter -> retry emits Confirmed once.
+        let uid_locked = UserSpliceId(805);
+        let plan_a = crate::faults::parse(&format!(
+            "remove tender/splice_ins/{:032x} 1 fail-after",
+            uid_locked.0
+        ))
+        .unwrap();
+        let kv_a = KvStore::from_store(
+            crate::faults::FaultyStore::new(
+                PaginatedKVStoreSyncWrapper(Arc::new(crate::kv::Memory::default())),
+                plan_a,
+                None,
+            )
+            .unwrap(),
+        );
+        let activity_a = ActivityStore::new(kv_a.clone());
+        let record_a = SpliceInRecord {
+            user_splice_id: uid_locked,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: Some(RecordedContribution {
+                added: Sat(49_500),
+                fee: Sat(500),
+            }),
+            state: SpliceInRecordState::Signed {
+                candidates: vec![SpliceInCandidate {
+                    txid: txid(0x85),
+                    contribution: None,
+                }],
+            },
+        };
+        block_on(async {
+            kv_a.write_splice_in(&record_a).await.unwrap();
+            activity::record_splice_in_signed(
+                &activity_a,
+                uid_locked,
+                record_a.contribution,
+                txid(0x85),
+                Some(OnchainTxStatus::Unconfirmed),
+                None,
+                100,
+                SpliceInRowUpdate::UpsertUnfinalized,
+                10,
+            )
+            .await
+            .unwrap();
+
+            let mut out_events = Vec::new();
+            let err = reconcile_signed_with_views_into(
+                &kv_a,
+                &activity_a,
+                |_| SignedViews {
+                    best_height: 106,
+                    views: vec![(
+                        txid(0x85),
+                        SignedTxView {
+                            delta: None,
+                            outcome: SignedOutcome::Locked,
+                            status: Some(OnchainTxStatus::Confirmed {
+                                block_hash: BlockHash::all_zeros(),
+                                confirmations: 7,
+                                height: 100,
+                            }),
+                        },
+                    )],
+                },
+                &mut out_events,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, SpliceInStoreError::Kv(KvError::Io { .. })));
+            assert_eq!(out_events, []);
+            assert_eq!(kv_a.read_splice_in(uid_locked).await.unwrap(), None);
+
+            let mut retry_events = Vec::new();
+            reconcile_signed_with_views_into(
+                &kv_a,
+                &activity_a,
+                |_| SignedViews::default(),
+                &mut retry_events,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                retry_events,
+                vec![SpliceInEvent::Confirmed { txid: txid(0x85) }]
+            );
+
+            let mut second_events = Vec::new();
+            reconcile_signed_with_views_into(
+                &kv_a,
+                &activity_a,
+                |_| SignedViews::default(),
+                &mut second_events,
+            )
+            .await
+            .unwrap();
+            assert_eq!(second_events, []);
+        });
+
+        // Part B: Conflicted removal hits FailAfter -> retry emits Failed(Conflicted) once.
+        let uid_conflicted = UserSpliceId(806);
+        let plan_b = crate::faults::parse(&format!(
+            "remove tender/splice_ins/{:032x} 1 fail-after",
+            uid_conflicted.0
+        ))
+        .unwrap();
+        let kv_b = KvStore::from_store(
+            crate::faults::FaultyStore::new(
+                PaginatedKVStoreSyncWrapper(Arc::new(crate::kv::Memory::default())),
+                plan_b,
+                None,
+            )
+            .unwrap(),
+        );
+        let activity_b = ActivityStore::new(kv_b.clone());
+        let record_b = SpliceInRecord {
+            user_splice_id: uid_conflicted,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: Some(RecordedContribution {
+                added: Sat(49_500),
+                fee: Sat(500),
+            }),
+            state: SpliceInRecordState::Signed {
+                candidates: vec![SpliceInCandidate {
+                    txid: txid(0x86),
+                    contribution: None,
+                }],
+            },
+        };
+        block_on(async {
+            kv_b.write_splice_in(&record_b).await.unwrap();
+            activity::record_splice_in_signed(
+                &activity_b,
+                uid_conflicted,
+                record_b.contribution,
+                txid(0x86),
+                Some(OnchainTxStatus::Unconfirmed),
+                None,
+                100,
+                SpliceInRowUpdate::UpsertUnfinalized,
+                10,
+            )
+            .await
+            .unwrap();
+
+            let mut out_events = Vec::new();
+            let err = reconcile_signed_with_views_into(
+                &kv_b,
+                &activity_b,
+                |_| SignedViews {
+                    best_height: 106,
+                    views: vec![(
+                        txid(0x86),
+                        SignedTxView {
+                            delta: None,
+                            outcome: SignedOutcome::Conflicted,
+                            status: Some(OnchainTxStatus::Conflicted {
+                                by: txid(0x99),
+                                height: 100,
+                            }),
+                        },
+                    )],
+                },
+                &mut out_events,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, SpliceInStoreError::Kv(KvError::Io { .. })));
+            assert_eq!(out_events, []);
+            assert_eq!(kv_b.read_splice_in(uid_conflicted).await.unwrap(), None);
+
+            let mut retry_events = Vec::new();
+            reconcile_signed_with_views_into(
+                &kv_b,
+                &activity_b,
+                |_| SignedViews::default(),
+                &mut retry_events,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                retry_events,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Conflicted,
+                }]
+            );
+
+            let mut second_events = Vec::new();
+            reconcile_signed_with_views_into(
+                &kv_b,
+                &activity_b,
+                |_| SignedViews::default(),
+                &mut second_events,
+            )
+            .await
+            .unwrap();
+            assert_eq!(second_events, []);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies drive_with_activity signed backfill on finalized row, CommitExtraOpsOnly read failure, and RecordLookup::Missing"
+    )]
+    fn drive_with_activity_batches_signed_backfill_under_commit_extra_ops_only_and_preserves_missing()
+     {
+        struct FailActivityReads {
+            fail: Arc<std::sync::atomic::AtomicBool>,
+            inner: Arc<crate::kv::Memory>,
+        }
+        impl tender_ldk_engine::lightning::util::persist::KVStoreSync for FailActivityReads {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                if s == ACTIVITY_SECONDARY && self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(io::Error::new(io::ErrorKind::Other, "activity read failed"));
+                }
+                self.inner.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                self.inner.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.inner.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.inner.list(p, s)
+            }
+        }
+        impl tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSync for FailActivityReads {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                tok: Option<tender_ldk_engine::lightning::util::persist::PageToken>,
+            ) -> io::Result<tender_ldk_engine::lightning::util::persist::PaginatedListResponse>
+            {
+                self.inner.list_paginated(p, s, tok)
+            }
+        }
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailActivityReads {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                self.inner.write_batch(ops)
+            }
+        }
+
+        // Case 1: Found(Signed) with finalized si_<id> (added == 0) backfills finalized row
+        // atomically with live.contribution.
+        let kv1 = KvStore::in_memory();
+        let activity1 = ActivityStore::new(kv1.clone());
+        let mut last_hold1 = LastHold::default();
+        let uid1 = UserSpliceId(810);
+        let contrib1 = SpliceContribution {
+            parameters: SpliceParameters::In {
+                amount_sats: 49_500,
+            },
+            estimated_fee_sats: 500,
+            feerate_sat_per_kwu: 500,
+            user_splice_id: Some(uid1),
+        };
+        block_on(async {
+            let kv_cb = kv1.clone();
+            let act_cb = activity1.clone();
+            drive_with_activity(
+                &kv1,
+                &activity1,
+                config(),
+                due_snapshot(),
+                &mut last_hold1,
+                || Ok(uid1),
+                move |_, _, _, _, id| async move {
+                    // Simulate SpliceNegotiated + finalized confirmation arriving before drive returns.
+                    let _ = on_splice_negotiated_with(
+                        &kv_cb,
+                        &act_cb,
+                        Some(id),
+                        txid(0x91),
+                        Some(OnchainTxStatus::Confirmed {
+                            block_hash: BlockHash::all_zeros(),
+                            confirmations: 7,
+                            height: 100,
+                        }),
+                        None,
+                        106,
+                        |_| None,
+                    )
+                    .await
+                    .unwrap();
+                    // Mark si_<id> finalized with added = 0 (confirmed before contribution arrived).
+                    activity::record_splice_in_signed(
+                        &act_cb,
+                        id,
+                        None,
+                        txid(0x91),
+                        Some(OnchainTxStatus::Confirmed {
+                            block_hash: BlockHash::all_zeros(),
+                            confirmations: 7,
+                            height: 100,
+                        }),
+                        None,
+                        106,
+                        SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::ConfirmedOnly),
+                        20,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(
+                        act_cb
+                            .read_entry(ActivityId::SpliceIn(tender_core::activity::UserSpliceId(
+                                id.0
+                            )))
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .finalized
+                    );
+                    Ok(Ok(contrib1))
+                },
+            )
+            .await
+            .unwrap();
+
+            let stored = kv1.read_splice_in(uid1).await.unwrap().unwrap();
+            assert_eq!(
+                stored.contribution,
+                Some(RecordedContribution {
+                    added: Sat(49_500),
+                    fee: Sat(500),
+                })
+            );
+            let entry = activity1
+                .read_entry(ActivityId::SpliceIn(tender_core::activity::UserSpliceId(
+                    uid1.0,
+                )))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(entry.finalized);
+            assert_eq!(
+                entry.kind,
+                ActivityKind::SpliceIn {
+                    added: Msat(49_500_000),
+                    confirmations: 7,
+                    fee: Msat(500_000),
+                    status: SpliceInActivityStatus::Confirmed,
+                    txid: Some(txid(0x91)),
+                    user_splice_id: tender_core::activity::UserSpliceId(uid1.0),
+                }
+            );
+        });
+
+        // Case 2: Found(Signed) when activity pre-commit read fails -> CommitExtraOpsOnly
+        // still commits live.contribution into tender/splice_ins/<id>.
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kv2 = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailActivityReads {
+            fail: Arc::clone(&fail),
+            inner: Arc::new(crate::kv::Memory::default()),
+        })));
+        let activity2 = ActivityStore::new(kv2.clone());
+        let mut last_hold2 = LastHold::default();
+        let uid2 = UserSpliceId(811);
+        let contrib2 = SpliceContribution {
+            parameters: SpliceParameters::In {
+                amount_sats: 49_400,
+            },
+            estimated_fee_sats: 600,
+            feerate_sat_per_kwu: 500,
+            user_splice_id: Some(uid2),
+        };
+        block_on(async {
+            let kv_cb = kv2.clone();
+            let act_cb = activity2.clone();
+            let fail_cb = Arc::clone(&fail);
+            drive_with_activity(
+                &kv2,
+                &activity2,
+                config(),
+                due_snapshot(),
+                &mut last_hold2,
+                || Ok(uid2),
+                move |_, _, _, _, id| async move {
+                    let _ = on_splice_negotiated_with(
+                        &kv_cb,
+                        &act_cb,
+                        Some(id),
+                        txid(0x92),
+                        None,
+                        None,
+                        100,
+                        |_| None,
+                    )
+                    .await
+                    .unwrap();
+                    fail_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Ok(contrib2))
+                },
+            )
+            .await
+            .unwrap();
+
+            let stored = kv2.read_splice_in(uid2).await.unwrap().unwrap();
+            assert_eq!(
+                stored.contribution,
+                Some(RecordedContribution {
+                    added: Sat(49_400),
+                    fee: Sat(600),
+                })
+            );
+        });
+
+        // Case 3: RecordLookup::Missing backfills si_<id> without recreating tender/splice_ins/<id>.
+        let kv3 = KvStore::in_memory();
+        let activity3 = ActivityStore::new(kv3.clone());
+        let mut last_hold3 = LastHold::default();
+        let uid3 = UserSpliceId(812);
+        let contrib3 = SpliceContribution {
+            parameters: SpliceParameters::In {
+                amount_sats: 49_300,
+            },
+            estimated_fee_sats: 700,
+            feerate_sat_per_kwu: 500,
+            user_splice_id: Some(uid3),
+        };
+        block_on(async {
+            let kv_cb = kv3.clone();
+            let act_cb = activity3.clone();
+            drive_with_activity(
+                &kv3,
+                &activity3,
+                config(),
+                due_snapshot(),
+                &mut last_hold3,
+                || Ok(uid3),
+                move |_, _, _, _, id| async move {
+                    let _ = on_splice_negotiation_failed_with(
+                        &kv_cb,
+                        &act_cb,
+                        Some(id),
+                        Some(&SpliceFailureReason::PeerDisconnected),
+                    )
+                    .await
+                    .unwrap();
+                    Ok(Ok(contrib3))
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(kv3.read_splice_in(uid3).await.unwrap(), None);
+            let entry = activity3
+                .read_entry(ActivityId::SpliceIn(tender_core::activity::UserSpliceId(
+                    uid3.0,
+                )))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(entry.finalized);
+            assert_eq!(
+                entry.kind,
+                ActivityKind::SpliceIn {
+                    added: Msat(49_300_000),
+                    confirmations: 0,
+                    fee: Msat(700_000),
+                    status: SpliceInActivityStatus::Failed,
+                    txid: None,
+                    user_splice_id: tender_core::activity::UserSpliceId(uid3.0),
+                }
+            );
         });
     }
 }

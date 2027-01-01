@@ -693,12 +693,6 @@ enum PostEventActivityStep {
     None,
 }
 
-#[derive(Default)]
-struct PendingPhase1Retry {
-    ambiguous_splice_events: Vec<(LdkUserSpliceId, SpliceInEvent)>,
-    items: Vec<PostEventItem>,
-}
-
 pub(crate) struct PostEventCommit {
     activity_step: PostEventActivityStep,
     finalize_ln_receive: Option<PaymentId>,
@@ -752,7 +746,7 @@ pub(crate) struct NodeEventSink {
     kv: KvStore,
     lsp: PublicKey,
     node: Weak<Node>,
-    pending_retries: Mutex<HashMap<Phase1RetryKey, PendingPhase1Retry>>,
+    pending_retries: Mutex<HashMap<Phase1RetryKey, Vec<PostEventItem>>>,
     phase2_tx_slot: Phase2TxSlot,
     splice_watch_pending: Arc<AtomicBool>,
     subscriber_tx_slot: SubscriberTxSlot,
@@ -842,16 +836,6 @@ impl NodeEventSink {
         Fut: Future<Output = Result<ActivityEventOutcome, ActivityHookError>> + 'a,
     {
         let retry_key = phase1_retry_key(event);
-        let mut ambiguous_splice_events = retry_key
-            .as_ref()
-            .and_then(|key| {
-                self.pending_retries
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(key)
-                    .map(|pending| pending.ambiguous_splice_events.clone())
-            })
-            .unwrap_or_default();
         let mut local_items = Vec::new();
         let mut onchain_events = Vec::new();
         let mut broadcasts = Vec::new();
@@ -902,7 +886,6 @@ impl NodeEventSink {
                 self.lsp,
                 event,
                 &mut splice_events,
-                &mut ambiguous_splice_events,
             )
             .await
             .map_err(Unhandled::SpliceIn)?;
@@ -930,7 +913,6 @@ impl NodeEventSink {
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(key)
                     })
-                    .map(|pending| pending.items)
                     .unwrap_or_default();
                 let merged_items = merge_dedup(retained, local_items);
                 let (finalize_ln_receive, remove_deadline) = match event {
@@ -982,20 +964,14 @@ impl NodeEventSink {
                 let message = unhandled.to_string();
                 if is_transient_unhandled(&unhandled) {
                     if let Some(key) = retry_key
-                        && (!local_items.is_empty() || !ambiguous_splice_events.is_empty())
+                        && !local_items.is_empty()
                     {
                         let mut map = self
                             .pending_retries
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
                         let existing = map.remove(&key).unwrap_or_default();
-                        map.insert(
-                            key,
-                            PendingPhase1Retry {
-                                ambiguous_splice_events,
-                                items: merge_dedup(existing.items, local_items),
-                            },
-                        );
+                        map.insert(key, merge_dedup(existing, local_items));
                     }
                     Err(EventSinkError::Transient(message))
                 } else {
@@ -1013,7 +989,6 @@ impl NodeEventSink {
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .remove(key)
                         })
-                        .map(|pending| pending.items)
                         .unwrap_or_default();
                     // Forward any captured direct broadcast intents so a signed tx is never stranded.
                     let broadcasts_only: Vec<PostEventItem> = merge_dedup(retained, local_items)
@@ -5291,8 +5266,8 @@ mod tests {
             );
             assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
             if fail_removal {
-                // `a` was already removed from open_invoices before `b`'s removal failed.
-                assert_eq!(kv.read_open_invoice(hash_a).await.unwrap(), None);
+                // Atomic batch removal rolls back all three when `b` fails.
+                assert!(kv.read_open_invoice(hash_a).await.unwrap().is_some());
                 assert!(kv.read_open_invoice(hash_b).await.unwrap().is_some());
                 assert!(kv.read_open_invoice(hash_c).await.unwrap().is_some());
             }

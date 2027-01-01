@@ -27,6 +27,7 @@ use tender_ldk_engine::lightning_types::payment::PaymentHash;
 
 use crate::onchain_sends::{NotOnchainSendFailure, OnchainSendTag, Sends};
 use crate::pay::{NotReason, Reason};
+use crate::splice_in::AmbiguousSpliceIns;
 use crate::wait::{FailedBack, NotFailedBack};
 
 /// Primary namespace for every wallet record in LDK Node's `PaginatedKVStore`.
@@ -110,6 +111,7 @@ impl<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static> SharedStore<S> 
             KvStore {
                 store: shared,
                 onchain_sends: Sends::default(),
+                splice_in_ambiguous: AmbiguousSpliceIns::default(),
                 splice_in_lock: Arc::new(tokio::sync::Mutex::new(())),
             },
         )
@@ -217,7 +219,6 @@ trait DynKv: Send + Sync {
         page: Option<PageToken>,
     ) -> BoxFuture<Result<PaginatedListResponse, io::Error>>;
 
-    #[expect(dead_code, reason = "called by multi-key node writers")]
     fn write_batch_async(&self, ops: Vec<BatchOp>) -> BoxFuture<Result<(), io::Error>>;
 }
 
@@ -277,6 +278,7 @@ impl<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static> DynKv for S {
 pub(crate) struct KvStore {
     store: Arc<dyn DynKv>,
     pub(crate) onchain_sends: Sends,
+    pub(crate) splice_in_ambiguous: AmbiguousSpliceIns,
     pub(crate) splice_in_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -304,9 +306,18 @@ impl KvStore {
         self.store.write_async(primary, secondary, key, buf).await
     }
 
-    #[expect(dead_code, reason = "called by multi-key node writers")]
     pub(crate) async fn write_batch(&self, ops: Vec<BatchOp>) -> Result<(), io::Error> {
         self.store.write_batch_async(ops).await
+    }
+
+    pub(crate) async fn write_batch_kv(&self, ops: Vec<BatchOp>) -> Result<(), KvError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<KvBatchKey> = ops.iter().map(KvBatchKey::from_op).collect();
+        self.write_batch(ops)
+            .await
+            .map_err(|source| kv_io(KvOperation::WriteBatch { ops: keys }, source))
     }
 
     pub(crate) async fn remove(
@@ -406,6 +417,7 @@ impl KvStore {
     }
 
     /// Writes `tender / invoices / <payment_hash_hex>`.
+    #[cfg(test)]
     pub(crate) async fn write_invoice(
         &self,
         payment_hash: PaymentHash,
@@ -454,6 +466,7 @@ impl KvStore {
     }
 
     /// Writes `tender / open_invoices / <payment_hash_hex>` with expiry `deadline`.
+    #[cfg(test)]
     pub(crate) async fn write_open_invoice(
         &self,
         payment_hash: PaymentHash,
@@ -502,6 +515,7 @@ impl KvStore {
     }
 
     /// Durably removes `tender / open_invoices / <payment_hash_hex>`.
+    #[cfg(test)]
     pub(crate) async fn remove_open_invoice(
         &self,
         payment_hash: PaymentHash,
@@ -897,6 +911,63 @@ pub(crate) fn parse_payment_hash_key(key: &str) -> Option<PaymentHash> {
     Some(PaymentHash(out))
 }
 
+pub(crate) fn put_op(secondary: &str, key: impl Into<String>, buf: Vec<u8>) -> BatchOp {
+    BatchOp::Put {
+        primary_namespace: PRIMARY.to_string(),
+        secondary_namespace: secondary.to_string(),
+        key: key.into(),
+        buf,
+    }
+}
+
+pub(crate) fn remove_op(secondary: &str, key: impl Into<String>) -> BatchOp {
+    BatchOp::Remove {
+        primary_namespace: PRIMARY.to_string(),
+        secondary_namespace: secondary.to_string(),
+        key: key.into(),
+    }
+}
+
+pub(crate) fn write_invoice_op(
+    payment_hash: PaymentHash,
+    raw_bolt11: &str,
+    failure: Option<FailedBack>,
+) -> BatchOp {
+    put_op(
+        INVOICES_SECONDARY,
+        payment_hash_key(payment_hash),
+        encode_invoice_record(raw_bolt11, failure),
+    )
+}
+
+pub(crate) fn write_open_invoice_op(
+    payment_hash: PaymentHash,
+    deadline: Duration,
+    capacity: Capacity,
+) -> BatchOp {
+    put_op(
+        OPEN_INVOICES_SECONDARY,
+        payment_hash_key(payment_hash),
+        encode_open_invoice(deadline, capacity),
+    )
+}
+
+pub(crate) fn remove_open_invoice_op(payment_hash: PaymentHash) -> BatchOp {
+    remove_op(OPEN_INVOICES_SECONDARY, payment_hash_key(payment_hash))
+}
+
+pub(crate) fn write_splice_in_op(record: &SpliceInRecord) -> BatchOp {
+    put_op(
+        SPLICE_INS_SECONDARY,
+        user_splice_id_key(record.user_splice_id),
+        encode_splice_in_record(record),
+    )
+}
+
+pub(crate) fn remove_splice_in_op(id: UserSpliceId) -> BatchOp {
+    remove_op(SPLICE_INS_SECONDARY, user_splice_id_key(id))
+}
+
 pub(crate) fn encode_invoice_record(raw_bolt11: &str, failure: Option<FailedBack>) -> Vec<u8> {
     let bolt11_bytes = raw_bolt11.as_bytes();
     let failure_text = failure.map(|reason| reason.to_string());
@@ -1264,7 +1335,6 @@ pub struct KvBatchKey {
 }
 
 impl KvBatchKey {
-    #[expect(dead_code, reason = "called by multi-key node writers")]
     pub(crate) fn from_op(op: &BatchOp) -> Self {
         match op {
             BatchOp::Put {

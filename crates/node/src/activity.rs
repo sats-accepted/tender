@@ -17,6 +17,7 @@ use tender_core::amount::{Msat, Sat};
 use tender_core::onchain_send::SignedState;
 use tender_ldk_engine::bitcoin::hashes::Hash as _;
 use tender_ldk_engine::bitcoin::{OutPoint, Txid};
+use tender_ldk_engine::io::BatchOp;
 use tender_ldk_engine::lightning::chain::channelmonitor::BalanceSource;
 use tender_ldk_engine::lightning::events::{ClosureReason, PaymentFailureReason};
 use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
@@ -36,7 +37,8 @@ use tokio::task::JoinError;
 use crate::Wallet;
 use crate::activity_store::{
     ActivityPageEntry, ActivityPageError, ActivityStore, ActivityStoreError, AttachedCloseTx,
-    ChannelCloseTxs, ModifyOutcome, SettledReconcileResult, SettledReconcileSnapshot,
+    ChannelCloseTxs, ModifyBatchError, ModifyOutcome, PreCommitActivityFailure, PreCommitPolicy,
+    SettledReconcileResult, SettledReconcileSnapshot,
 };
 use crate::balance::ReconcileBalanceSnapshot;
 use crate::kv::{KvError, KvStore, RecordedContribution, SpliceInRecordState};
@@ -1200,7 +1202,11 @@ pub(crate) enum OnchainSendWriteMode {
     Upsert,
 }
 
-pub(crate) async fn record_onchain_send(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "co-writes on-chain send extra_ops and activity row in one batch"
+)]
+pub(crate) async fn record_onchain_send_with_ops<P: PreCommitPolicy>(
     activity: &ActivityStore,
     id: OnchainSendId,
     send: &OnchainSend,
@@ -1208,10 +1214,12 @@ pub(crate) async fn record_onchain_send(
     mode: OnchainSendWriteMode,
     finalization: OnchainSendFinalization,
     now_secs: u64,
-) -> Result<(), ActivityStoreError> {
+    extra_ops: Vec<BatchOp>,
+    on_pre_commit_kv_error: P,
+) -> Result<(), P::Error> {
     let key = ActivityId::OnchainSend(id);
     let _ = activity
-        .modify_entry(key, |existing| {
+        .modify_entry_with_extra_ops(key, extra_ops, on_pre_commit_kv_error, |existing| {
             let existing_created_at = match existing.as_ref() {
                 None if mode == OnchainSendWriteMode::UpdateExistingOnly => return None,
                 None => None,
@@ -1243,6 +1251,33 @@ pub(crate) async fn record_onchain_send(
     Ok(())
 }
 
+pub(crate) async fn record_onchain_send(
+    activity: &ActivityStore,
+    id: OnchainSendId,
+    send: &OnchainSend,
+    view: &SendView,
+    mode: OnchainSendWriteMode,
+    finalization: OnchainSendFinalization,
+    now_secs: u64,
+) -> Result<(), ActivityStoreError> {
+    record_onchain_send_with_ops(
+        activity,
+        id,
+        send,
+        view,
+        mode,
+        finalization,
+        now_secs,
+        Vec::new(),
+        PreCommitActivityFailure::AbortBatch,
+    )
+    .await
+    .map_err(|err| match err {
+        ModifyBatchError::Activity(source) => source,
+        ModifyBatchError::BatchWrite(source) => ActivityStoreError::Kv(source),
+    })
+}
+
 /// Which outcomes six blocks deep an update of an existing `si_` row may finalise.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SpliceInFinalizePolicy {
@@ -1265,9 +1300,9 @@ pub(crate) enum SpliceInRowUpdate {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "keeps splice-in event fields together without an extra wrapper struct"
+    reason = "co-writes splice-in extra_ops and activity row in one batch"
 )]
-pub(crate) async fn record_splice_in_signed(
+pub(crate) async fn record_splice_in_signed_with_ops<P: PreCommitPolicy>(
     activity: &ActivityStore,
     user_splice_id: LdkUserSpliceId,
     contribution: Option<RecordedContribution>,
@@ -1277,7 +1312,9 @@ pub(crate) async fn record_splice_in_signed(
     best_height: u32,
     update: SpliceInRowUpdate,
     now_secs: u64,
-) -> Result<(), ActivityStoreError> {
+    extra_ops: Vec<BatchOp>,
+    on_pre_commit_kv_error: P,
+) -> Result<(), P::Error> {
     let uid = UserSpliceId(user_splice_id.0);
     let id = ActivityId::SpliceIn(uid);
     let (status, confirmations, deep) =
@@ -1303,7 +1340,7 @@ pub(crate) async fn record_splice_in_signed(
         };
     let create_if_missing = matches!(update, SpliceInRowUpdate::UpsertUnfinalized);
     let _ = activity
-        .modify_entry(id, |existing| {
+        .modify_entry_with_extra_ops(id, extra_ops, on_pre_commit_kv_error, |existing| {
             let (created_at_secs, prev_added, prev_fee) = match existing.as_ref() {
                 Some(entry) if entry.finalized => return None,
                 Some(entry) => match entry.kind {
@@ -1342,18 +1379,59 @@ pub(crate) async fn record_splice_in_signed(
     Ok(())
 }
 
-pub(crate) async fn record_splice_in_failed(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps splice-in event fields together without an extra wrapper struct"
+)]
+pub(crate) async fn record_splice_in_signed(
+    activity: &ActivityStore,
+    user_splice_id: LdkUserSpliceId,
+    contribution: Option<RecordedContribution>,
+    txid: Txid,
+    tx_status: Option<OnchainTxStatus>,
+    tx_delta: Option<WalletTxDelta>,
+    best_height: u32,
+    update: SpliceInRowUpdate,
+    now_secs: u64,
+) -> Result<(), ActivityStoreError> {
+    record_splice_in_signed_with_ops(
+        activity,
+        user_splice_id,
+        contribution,
+        txid,
+        tx_status,
+        tx_delta,
+        best_height,
+        update,
+        now_secs,
+        Vec::new(),
+        PreCommitActivityFailure::AbortBatch,
+    )
+    .await
+    .map_err(|err| match err {
+        ModifyBatchError::Activity(source) => source,
+        ModifyBatchError::BatchWrite(source) => ActivityStoreError::Kv(source),
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "co-writes splice-in failure extra_ops and activity row in one batch"
+)]
+pub(crate) async fn record_splice_in_failed_with_ops(
     activity: &ActivityStore,
     user_splice_id: LdkUserSpliceId,
     contribution: Option<RecordedContribution>,
     txid: Option<Txid>,
     status: SpliceInActivityStatus,
     now_secs: u64,
-) -> Result<(), ActivityStoreError> {
+    extra_ops: Vec<BatchOp>,
+    on_pre_commit_kv_error: PreCommitActivityFailure,
+) -> Result<(), ModifyBatchError> {
     let uid = UserSpliceId(user_splice_id.0);
     let id = ActivityId::SpliceIn(uid);
     let _ = activity
-        .modify_entry(id, |existing| {
+        .modify_entry_with_extra_ops(id, extra_ops, on_pre_commit_kv_error, |existing| {
             let (created_at_secs, prev_added, prev_fee, prev_txid) = match existing.as_ref() {
                 Some(entry) if entry.finalized => return None,
                 Some(entry) => match entry.kind {
@@ -1389,6 +1467,82 @@ pub(crate) async fn record_splice_in_failed(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) async fn record_splice_in_failed(
+    activity: &ActivityStore,
+    user_splice_id: LdkUserSpliceId,
+    contribution: Option<RecordedContribution>,
+    txid: Option<Txid>,
+    status: SpliceInActivityStatus,
+    now_secs: u64,
+) -> Result<(), ActivityStoreError> {
+    record_splice_in_failed_with_ops(
+        activity,
+        user_splice_id,
+        contribution,
+        txid,
+        status,
+        now_secs,
+        Vec::new(),
+        PreCommitActivityFailure::AbortBatch,
+    )
+    .await
+    .map_err(|err| match err {
+        ModifyBatchError::Activity(source) => source,
+        ModifyBatchError::BatchWrite(source) => ActivityStoreError::Kv(source),
+    })
+}
+
+/// Backfills `added` and authoritative wallet `fee` on a splice-in row alongside `extra_ops`.
+pub(crate) async fn backfill_splice_in_contribution_with_ops<P: PreCommitPolicy>(
+    activity: &ActivityStore,
+    user_splice_id: LdkUserSpliceId,
+    contribution: RecordedContribution,
+    create_failed_if_missing: bool,
+    now_secs: u64,
+    extra_ops: Vec<BatchOp>,
+    on_pre_commit_kv_error: P,
+) -> Result<(), P::Error> {
+    let uid = UserSpliceId(user_splice_id.0);
+    let id = ActivityId::SpliceIn(uid);
+    let _ = activity
+        .modify_entry_with_extra_ops(id, extra_ops, on_pre_commit_kv_error, |existing| {
+            match existing {
+                None if create_failed_if_missing => Some(ActivityEntry {
+                    created_at_secs: now_secs,
+                    finalized: true,
+                    kind: ActivityKind::SpliceIn {
+                        added: Msat::from(contribution.added),
+                        confirmations: 0,
+                        fee: Msat::from(contribution.fee),
+                        status: SpliceInActivityStatus::Failed,
+                        txid: None,
+                        user_splice_id: uid,
+                    },
+                }),
+                None => None,
+                Some(mut entry) => {
+                    let ActivityKind::SpliceIn {
+                        ref mut added,
+                        ref mut fee,
+                        ..
+                    } = entry.kind
+                    else {
+                        return None;
+                    };
+                    if *added != Msat(0) {
+                        return None;
+                    }
+                    *added = Msat::from(contribution.added);
+                    *fee = Msat::from(contribution.fee);
+                    Some(entry)
+                }
+            }
+        })
+        .await?;
+    Ok(())
+}
+
 /// Backfills `added` and authoritative wallet `fee` on a splice-in row whose outcome arrived
 /// before `splice_in_with_inputs` returned, preserving status, confirmations, txid, and finality.
 pub(crate) async fn backfill_splice_in_contribution(
@@ -1398,42 +1552,20 @@ pub(crate) async fn backfill_splice_in_contribution(
     create_failed_if_missing: bool,
     now_secs: u64,
 ) -> Result<(), ActivityStoreError> {
-    let uid = UserSpliceId(user_splice_id.0);
-    let id = ActivityId::SpliceIn(uid);
-    let _ = activity
-        .modify_entry(id, |existing| match existing {
-            None if create_failed_if_missing => Some(ActivityEntry {
-                created_at_secs: now_secs,
-                finalized: true,
-                kind: ActivityKind::SpliceIn {
-                    added: Msat::from(contribution.added),
-                    confirmations: 0,
-                    fee: Msat::from(contribution.fee),
-                    status: SpliceInActivityStatus::Failed,
-                    txid: None,
-                    user_splice_id: uid,
-                },
-            }),
-            None => None,
-            Some(mut entry) => {
-                let ActivityKind::SpliceIn {
-                    ref mut added,
-                    ref mut fee,
-                    ..
-                } = entry.kind
-                else {
-                    return None;
-                };
-                if *added != Msat(0) {
-                    return None;
-                }
-                *added = Msat::from(contribution.added);
-                *fee = Msat::from(contribution.fee);
-                Some(entry)
-            }
-        })
-        .await?;
-    Ok(())
+    backfill_splice_in_contribution_with_ops(
+        activity,
+        user_splice_id,
+        contribution,
+        create_failed_if_missing,
+        now_secs,
+        Vec::new(),
+        PreCommitActivityFailure::AbortBatch,
+    )
+    .await
+    .map_err(|err| match err {
+        ModifyBatchError::Activity(source) => source,
+        ModifyBatchError::BatchWrite(source) => ActivityStoreError::Kv(source),
+    })
 }
 
 pub(crate) const fn splice_discard_status(reason: SpliceDiscardReason) -> SpliceInActivityStatus {

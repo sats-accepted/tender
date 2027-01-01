@@ -32,6 +32,8 @@ struct Server {
     fail_prefix_countdown: Option<(String, usize)>,
     /// The key of the last value written over `PROBE_BYTES`.
     probed: Option<String>,
+    /// Keys of `transaction_items` in every accepted `/putObjects` request.
+    put_batches: Vec<Vec<String>>,
     stall: Option<Stall>,
 }
 
@@ -117,6 +119,13 @@ impl Server {
                 for removed in &request.delete_items {
                     self.objects.remove(&removed.key);
                 }
+                self.put_batches.push(
+                    request
+                        .transaction_items
+                        .iter()
+                        .map(|item| item.key.clone())
+                        .collect(),
+                );
                 self.objects
                     .extend(request.transaction_items.into_iter().map(|item| {
                         let version = item.version + 1;
@@ -977,4 +986,222 @@ fn phase2_drain_timeout_panic_and_eof_timeout_withhold_vss_lease() {
             assert_eq!(host.vss.released(), Vec::<u64>::new());
         });
     }
+}
+
+#[derive(Default)]
+struct RecordingCellState {
+    fail_writes: bool,
+    state: Option<FreshnessCellState>,
+    write_count: usize,
+}
+
+#[derive(Default)]
+struct RecordingCell(Mutex<RecordingCellState>);
+
+impl FreshnessCell for RecordingCell {
+    fn read<'a>(
+        &'a self,
+        _: &'a StoreIdentity,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let state = self.0.lock().unwrap().state;
+        Box::pin(async move { Ok(state) })
+    }
+
+    fn write<'a>(
+        &'a self,
+        _: &'a StoreIdentity,
+        state: &'a FreshnessCellState,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), FreshnessCellError>> + Send + 'a>,
+    > {
+        let state = *state;
+        let fail = {
+            let mut inner = self.0.lock().unwrap();
+            inner.write_count += 1;
+            if inner.fail_writes {
+                true
+            } else {
+                inner.state = Some(state);
+                false
+            }
+        };
+        Box::pin(async move {
+            if fail {
+                return Err(FreshnessCellError::Storage {
+                    message: "injected cell write failure".to_string(),
+                });
+            }
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn vss_tender_batch_advances_freshness_seq_and_cell_once() {
+    let host = Host::new();
+    let cell = Arc::new(RecordingCell::default());
+    let mut cfg = host.config(VssStartMode::InitializeEmpty);
+    cfg.freshness = Some((
+        Arc::clone(&cell) as Arc<dyn FreshnessCell>,
+        FreshnessStartMode::Normal,
+    ));
+    host.runtime.block_on(async {
+        let store = cfg
+            .open_async(
+                Network::Regtest,
+                &vector(),
+                tokio::runtime::Handle::current(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let (_, kv) = crate::kv::SharedStore::pair(store.clone());
+
+        let writes_before = cell.0.lock().unwrap().write_count;
+        let seq_before = cell.0.lock().unwrap().state.unwrap().mark.freshness_seq;
+        host.vss.server.lock().unwrap().put_batches.clear();
+
+        kv.write_batch_kv(vec![
+            crate::kv::put_op(crate::kv::INVOICES_SECONDARY, "k1", b"val1".to_vec()),
+            crate::kv::put_op(crate::kv::OPEN_INVOICES_SECONDARY, "k2", b"val2".to_vec()),
+        ])
+        .await
+        .unwrap();
+
+        let batches = host.vss.server.lock().unwrap().put_batches.clone();
+        assert_eq!(
+            batches.len(),
+            1,
+            "expected one PutObjectRequest: {batches:?}"
+        );
+        assert_eq!(
+            batches[0].len(),
+            3,
+            "expected 2 tender puts + 1 freshness manifest: {:?}",
+            batches[0]
+        );
+        {
+            let cell_state = cell.0.lock().unwrap();
+            assert_eq!(cell_state.write_count, writes_before + 1);
+            assert_eq!(cell_state.state.unwrap().mark.freshness_seq, seq_before + 1);
+        }
+
+        store.release_if_quiescent(true).await.unwrap();
+    });
+}
+
+#[test]
+fn vss_cell_write_failed_on_send_batch_freezes_gate_and_never_broadcasts() {
+    struct FailOnNthWrite {
+        fail_on: usize,
+        inner: Arc<RecordingCell>,
+    }
+    impl FreshnessCell for FailOnNthWrite {
+        fn read<'a>(
+            &'a self,
+            id: &'a StoreIdentity,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Option<FreshnessCellState>, FreshnessCellError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.inner.read(id)
+        }
+        fn write<'a>(
+            &'a self,
+            id: &'a StoreIdentity,
+            state: &'a FreshnessCellState,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), FreshnessCellError>> + Send + 'a>,
+        > {
+            {
+                let mut st = self.inner.0.lock().unwrap();
+                if st.write_count + 1 == self.fail_on {
+                    st.fail_writes = true;
+                }
+            }
+            self.inner.write(id, state)
+        }
+    }
+
+    let host = Host::new();
+    let cell = Arc::new(RecordingCell::default());
+    // Write 1 = init manifest; Write 2 = Negotiating seed; Write 3 = atomic Signed+os_<id> batch.
+    let gated_cell = Arc::new(FailOnNthWrite {
+        fail_on: 3,
+        inner: Arc::clone(&cell),
+    });
+    let mut cfg = host.config(VssStartMode::InitializeEmpty);
+    cfg.freshness = Some((
+        gated_cell as Arc<dyn FreshnessCell>,
+        FreshnessStartMode::Normal,
+    ));
+    host.runtime.block_on(async {
+        let store = cfg
+            .open_async(
+                Network::Regtest,
+                &vector(),
+                tokio::runtime::Handle::current(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let (_, kv) = crate::kv::SharedStore::pair(store.clone());
+        let activity = crate::activity_store::ActivityStore::new(kv.clone());
+        let id = crate::onchain_sends::OnchainSendId([0xe7; 32]);
+
+        host.vss.server.lock().unwrap().put_batches.clear();
+        let mut out_broadcasts = Vec::new();
+        let err = crate::onchain_sends::tests::test_settle_pending_direct_with_defer(
+            &kv,
+            &activity,
+            id,
+            &mut out_broadcasts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::onchain_sends::SettleError::Kv(crate::kv::KvError::Io { .. })
+            ),
+            "expected KvError from CellWriteFailed, got {err:?}"
+        );
+        // Never broadcast an unacknowledged prepared tx on CellWriteFailed.
+        assert_eq!(out_broadcasts, []);
+        // Remote put_object DID commit on VSS server (Negotiating seed + atomic Signed/os_ batch).
+        let batches = host.vss.server.lock().unwrap().put_batches.clone();
+        assert_eq!(
+            batches.len(),
+            2,
+            "expected seed put + atomic batch put: {batches:?}"
+        );
+        assert_eq!(
+            batches[1].len(),
+            3,
+            "expected onchain_payments + activity/os_ + freshness manifest: {:?}",
+            batches[1]
+        );
+        // Subsequent money-state write fails because FreezeOnDrop froze the money gate.
+        let next_write = kv
+            .write_batch_kv(vec![crate::kv::put_op(
+                crate::kv::SENDS_SECONDARY,
+                "after_freeze",
+                b"blocked".to_vec(),
+            )])
+            .await;
+        assert!(
+            next_write.is_err(),
+            "money gate must remain frozen after CellWriteFailed"
+        );
+    });
 }

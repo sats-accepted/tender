@@ -25,10 +25,10 @@ pub use crate::onchain_send::OnchainSendId;
 pub const FINALIZATION_DEPTH: u32 = 6;
 /// Maximum non-folded `Unattributed` entries before new residuals coalesce into the newest one.
 pub const MAX_UNATTRIBUTED_ENTRIES: usize = 32;
-/// Number of oldest foldable entries folded per two-phase checkpoint batch.
+/// Number of oldest foldable entries folded per checkpoint batch.
 pub const PRUNE_BATCH: usize = 50;
 
-/// Configured cap on retained activity entries before two-phase checkpointing folds older ones.
+/// Configured cap on retained activity entries before checkpointing folds older ones.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MaxActivityEntries(NonZeroUsize);
 
@@ -1405,14 +1405,13 @@ pub fn confirm_across_syncs(
     }
 }
 
-/// Pure plan for crash-safe two-phase checkpointing.
+/// Pure plan for crash-safe activity checkpointing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CheckpointPlan {
     NoOp,
     Prune {
         folded_ids: Vec<ActivityId>,
         folded_delta: SignedMsat,
-        phase1_meta: ActivityMeta,
         phase2_meta: ActivityMeta,
     },
     ResumeDelete {
@@ -1449,7 +1448,6 @@ pub fn plan_checkpoint(
 
     let mut seen = BTreeSet::new();
     let mut folded_ids = Vec::with_capacity(PRUNE_BATCH);
-    let mut pending_delete = BTreeMap::new();
     let mut folded_delta = SignedMsat::ZERO;
     for entry in entries_oldest_first {
         if folded_ids.len() >= PRUNE_BATCH {
@@ -1464,7 +1462,6 @@ pub fn plan_checkpoint(
         };
         folded_delta = checked_add_signed(folded_delta, delta, ArithmeticOp::FoldedBatchDelta)?;
         folded_ids.push(id);
-        pending_delete.insert(id, delta);
     }
 
     if folded_ids.is_empty() {
@@ -1487,26 +1484,21 @@ pub fn plan_checkpoint(
                 added,
                 count: meta.checkpoint_count,
             })?;
-    let phase1_meta = ActivityMeta {
+    let phase2_meta = ActivityMeta {
         opening_balance: meta.opening_balance,
         checkpoint_balance,
         checkpoint_count,
         updated_at_secs: now_secs,
-        pending_delete,
-    };
-    let phase2_meta = ActivityMeta {
         pending_delete: BTreeMap::new(),
-        ..phase1_meta.clone()
     };
     Ok(CheckpointPlan::Prune {
         folded_ids,
         folded_delta,
-        phase1_meta,
         phase2_meta,
     })
 }
 
-/// Immediately removes `folded_delta` from the in-memory `settled_sum` once Phase 1 commits.
+/// Immediately removes `folded_delta` from the in-memory `settled_sum` once a checkpoint commits.
 ///
 /// # Errors
 ///
@@ -1549,6 +1541,30 @@ mod tests {
         OutPoint {
             txid: txid(byte),
             vout,
+        }
+    }
+
+    fn legacy_phase1_meta(
+        phase2_meta: &ActivityMeta,
+        folded_ids: &[ActivityId],
+        entries: &[ActivityEntry],
+    ) -> ActivityMeta {
+        let pending_delete = folded_ids
+            .iter()
+            .map(|id| {
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.id() == *id)
+                    .expect("folded id must exist in entries");
+                let Priced::Known(delta) = entry.net_delta().unwrap() else {
+                    panic!("folded entry must have known delta");
+                };
+                (*id, delta)
+            })
+            .collect();
+        ActivityMeta {
+            pending_delete,
+            ..phase2_meta.clone()
         }
     }
 
@@ -2454,12 +2470,12 @@ mod tests {
         let CheckpointPlan::Prune {
             folded_ids,
             folded_delta,
-            phase1_meta,
             phase2_meta,
         } = plan
         else {
             panic!("expected Prune plan");
         };
+        let phase1_meta = legacy_phase1_meta(&phase2_meta, &folded_ids, &mixed);
         assert_eq!(folded_ids.len(), PRUNE_BATCH);
         assert!(!folded_ids.contains(&ActivityId::LnSend(payment_hash(200))));
         assert_eq!(folded_delta, SignedMsat(50_000));
@@ -2525,11 +2541,14 @@ mod tests {
         );
 
         let CheckpointPlan::Prune {
-            mut phase1_meta, ..
+            folded_ids,
+            phase2_meta,
+            ..
         } = plan_checkpoint(&meta, cap, &entries, 100).unwrap()
         else {
             panic!("expected Prune plan");
         };
+        let mut phase1_meta = legacy_phase1_meta(&phase2_meta, &folded_ids, &entries);
         assert!(phase1_meta.pending_delete.contains_key(&retried_ls.id()));
         assert!(phase1_meta.pending_delete.contains_key(&late_cc.id()));
         assert_eq!(phase1_meta.checkpoint_count, 50);
@@ -3213,9 +3232,9 @@ mod tests {
                 CheckpointPlan::Prune {
                     folded_ids,
                     folded_delta,
-                    phase1_meta,
                     phase2_meta,
                 } => {
+                    let phase1_meta = legacy_phase1_meta(&phase2_meta, &folded_ids, &entries);
                     for id in &folded_ids {
                         let entry = entries.iter().find(|e| e.id() == *id).unwrap();
                         prop_assert!(entry.status() != ActivityStatus::Pending);

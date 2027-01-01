@@ -1,4 +1,4 @@
-//! Spec 04, Key layout and schema versioning, background activity index, and two-phase
+//! Spec 04, Key layout and schema versioning, background activity index, and activity
 //! checkpointing: persistence for `tender/activity` and `tender/activity_meta`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -11,7 +11,7 @@ use tender_core::activity::{
     ActivityArithmeticError, ActivityCursor, ActivityEntry, ActivityId, ActivityIdError,
     ActivityKind, ActivityMeta, ActivityPage, ActivityStatus, ArithmeticOp, CheckpointPlan,
     CloseActivityStatus, ClosingType, ConfirmStatus, LnSendActivityStatus, MaxActivityEntries,
-    NotSendFailure, OnchainActivityStatus, OnchainSendActivityStatus, OnchainSendId,
+    NotSendFailure, OnchainActivityStatus, OnchainSendActivityStatus, OnchainSendId, PRUNE_BATCH,
     PendingCandidate, Priced, ReconcileInput, ReconcileOutcome, ReconcileSuspendReason,
     SendFailure, SettledSnapshotGate, SignedMsat, SpliceInActivityStatus, UnattributedBudget,
     UnattributedId, UserSpliceId, apply_checkpoint_phase1_to_settled_sum, confirm_across_syncs,
@@ -21,6 +21,7 @@ use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_ldk_engine::bitcoin::hashes::Hash as _;
 use tender_ldk_engine::bitcoin::{OutPoint, Txid};
+use tender_ldk_engine::io::{BatchOp, MAX_BATCH_OPS};
 use tender_ldk_engine::lightning::io;
 use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
 use tender_ldk_engine::lightning::ln::types::ChannelId;
@@ -33,10 +34,11 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::invoices::InvalidCursorCause;
 use crate::kv::{
     ACTIVITY_CHECKPOINT_KEY, ACTIVITY_META_SECONDARY, ACTIVITY_SECONDARY, KvError, KvOperation,
-    KvStore, PRIMARY, kv_io, payment_hash_key,
+    KvStore, PRIMARY, kv_io, payment_hash_key, put_op, remove_op,
 };
 
 pub(crate) const ACTIVITY_RECORD_VERSION: u8 = 1;
+const _: () = assert!(2 * PRUNE_BATCH < MAX_BATCH_OPS);
 const INDEX_SCAN_STOP_WAIT: Duration = Duration::from_secs(2);
 const SCAN_READ_CONCURRENCY: usize = 8;
 const PAGE_READ_CONCURRENCY: usize = 8;
@@ -1476,6 +1478,134 @@ pub(crate) enum SettledReconcileResult {
     Suspended(ReconcileSuspendReason),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreCommitActivityFailure {
+    /// Transient pre-commit activity KV read error aborts before committing `extra_ops`.
+    AbortBatch,
+    /// Pre-commit activity KV read error logs a warning and commits `extra_ops` alone.
+    CommitExtraOpsOnly,
+}
+
+/// Static policy that always falls back to committing `extra_ops` alone on activity defects, so
+/// callers only observe [`KvError`] from the batch write itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CommitExtraOpsOnly;
+
+/// Policy controlling how `modify_entry_with_extra_ops` handles activity-side errors.
+pub(crate) trait PreCommitPolicy {
+    type Error;
+
+    fn batch_write_err(err: KvError) -> Self::Error;
+
+    fn on_pre_commit_error(
+        &self,
+        err: ActivityStoreError,
+        id: ActivityId,
+        context: &str,
+    ) -> Result<(), Self::Error>;
+
+    fn on_empty_extra_write_error(&self, err: KvError, id: ActivityId) -> Result<(), Self::Error>;
+
+    fn on_post_commit_arith_error(
+        &self,
+        err: ActivityArithmeticError,
+        id: ActivityId,
+        has_extra: bool,
+    ) -> Result<(), Self::Error>;
+}
+
+impl PreCommitPolicy for CommitExtraOpsOnly {
+    type Error = KvError;
+
+    fn batch_write_err(err: KvError) -> Self::Error {
+        err
+    }
+
+    fn on_pre_commit_error(
+        &self,
+        err: ActivityStoreError,
+        id: ActivityId,
+        context: &str,
+    ) -> Result<(), Self::Error> {
+        log::warn!("{context} {id}: {err}");
+        Ok(())
+    }
+
+    fn on_empty_extra_write_error(&self, err: KvError, id: ActivityId) -> Result<(), Self::Error> {
+        log::warn!("writing activity entry {id}: {err}");
+        Ok(())
+    }
+
+    fn on_post_commit_arith_error(
+        &self,
+        err: ActivityArithmeticError,
+        id: ActivityId,
+        _has_extra: bool,
+    ) -> Result<(), Self::Error> {
+        log::warn!("invalidating activity index after post-commit arithmetic error on {id}: {err}");
+        Ok(())
+    }
+}
+
+impl PreCommitPolicy for PreCommitActivityFailure {
+    type Error = ModifyBatchError;
+
+    fn batch_write_err(err: KvError) -> Self::Error {
+        ModifyBatchError::BatchWrite(err)
+    }
+
+    fn on_pre_commit_error(
+        &self,
+        err: ActivityStoreError,
+        id: ActivityId,
+        context: &str,
+    ) -> Result<(), Self::Error> {
+        match self {
+            Self::AbortBatch => Err(ModifyBatchError::Activity(err)),
+            Self::CommitExtraOpsOnly => {
+                log::warn!("{context} {id}: {err}");
+                Ok(())
+            }
+        }
+    }
+
+    fn on_empty_extra_write_error(&self, err: KvError, id: ActivityId) -> Result<(), Self::Error> {
+        match self {
+            Self::AbortBatch => Err(ModifyBatchError::Activity(ActivityStoreError::Kv(err))),
+            Self::CommitExtraOpsOnly => {
+                log::warn!("writing activity entry {id}: {err}");
+                Ok(())
+            }
+        }
+    }
+
+    fn on_post_commit_arith_error(
+        &self,
+        err: ActivityArithmeticError,
+        id: ActivityId,
+        has_extra: bool,
+    ) -> Result<(), Self::Error> {
+        if has_extra || matches!(self, Self::CommitExtraOpsOnly) {
+            log::warn!(
+                "invalidating activity index after post-commit arithmetic error on {id}: {err}"
+            );
+            Ok(())
+        } else {
+            Err(ModifyBatchError::Activity(ActivityStoreError::Arithmetic(
+                err,
+            )))
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ModifyBatchError {
+    #[error(transparent)]
+    Activity(ActivityStoreError),
+    #[error(transparent)]
+    BatchWrite(KvError),
+}
+
 #[derive(Debug)]
 pub(crate) enum ModifyOutcome {
     PassedOverCorrupt {
@@ -1548,7 +1678,7 @@ impl Drop for ScanGuard {
     }
 }
 
-/// Persistence, background index builder, and crash-safe two-phase checkpoint driver for
+/// Persistence, background index builder, and crash-safe checkpoint driver for
 /// `tender/activity` and `tender/activity_meta`.
 #[derive(Clone)]
 pub(crate) struct ActivityStore {
@@ -1639,70 +1769,191 @@ impl ActivityStore {
     where
         F: FnOnce(Option<ActivityEntry>) -> Option<ActivityEntry>,
     {
+        self.modify_entry_with_extra_ops(id, Vec::new(), PreCommitActivityFailure::AbortBatch, f)
+            .await
+            .map_err(|err| match err {
+                ModifyBatchError::Activity(source) => source,
+                ModifyBatchError::BatchWrite(source) => ActivityStoreError::Kv(source),
+            })
+    }
+
+    /// Reads the existing entry under the writer lock, runs `f`, and atomically commits
+    /// `extra_ops`, any checkpoint unpend update, and the resulting activity row in one batch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps pre-commit failure handling, checkpoint unpending, and guarded batch commit together"
+    )]
+    pub(crate) async fn modify_entry_with_extra_ops<P, F>(
+        &self,
+        id: ActivityId,
+        extra_ops: Vec<BatchOp>,
+        on_pre_commit_kv_error: P,
+        f: F,
+    ) -> Result<ModifyOutcome, P::Error>
+    where
+        P: PreCommitPolicy,
+        F: FnOnce(Option<ActivityEntry>) -> Option<ActivityEntry>,
+    {
         let key = id.to_string();
         let mut state = self.writer.lock().await;
-        let loaded_meta = self.ensure_meta_lenient(&mut state).await?;
+        let has_extra = !extra_ops.is_empty();
 
-        let existing = match read_existing_entry(&self.kv, id, &key).await? {
-            ExistingRow::Corrupt(source) => {
+        let loaded_meta = match self.ensure_meta_lenient(&mut state).await {
+            Ok(meta) => meta,
+            Err(err) => {
+                on_pre_commit_kv_error.on_pre_commit_error(
+                    err,
+                    id,
+                    "reading activity checkpoint before writing",
+                )?;
+                if has_extra {
+                    self.kv
+                        .write_batch_kv(extra_ops)
+                        .await
+                        .map_err(P::batch_write_err)?;
+                }
+                return Ok(ModifyOutcome::Unchanged);
+            }
+        };
+
+        let existing = match read_existing_entry(&self.kv, id, &key).await {
+            Ok(ExistingRow::Corrupt(source)) => {
                 state.mark_corrupt();
+                if has_extra {
+                    self.kv
+                        .write_batch_kv(extra_ops)
+                        .await
+                        .map_err(P::batch_write_err)?;
+                }
                 return Ok(ModifyOutcome::PassedOverCorrupt { id, source });
             }
-            ExistingRow::Present(entry) => Some(entry),
-            ExistingRow::Missing => None,
+            Ok(ExistingRow::Missing) => None,
+            Ok(ExistingRow::Present(entry)) => Some(entry),
+            Err(err) => {
+                on_pre_commit_kv_error.on_pre_commit_error(
+                    err,
+                    id,
+                    "reading existing activity entry",
+                )?;
+                if has_extra {
+                    self.kv
+                        .write_batch_kv(extra_ops)
+                        .await
+                        .map_err(P::batch_write_err)?;
+                }
+                return Ok(ModifyOutcome::Unchanged);
+            }
         };
 
         let existing_present = existing.is_some();
         let Some(entry) = f(existing.clone()) else {
+            if has_extra {
+                self.kv
+                    .write_batch_kv(extra_ops)
+                    .await
+                    .map_err(P::batch_write_err)?;
+            }
             return Ok(ModifyOutcome::Unchanged);
         };
         if existing.as_ref() == Some(&entry) {
+            if has_extra {
+                self.kv
+                    .write_batch_kv(extra_ops)
+                    .await
+                    .map_err(P::batch_write_err)?;
+            }
             return Ok(ModifyOutcome::Unchanged);
         }
-        if entry.id() != id
-            || (entry.finalized && matches!(entry.status(), ActivityStatus::Pending))
-        {
-            return Err(ActivityStoreError::InvalidEntry { id });
-        }
-        let delta = entry.net_delta().map_err(ActivityStoreError::Arithmetic)?;
 
-        clear_pending_delete_before_write(
-            &self.kv,
-            &mut state,
-            loaded_meta.as_ref(),
-            &id,
-            existing_present,
-        )
-        .await?;
+        let validated: Result<(Priced, Option<ActivityMeta>), ActivityStoreError> = (|| {
+            if entry.id() != id
+                || (entry.finalized && matches!(entry.status(), ActivityStatus::Pending))
+            {
+                return Err(ActivityStoreError::InvalidEntry { id });
+            }
+            let delta = entry.net_delta().map_err(ActivityStoreError::Arithmetic)?;
+            let next_meta =
+                next_meta_clearing_pending_delete(loaded_meta.as_ref(), &id, existing_present)?;
+            Ok((delta, next_meta))
+        })();
 
-        let mut row_guard = RowWriteGuard {
-            disarmed: false,
-            state: &mut state,
+        let (delta, next_meta) = match validated {
+            Ok(valid) => valid,
+            Err(err) => {
+                if has_extra {
+                    log::warn!(
+                        "committing non-activity ops alone after activity defect on {id}: {err}"
+                    );
+                    self.kv
+                        .write_batch_kv(extra_ops)
+                        .await
+                        .map_err(P::batch_write_err)?;
+                    return Ok(ModifyOutcome::Unchanged);
+                }
+                on_pre_commit_kv_error.on_pre_commit_error(
+                    err,
+                    id,
+                    "skipping activity write after defect for",
+                )?;
+                return Ok(ModifyOutcome::Unchanged);
+            }
         };
-        let write_res = row_guard_write(&self.kv, &key, encode_activity_entry(&entry)).await;
-        if let Err(source) = write_res {
-            // Keep `row_guard` armed so any failed or ambiguous row write invalidates the index.
-            return Err(ActivityStoreError::Kv(kv_io(
-                KvOperation::Write {
-                    primary: PRIMARY.to_string(),
-                    secondary: ACTIVITY_SECONDARY.to_string(),
-                    key,
-                },
-                source,
-            )));
+
+        let mut ops = extra_ops;
+        if let Some(meta) = &next_meta {
+            ops.push(put_op(
+                ACTIVITY_META_SECONDARY,
+                ACTIVITY_CHECKPOINT_KEY,
+                encode_activity_meta(meta),
+            ));
         }
-        row_guard.disarmed = true;
-        drop(row_guard);
+        ops.push(put_op(
+            ACTIVITY_SECONDARY,
+            key,
+            encode_activity_entry(&entry),
+        ));
+
+        let write_res = if let Some(next_meta) = next_meta {
+            let mut guard = MetaWriteGuard {
+                committed: false,
+                state: &mut state,
+            };
+            let res = self.kv.write_batch_kv(ops).await;
+            if res.is_ok() {
+                guard.state.meta = MetaCache::Loaded(next_meta);
+                guard.committed = true;
+            }
+            res
+        } else {
+            let mut guard = RowWriteGuard {
+                disarmed: false,
+                state: &mut state,
+            };
+            let res = self.kv.write_batch_kv(ops).await;
+            if res.is_ok() {
+                guard.disarmed = true;
+            }
+            res
+        };
+
+        if let Err(kv_err) = write_res {
+            if has_extra {
+                return Err(P::batch_write_err(kv_err));
+            }
+            on_pre_commit_kv_error.on_empty_extra_write_error(kv_err, id)?;
+            return Ok(ModifyOutcome::Unchanged);
+        }
 
         if let Err(arith_err) = state.record_upsert(IndexedEntry { delta, entry }) {
             state.invalidate_index();
-            return Err(ActivityStoreError::Arithmetic(arith_err));
+            on_pre_commit_kv_error.on_post_commit_arith_error(arith_err, id, has_extra)?;
+            return Ok(ModifyOutcome::Written);
         }
         Ok(ModifyOutcome::Written)
     }
 
-    /// Updates `close_txs_<channel_id>` then `cc_<channel_id>` under the writer lock; replay
-    /// covers a crash between the two writes.
+    /// Atomically updates `close_txs_<channel_id>`, optional checkpoint unpend, and
+    /// `cc_<channel_id>` under the writer lock.
     ///
     /// Corrupt existing metadata or close rows are passed over without overwriting bytes and mark
     /// `corrupt_rows_present = true`.
@@ -1759,36 +2010,53 @@ impl ActivityStore {
             return Err(ActivityStoreError::InvalidEntry { id });
         }
         let delta = entry.net_delta().map_err(ActivityStoreError::Arithmetic)?;
+        let next_meta =
+            next_meta_clearing_pending_delete(loaded_meta.as_ref(), &id, existing_present)?;
 
+        let mut ops = Vec::with_capacity(3);
         if next_txs != existing_txs {
-            write_close_txs_raw(&self.kv, &meta_key, &next_txs).await?;
+            ops.push(put_op(
+                ACTIVITY_META_SECONDARY,
+                meta_key,
+                encode_channel_close_txs(&next_txs),
+            ));
         }
-        clear_pending_delete_before_write(
-            &self.kv,
-            &mut state,
-            loaded_meta.as_ref(),
-            &id,
-            existing_present,
-        )
-        .await?;
+        if let Some(meta) = &next_meta {
+            ops.push(put_op(
+                ACTIVITY_META_SECONDARY,
+                ACTIVITY_CHECKPOINT_KEY,
+                encode_activity_meta(meta),
+            ));
+        }
+        ops.push(put_op(
+            ACTIVITY_SECONDARY,
+            entry_key,
+            encode_activity_entry(&entry),
+        ));
 
-        let mut row_guard = RowWriteGuard {
-            disarmed: false,
-            state: &mut state,
+        let write_res = if let Some(next_meta) = next_meta {
+            let mut guard = MetaWriteGuard {
+                committed: false,
+                state: &mut state,
+            };
+            let res = self.kv.write_batch_kv(ops).await;
+            if res.is_ok() {
+                guard.state.meta = MetaCache::Loaded(next_meta);
+                guard.committed = true;
+            }
+            res
+        } else {
+            let mut guard = RowWriteGuard {
+                disarmed: false,
+                state: &mut state,
+            };
+            let res = self.kv.write_batch_kv(ops).await;
+            if res.is_ok() {
+                guard.disarmed = true;
+            }
+            res
         };
-        let write_res = row_guard_write(&self.kv, &entry_key, encode_activity_entry(&entry)).await;
-        if let Err(source) = write_res {
-            return Err(ActivityStoreError::Kv(kv_io(
-                KvOperation::Write {
-                    primary: PRIMARY.to_string(),
-                    secondary: ACTIVITY_SECONDARY.to_string(),
-                    key: entry_key,
-                },
-                source,
-            )));
-        }
-        row_guard.disarmed = true;
-        drop(row_guard);
+        write_res.map_err(ActivityStoreError::Kv)?;
 
         if let Err(arith_err) = state.record_upsert(IndexedEntry { delta, entry }) {
             state.invalidate_index();
@@ -2218,7 +2486,7 @@ impl ActivityStore {
         Ok(ResumeOutcome::Deleted { count: deleted })
     }
 
-    /// Runs one bounded two-phase checkpoint batch under the writer lock.
+    /// Runs one bounded checkpoint batch under the writer lock.
     ///
     /// Callers must invoke this only after acknowledging the triggering node event.
     pub(crate) async fn run_checkpoint_step(
@@ -2259,25 +2527,38 @@ impl ActivityStore {
             CheckpointPlan::Prune {
                 folded_ids,
                 folded_delta,
-                phase1_meta,
                 phase2_meta,
             } => {
                 if let ScanState::Ready(index) = &state.scan {
                     let _ = apply_checkpoint_phase1_to_settled_sum(index.settled_sum, folded_delta)
                         .map_err(ActivityStoreError::Arithmetic)?;
                 }
-                persist_meta(&self.kv, &mut state, phase1_meta).await?;
-                if let ScanState::Ready(index) = &mut state.scan
+                let mut ops = Vec::with_capacity(folded_ids.len().saturating_mul(2) + 1);
+                for &id in &folded_ids {
+                    push_prune_delete_ops(&mut ops, id);
+                }
+                ops.push(put_op(
+                    ACTIVITY_META_SECONDARY,
+                    ACTIVITY_CHECKPOINT_KEY,
+                    encode_activity_meta(&phase2_meta),
+                ));
+                let mut guard = MetaWriteGuard {
+                    committed: false,
+                    state: &mut state,
+                };
+                self.kv
+                    .write_batch_kv(ops)
+                    .await
+                    .map_err(ActivityStoreError::Kv)?;
+                guard.state.meta = MetaCache::Loaded(phase2_meta);
+                if let ScanState::Ready(index) = &mut guard.state.scan
                     && let Err(arith_err) = index.apply_phase1_prune(&folded_ids, folded_delta)
                 {
-                    state.invalidate_index();
+                    guard.state.invalidate_index();
+                    guard.committed = true;
                     return Err(ActivityStoreError::Arithmetic(arith_err));
                 }
-
-                for id in &folded_ids {
-                    remove_entry_raw(&self.kv, *id).await?;
-                }
-                persist_meta(&self.kv, &mut state, phase2_meta).await?;
+                guard.committed = true;
                 Ok(CheckpointStepOutcome::Pruned {
                     folded_count: folded_ids.len(),
                     folded_delta,
@@ -2446,28 +2727,80 @@ impl ActivityStore {
         else {
             return Ok(0);
         };
-        let keys: Vec<ActivityId> = pending_delete.keys().copied().collect();
-        for id in &keys {
-            remove_entry_raw(&self.kv, *id).await?;
-            state.record_delete_if_building(*id);
+        let total_deleted = pending_delete.len();
+        let mut chunks: Vec<(Vec<ActivityId>, Vec<BatchOp>)> = Vec::new();
+        let mut current_ids = Vec::new();
+        let mut current_ops = Vec::new();
+        for &id in pending_delete.keys() {
+            let cost = if matches!(id, ActivityId::ChannelClose(_)) {
+                2
+            } else {
+                1
+            };
+            if current_ops.len() + cost > MAX_BATCH_OPS {
+                chunks.push((
+                    std::mem::take(&mut current_ids),
+                    std::mem::take(&mut current_ops),
+                ));
+            }
+            current_ids.push(id);
+            push_prune_delete_ops(&mut current_ops, id);
         }
-        persist_meta(&self.kv, state, cleared_meta).await?;
-        Ok(keys.len())
+        if !current_ops.is_empty() {
+            chunks.push((current_ids, current_ops));
+        }
+        let meta_op = put_op(
+            ACTIVITY_META_SECONDARY,
+            ACTIVITY_CHECKPOINT_KEY,
+            encode_activity_meta(&cleared_meta),
+        );
+        match chunks.last_mut() {
+            Some((_, last_ops)) if last_ops.len() < MAX_BATCH_OPS => {
+                last_ops.push(meta_op);
+            }
+            _ => {
+                chunks.push((Vec::new(), vec![meta_op]));
+            }
+        }
+        let mut guard = MetaWriteGuard {
+            committed: false,
+            state,
+        };
+        for (chunk_ids, ops) in chunks {
+            self.kv
+                .write_batch_kv(ops)
+                .await
+                .map_err(ActivityStoreError::Kv)?;
+            for id in chunk_ids {
+                guard.state.record_delete_if_building(id);
+            }
+        }
+        guard.state.meta = MetaCache::Loaded(cleared_meta);
+        guard.committed = true;
+        Ok(total_deleted)
     }
 }
 
-async fn clear_pending_delete_before_write(
-    kv: &KvStore,
-    state: &mut WriterState,
+fn push_prune_delete_ops(ops: &mut Vec<BatchOp>, id: ActivityId) {
+    ops.push(remove_op(ACTIVITY_SECONDARY, id.to_string()));
+    if let ActivityId::ChannelClose(channel_id) = id {
+        ops.push(remove_op(
+            ACTIVITY_META_SECONDARY,
+            close_txs_key(channel_id),
+        ));
+    }
+}
+
+fn next_meta_clearing_pending_delete(
     loaded_meta: Option<&ActivityMeta>,
     id: &ActivityId,
     existing_present: bool,
-) -> Result<(), ActivityStoreError> {
+) -> Result<Option<ActivityMeta>, ActivityStoreError> {
     let Some(meta) = loaded_meta else {
-        return Ok(());
+        return Ok(None);
     };
     if !meta.pending_delete.contains_key(id) {
-        return Ok(());
+        return Ok(None);
     }
     let mut next_meta = meta.clone();
     if existing_present {
@@ -2476,7 +2809,7 @@ async fn clear_pending_delete_before_write(
         // Phase 2 already removed the row from disk, so keep its folded delta and count.
         next_meta.pending_delete.remove(id);
     }
-    persist_meta(kv, state, next_meta).await
+    Ok(Some(next_meta))
 }
 
 async fn persist_meta(
@@ -2554,30 +2887,6 @@ async fn read_existing_close_txs(
             Ok(txs) => Ok(ExistingCloseTxs::Present(txs)),
         },
     }
-}
-
-async fn write_close_txs_raw(
-    kv: &KvStore,
-    key: &str,
-    close_txs: &ChannelCloseTxs,
-) -> Result<(), ActivityStoreError> {
-    kv.write(
-        PRIMARY,
-        ACTIVITY_META_SECONDARY,
-        key,
-        encode_channel_close_txs(close_txs),
-    )
-    .await
-    .map_err(|source| {
-        ActivityStoreError::Kv(kv_io(
-            KvOperation::Write {
-                primary: PRIMARY.to_string(),
-                secondary: ACTIVITY_META_SECONDARY.to_string(),
-                key: key.to_string(),
-            },
-            source,
-        ))
-    })
 }
 
 enum ExistingRow {
@@ -2916,31 +3225,6 @@ async fn write_meta_raw(kv: &KvStore, meta: &ActivityMeta) -> Result<(), Activit
             source,
         ))
     })
-}
-
-async fn remove_entry_raw(kv: &KvStore, id: ActivityId) -> Result<(), ActivityStoreError> {
-    let key = id.to_string();
-    kv.remove(PRIMARY, ACTIVITY_SECONDARY, &key)
-        .await
-        .map_err(|source| {
-            ActivityStoreError::Kv(kv_io(
-                KvOperation::Remove {
-                    primary: PRIMARY.to_string(),
-                    secondary: ACTIVITY_SECONDARY.to_string(),
-                    key,
-                },
-                source,
-            ))
-        })?;
-    if let ActivityId::ChannelClose(channel_id) = id {
-        let meta_key = close_txs_key(channel_id);
-        if let Err(source) = kv.remove(PRIMARY, ACTIVITY_META_SECONDARY, &meta_key).await {
-            log::warn!(
-                "removing channel close metadata {PRIMARY}/{ACTIVITY_META_SECONDARY}/{meta_key} after folding {id}: {source}"
-            );
-        }
-    }
-    Ok(())
 }
 
 enum ScannedKey {
@@ -4118,10 +4402,63 @@ mod tests {
             });
         }
 
+        /// Seeds a legacy pre-batching Phase 1 checkpoint (`pending_delete` populated on disk and
+        /// optionally `already_deleted` rows removed) to test `ResumeDelete` and unpending.
+        async fn seed_legacy_phase1_meta(
+            store: &ActivityStore,
+            cap: MaxActivityEntries,
+            now_secs: u64,
+            already_deleted: usize,
+        ) {
+            let mut state = store.writer.lock().await;
+            let meta = store.ensure_meta_strict(&mut state).await.unwrap();
+            let entries = match &state.scan {
+                ScanState::Ready(index) => index.entries_oldest_first(),
+                ScanState::Building { .. } => panic!("index must be scanned first"),
+            };
+            let CheckpointPlan::Prune {
+                folded_ids,
+                folded_delta,
+                phase2_meta,
+            } = plan_checkpoint(&meta, cap, &entries, now_secs).unwrap()
+            else {
+                panic!("expected CheckpointPlan::Prune");
+            };
+            let pending_delete = folded_ids
+                .iter()
+                .map(|id| {
+                    let entry = entries
+                        .iter()
+                        .find(|entry| entry.id() == *id)
+                        .expect("folded id must exist in entries");
+                    let Priced::Known(delta) = entry.net_delta().unwrap() else {
+                        panic!("folded entry must have known delta");
+                    };
+                    (*id, delta)
+                })
+                .collect();
+            let phase1_meta = ActivityMeta {
+                pending_delete,
+                ..phase2_meta
+            };
+            write_meta_raw(&store.kv, &phase1_meta).await.unwrap();
+            state.meta = MetaCache::Loaded(phase1_meta);
+            if let ScanState::Ready(index) = &mut state.scan {
+                index.apply_phase1_prune(&folded_ids, folded_delta).unwrap();
+            }
+            for id in folded_ids.iter().take(already_deleted) {
+                store
+                    .kv
+                    .remove(PRIMARY, ACTIVITY_SECONDARY, &id.to_string())
+                    .await
+                    .unwrap();
+            }
+        }
+
         #[test]
         fn sqlite_crash_between_phase1_and_phase2_resumes_without_double_counting() {
-            for fail_at in [1_usize, 11_usize] {
-                let dir = TempDataDir::new(&format!("activity-crash-p2-{fail_at}"));
+            for already_deleted in [0_usize, 10_usize] {
+                let dir = TempDataDir::new(&format!("activity-crash-p2-{already_deleted}"));
                 let cap = MaxActivityEntries::new(50).unwrap();
                 let total_balance = Msat(60 * 1_000);
                 block_on(async {
@@ -4137,12 +4474,20 @@ mod tests {
                     store.run_index_scan().await.unwrap();
                     set_opening_balance(&store, SignedMsat::ZERO).await;
 
-                    state.lock().unwrap().fail_remove_at = Some(fail_at);
+                    // Atomic prune rollback: failing any remove aborts the entire batch.
+                    state.lock().unwrap().fail_remove_at = Some(1);
                     assert!(matches!(
                         store.run_checkpoint_step(cap, 100).await,
                         Err(ActivityStoreError::Kv(_))
                     ));
+                    state.lock().unwrap().fail_remove_at = None;
+                    let after_rollback = store.read_meta().await.unwrap();
+                    assert_eq!(after_rollback.checkpoint_count, 0);
+                    assert!(after_rollback.pending_delete.is_empty());
+                    store.run_index_scan().await.unwrap();
 
+                    // Legacy Phase 1/2 crash recovery still resumes without double counting.
+                    seed_legacy_phase1_meta(&store, cap, 100, already_deleted).await;
                     let snap = store.index_snapshot().await;
                     let meta = snap.meta.unwrap();
                     assert_eq!(meta.checkpoint_count, 50);
@@ -4271,7 +4616,7 @@ mod tests {
             let cc_late_sweep = cc_entry(cc_id, 95_000);
 
             block_on(async {
-                let (kv, state, _, _) = open_kv(&dir);
+                let (kv, ..) = open_kv(&dir);
                 init_schema(&kv, Network::Regtest, false).await.unwrap();
                 let store = ActivityStore::new(kv);
                 store.upsert_entry(ls_failed).await.unwrap();
@@ -4282,11 +4627,7 @@ mod tests {
                 store.run_index_scan().await.unwrap();
                 set_opening_balance(&store, SignedMsat(100_000)).await;
 
-                state.lock().unwrap().fail_remove_at = Some(1);
-                assert!(matches!(
-                    store.run_checkpoint_step(cap, 500).await,
-                    Err(ActivityStoreError::Kv(_))
-                ));
+                seed_legacy_phase1_meta(&store, cap, 500, 0).await;
                 drop(store);
 
                 let (kv, state, _, _) = open_kv(&dir);
@@ -4365,7 +4706,7 @@ mod tests {
             };
 
             block_on(async {
-                let (kv, state, _, _) = open_kv(&dir);
+                let (kv, ..) = open_kv(&dir);
                 init_schema(&kv, Network::Regtest, false).await.unwrap();
                 let store = ActivityStore::new(kv);
                 store.upsert_entry(ls_first).await.unwrap();
@@ -4375,10 +4716,8 @@ mod tests {
                 store.run_index_scan().await.unwrap();
                 set_opening_balance(&store, SignedMsat(10_000)).await;
 
-                state.lock().unwrap().fail_remove_at = Some(1);
-                assert!(store.run_checkpoint_step(cap, 100).await.is_err());
+                seed_legacy_phase1_meta(&store, cap, 100, 0).await;
 
-                state.lock().unwrap().fail_remove_at = None;
                 assert!(matches!(
                     store.upsert_entry(ls_updated).await.unwrap(),
                     UpsertOutcome::Written
@@ -4708,7 +5047,7 @@ mod tests {
                 let store = ActivityStore::new(kv);
                 assert_eq!(
                     store.resume_pending_delete(200).await.unwrap(),
-                    ResumeOutcome::Deleted { count: 49 }
+                    ResumeOutcome::Idle
                 );
                 store.run_index_scan().await.unwrap();
                 assert_eq!(
@@ -4738,7 +5077,7 @@ mod tests {
             let cc_late_sweep = cc_entry(cc_id, 95_000);
 
             block_on(async {
-                let (kv, state, ..) = open_kv(&dir);
+                let (kv, ..) = open_kv(&dir);
                 init_schema(&kv, Network::Regtest, false).await.unwrap();
                 let store = ActivityStore::new(kv);
                 store.upsert_entry(cc_initial).await.unwrap();
@@ -4748,9 +5087,8 @@ mod tests {
                 store.run_index_scan().await.unwrap();
                 set_opening_balance(&store, SignedMsat(100_000)).await;
 
-                state.lock().unwrap().fail_remove_at = Some(11);
-                assert!(store.run_checkpoint_step(cap, 100).await.is_err());
-                // Find the key Phase 2 already removed from SQLite before failing at #11.
+                seed_legacy_phase1_meta(&store, cap, 100, 10).await;
+                // Find a key legacy Phase 2 already removed from SQLite before crashing.
                 let removed_id = {
                     let meta = store.read_meta().await.unwrap();
                     let mut found = None;
@@ -4817,8 +5155,8 @@ mod tests {
 
         #[test]
         fn sqlite_unpend_then_row_write_failure_stays_consistent() {
-            for fail_remove_at in [1_usize, 11_usize] {
-                let dir = TempDataDir::new(&format!("activity-unpend-fail-{fail_remove_at}"));
+            for already_deleted in [0_usize, 10_usize] {
+                let dir = TempDataDir::new(&format!("activity-unpend-fail-{already_deleted}"));
                 let cap = MaxActivityEntries::new(50).unwrap();
                 block_on(async {
                     let (kv, state, ..) = open_kv(&dir);
@@ -4830,15 +5168,13 @@ mod tests {
                     store.run_index_scan().await.unwrap();
                     set_opening_balance(&store, SignedMsat::ZERO).await;
 
-                    state.lock().unwrap().fail_remove_at = Some(fail_remove_at);
-                    assert!(store.run_checkpoint_step(cap, 100).await.is_err());
-                    state.lock().unwrap().fail_remove_at = None;
+                    seed_legacy_phase1_meta(&store, cap, 100, already_deleted).await;
 
                     let meta_before = store.read_meta().await.unwrap();
                     let mut target = None;
                     for id in meta_before.pending_delete.keys() {
                         let exists = store.read_entry(*id).await.unwrap().is_some();
-                        if (fail_remove_at == 1 && exists) || (fail_remove_at == 11 && !exists) {
+                        if (already_deleted == 0 && exists) || (already_deleted == 10 && !exists) {
                             target = Some(*id);
                             break;
                         }
@@ -5160,6 +5496,635 @@ mod tests {
                     store.read_entry(lr_entry(2, 2_000).id()).await.unwrap(),
                     Some(lr_entry(2, 2_000))
                 );
+            });
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "exercises all modify_entry_with_extra_ops pre-commit, defect, empty-op, write-fail, and post-commit index rules"
+        )]
+        fn modify_entry_with_extra_ops_covers_pre_commit_defects_empty_ops_and_post_commit_index_error()
+         {
+            let dir = TempDataDir::new("activity-modify-extra-ops");
+            block_on(async {
+                let (kv, state, ..) = open_kv(&dir);
+                init_schema(&kv, Network::Regtest, false).await.unwrap();
+                let store = ActivityStore::new(kv.clone());
+                store.run_index_scan().await.unwrap();
+
+                let extra = |tag: &str, val: &[u8]| {
+                    vec![put_op(
+                        crate::kv::SENDS_SECONDARY,
+                        format!("extra_{tag}"),
+                        val.to_vec(),
+                    )]
+                };
+                let read_extra = |kv: &KvStore, tag: &str| {
+                    let kv = kv.clone();
+                    let key = format!("extra_{tag}");
+                    async move {
+                        kv.read_optional(PRIMARY, crate::kv::SENDS_SECONDARY, &key)
+                            .await
+                            .unwrap()
+                    }
+                };
+
+                // 1. Unchanged (`f` returns None and `f` returns identical entry) still commits extra_ops.
+                let entry1 = lr_entry(1, 1_000);
+                store.upsert_entry(entry1.clone()).await.unwrap();
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            entry1.id(),
+                            extra("none", b"v1"),
+                            PreCommitActivityFailure::AbortBatch,
+                            |_| None,
+                        )
+                        .await
+                        .unwrap(),
+                    ModifyOutcome::Unchanged
+                ));
+                assert_eq!(read_extra(&kv, "none").await, Some(b"v1".to_vec()));
+
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            entry1.id(),
+                            extra("same", b"v2"),
+                            PreCommitActivityFailure::AbortBatch,
+                            |existing| existing,
+                        )
+                        .await
+                        .unwrap(),
+                    ModifyOutcome::Unchanged
+                ));
+                assert_eq!(read_extra(&kv, "same").await, Some(b"v2".to_vec()));
+
+                // 2. Corrupt existing row marks corrupt and commits extra_ops alone.
+                let corrupt_id = lr_entry(2, 1_000).id();
+                kv.write(
+                    PRIMARY,
+                    ACTIVITY_SECONDARY,
+                    &corrupt_id.to_string(),
+                    vec![0xff],
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            corrupt_id,
+                            extra("corrupt", b"v3"),
+                            PreCommitActivityFailure::AbortBatch,
+                            |_| Some(lr_entry(2, 2_000)),
+                        )
+                        .await
+                        .unwrap(),
+                    ModifyOutcome::PassedOverCorrupt { id, .. } if id == corrupt_id
+                ));
+                assert_eq!(read_extra(&kv, "corrupt").await, Some(b"v3".to_vec()));
+                assert!(store.index_snapshot().await.corrupt_rows_present);
+
+                // 3. InvalidEntry (wrong id) and Arithmetic (overflowing net_delta) commit extra_ops alone.
+                let invalid_id = lr_entry(3, 1_000).id();
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            invalid_id,
+                            extra("invalid", b"v4"),
+                            PreCommitActivityFailure::AbortBatch,
+                            |_| Some(lr_entry(99, 1_000)),
+                        )
+                        .await
+                        .unwrap(),
+                    ModifyOutcome::Unchanged
+                ));
+                assert_eq!(read_extra(&kv, "invalid").await, Some(b"v4".to_vec()));
+
+                let arith_id = ActivityId::ChannelClose(channel_id(0x33));
+                let overflowing_cc = ActivityEntry {
+                    created_at_secs: 3,
+                    finalized: true,
+                    kind: ActivityKind::ChannelClose {
+                        channel_id: channel_id(0x33),
+                        claimed: SignedMsat(i128::MIN),
+                        closing_type: ClosingType::Cooperative {
+                            channel_balance: Some(Msat(1)),
+                        },
+                        fee: Some(Msat(1)),
+                        funding_txo: None,
+                        status: CloseActivityStatus::Settled,
+                        unlock_height: None,
+                    },
+                };
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            arith_id,
+                            extra("arith", b"v5"),
+                            PreCommitActivityFailure::AbortBatch,
+                            |_| Some(overflowing_cc),
+                        )
+                        .await
+                        .unwrap(),
+                    ModifyOutcome::Unchanged
+                ));
+                assert_eq!(read_extra(&kv, "arith").await, Some(b"v5".to_vec()));
+
+                // 4. Pre-commit transient KV read error: AbortBatch vs CommitExtraOpsOnly (empty & non-empty).
+                let read_fail_id = lr_entry(4, 1_000).id();
+                state.lock().unwrap().fail_read_io = Some((
+                    PRIMARY.into(),
+                    ACTIVITY_SECONDARY.into(),
+                    read_fail_id.to_string(),
+                ));
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            read_fail_id,
+                            extra("abort_nonempty", b"v6"),
+                            PreCommitActivityFailure::AbortBatch,
+                            |_| Some(lr_entry(4, 1_000)),
+                        )
+                        .await,
+                    Err(ModifyBatchError::Activity(ActivityStoreError::Kv(_)))
+                ));
+                assert_eq!(read_extra(&kv, "abort_nonempty").await, None);
+
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            read_fail_id,
+                            Vec::new(),
+                            PreCommitActivityFailure::AbortBatch,
+                            |_| Some(lr_entry(4, 1_000)),
+                        )
+                        .await,
+                    Err(ModifyBatchError::Activity(ActivityStoreError::Kv(_)))
+                ));
+
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            read_fail_id,
+                            extra("commit_only", b"v7"),
+                            PreCommitActivityFailure::CommitExtraOpsOnly,
+                            |_| Some(lr_entry(4, 1_000)),
+                        )
+                        .await
+                        .unwrap(),
+                    ModifyOutcome::Unchanged
+                ));
+                assert_eq!(read_extra(&kv, "commit_only").await, Some(b"v7".to_vec()));
+
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            read_fail_id,
+                            Vec::new(),
+                            PreCommitActivityFailure::CommitExtraOpsOnly,
+                            |_| Some(lr_entry(4, 1_000)),
+                        )
+                        .await
+                        .unwrap(),
+                    ModifyOutcome::Unchanged
+                ));
+                state.lock().unwrap().fail_read_io = None;
+
+                // 5. Failed write_batch always surfaces as BatchWrite error (even under CommitExtraOpsOnly).
+                let write_fail_id = lr_entry(5, 1_000).id();
+                state.lock().unwrap().fail_write_key = Some((
+                    PRIMARY.into(),
+                    ACTIVITY_SECONDARY.into(),
+                    write_fail_id.to_string(),
+                ));
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            write_fail_id,
+                            extra("write_fail", b"v8"),
+                            PreCommitActivityFailure::CommitExtraOpsOnly,
+                            |_| Some(lr_entry(5, 1_000)),
+                        )
+                        .await,
+                    Err(ModifyBatchError::BatchWrite(KvError::Io { .. }))
+                ));
+                assert_eq!(read_extra(&kv, "write_fail").await, None);
+                assert!(!store.index_snapshot().await.index_ready);
+                state.lock().unwrap().fail_write_key = None;
+
+                // 6. Post-commit index arithmetic error invalidates index without failing committed money write.
+                store.run_index_scan().await.unwrap();
+                {
+                    let mut guard = store.writer.lock().await;
+                    let ScanState::Ready(ref mut index) = guard.scan else {
+                        panic!("expected ready index");
+                    };
+                    index.settled_sum = SignedMsat(i128::MAX);
+                }
+                let post_commit_id = lr_entry(6, 1_000).id();
+                assert!(matches!(
+                    store
+                        .modify_entry_with_extra_ops(
+                            post_commit_id,
+                            extra("post_commit", b"v9"),
+                            PreCommitActivityFailure::AbortBatch,
+                            |_| Some(lr_entry(6, 1_000)),
+                        )
+                        .await
+                        .unwrap(),
+                    ModifyOutcome::Written
+                ));
+                assert_eq!(read_extra(&kv, "post_commit").await, Some(b"v9".to_vec()));
+                assert_eq!(
+                    store.read_entry(post_commit_id).await.unwrap(),
+                    Some(lr_entry(6, 1_000))
+                );
+                assert!(!store.index_snapshot().await.index_ready);
+            });
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "tests atomic cc_+close_txs_ prune and >500-entry legacy ResumeDelete chunking"
+        )]
+        fn sqlite_prune_removes_close_txs_atomically_and_chunks_large_legacy_resume() {
+            struct RecordingBatchStore {
+                batches: Arc<StdMutex<Vec<Vec<BatchOp>>>>,
+                inner: SqliteStore,
+            }
+            impl KVStore for RecordingBatchStore {
+                fn read(
+                    &self,
+                    p: &str,
+                    s: &str,
+                    k: &str,
+                ) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send
+                {
+                    self.inner.read(p, s, k)
+                }
+                fn write(
+                    &self,
+                    p: &str,
+                    s: &str,
+                    k: &str,
+                    buf: Vec<u8>,
+                ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+                    self.inner.write(p, s, k, buf)
+                }
+                fn remove(
+                    &self,
+                    p: &str,
+                    s: &str,
+                    k: &str,
+                    lazy: bool,
+                ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+                    self.inner.remove(p, s, k, lazy)
+                }
+                fn list(
+                    &self,
+                    p: &str,
+                    s: &str,
+                ) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send
+                {
+                    self.inner.list(p, s)
+                }
+            }
+            impl PaginatedKVStore for RecordingBatchStore {
+                fn list_paginated(
+                    &self,
+                    p: &str,
+                    s: &str,
+                    tok: Option<PageToken>,
+                ) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+                {
+                    self.inner.list_paginated(p, s, tok)
+                }
+            }
+            impl tender_ldk_engine::io::BatchKVStore for RecordingBatchStore {
+                fn write_batch(
+                    &self,
+                    ops: Vec<BatchOp>,
+                ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+                    self.batches.lock().unwrap().push(ops.clone());
+                    self.inner.write_batch(ops)
+                }
+            }
+
+            // Part A: pruning cc_<chan> removes close_txs_<chan> in the same atomic batch,
+            // and rolling back leaves both untouched.
+            let dir_a = TempDataDir::new("activity-prune-close-txs");
+            let cap = MaxActivityEntries::new(50).unwrap();
+            let cc_id = channel_id(0xa1);
+            let close_meta_key = close_txs_key(cc_id);
+            let close_txs = ChannelCloseTxs {
+                close_txid: Some(Txid::from_byte_array([0x71; 32])),
+                settled_at_height: Some(100),
+                txs: BTreeMap::new(),
+            };
+            block_on(async {
+                let (kv, state, ..) = open_kv(&dir_a);
+                init_schema(&kv, Network::Regtest, false).await.unwrap();
+                let store = ActivityStore::new(kv.clone());
+                store
+                    .update_channel_close(cc_id, |_, _, _| {
+                        Some((cc_entry(cc_id, 90_000), close_txs.clone()))
+                    })
+                    .await
+                    .unwrap();
+                for seq in 2..=60_u64 {
+                    store.upsert_entry(lr_entry(seq, 1_000)).await.unwrap();
+                }
+                store.run_index_scan().await.unwrap();
+                set_opening_balance(&store, SignedMsat(100_000)).await;
+
+                state.lock().unwrap().fail_remove_at = Some(2);
+                assert!(store.run_checkpoint_step(cap, 100).await.is_err());
+                state.lock().unwrap().fail_remove_at = None;
+                assert!(
+                    store
+                        .read_entry(ActivityId::ChannelClose(cc_id))
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(
+                    kv.read_optional(PRIMARY, ACTIVITY_META_SECONDARY, &close_meta_key)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+
+                store.run_index_scan().await.unwrap();
+                let outcome = store.run_checkpoint_step(cap, 200).await.unwrap();
+                assert!(matches!(
+                    outcome,
+                    CheckpointStepOutcome::Pruned {
+                        folded_count: 50,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    store
+                        .read_entry(ActivityId::ChannelClose(cc_id))
+                        .await
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(
+                    kv.read_optional(PRIMARY, ACTIVITY_META_SECONDARY, &close_meta_key)
+                        .await
+                        .unwrap(),
+                    None
+                );
+            });
+
+            // Part B: legacy ResumeDelete with 505 ChannelClose entries (1010 deletes + 1 meta)
+            // chunks at MAX_BATCH_OPS, keeping companion close_txs_<chan> in the same chunk and
+            // writing cleared_meta only in the final chunk.
+            let dir_b = TempDataDir::new("activity-legacy-resume-chunk");
+            let batches = Arc::new(StdMutex::new(Vec::new()));
+            let (_, kv) = SharedStore::pair(RecordingBatchStore {
+                batches: Arc::clone(&batches),
+                inner: open_sqlite(&dir_b),
+            });
+            block_on(async {
+                init_schema(&kv, Network::Regtest, false).await.unwrap();
+                let mut pending_delete = BTreeMap::new();
+                let mut seed_ops = Vec::new();
+                for i in 0..505_u16 {
+                    let mut raw = [0_u8; 32];
+                    raw[..2].copy_from_slice(&i.to_be_bytes());
+                    let cid = ChannelId(raw);
+                    let id = ActivityId::ChannelClose(cid);
+                    pending_delete.insert(id, SignedMsat(-1_000));
+                    seed_ops.push(put_op(
+                        ACTIVITY_SECONDARY,
+                        id.to_string(),
+                        encode_activity_entry(&cc_entry(cid, 99_000)),
+                    ));
+                    seed_ops.push(put_op(
+                        ACTIVITY_META_SECONDARY,
+                        close_txs_key(cid),
+                        encode_channel_close_txs(&close_txs),
+                    ));
+                    if seed_ops.len() >= 500 {
+                        kv.write_batch_kv(std::mem::take(&mut seed_ops))
+                            .await
+                            .unwrap();
+                    }
+                }
+                if !seed_ops.is_empty() {
+                    kv.write_batch_kv(seed_ops).await.unwrap();
+                }
+                let legacy_meta = ActivityMeta {
+                    opening_balance: Some(SignedMsat(1_000_000)),
+                    checkpoint_balance: SignedMsat(-505_000),
+                    checkpoint_count: 505,
+                    updated_at_secs: 50,
+                    pending_delete,
+                };
+                write_meta_raw(&kv, &legacy_meta).await.unwrap();
+                batches.lock().unwrap().clear();
+
+                let store = ActivityStore::new(kv.clone());
+                assert_eq!(
+                    store.resume_pending_delete(300).await.unwrap(),
+                    ResumeOutcome::Deleted { count: 505 }
+                );
+
+                let recorded = batches.lock().unwrap().clone();
+                assert_eq!(recorded.len(), 2, "1010 deletes + 1 meta spans 2 chunks");
+                for (idx, chunk) in recorded.iter().enumerate() {
+                    assert!(chunk.len() <= MAX_BATCH_OPS);
+                    let is_last = idx + 1 == recorded.len();
+                    let has_meta = chunk.iter().any(|op| {
+                        matches!(
+                            op,
+                            BatchOp::Put {
+                                secondary_namespace,
+                                key,
+                                ..
+                            } if secondary_namespace == ACTIVITY_META_SECONDARY
+                                && key == ACTIVITY_CHECKPOINT_KEY
+                        )
+                    });
+                    assert_eq!(
+                        has_meta, is_last,
+                        "cleared_meta must be only in final chunk"
+                    );
+                    // Every cc_<hex> remove in this chunk has its companion close_txs_<hex> in the same chunk.
+                    let cc_suffixes: BTreeSet<String> = chunk
+                        .iter()
+                        .filter_map(|op| match op {
+                            BatchOp::Remove {
+                                secondary_namespace,
+                                key,
+                                ..
+                            } if secondary_namespace == ACTIVITY_SECONDARY => {
+                                key.strip_prefix("cc_").map(str::to_string)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let meta_suffixes: BTreeSet<String> = chunk
+                        .iter()
+                        .filter_map(|op| match op {
+                            BatchOp::Remove {
+                                secondary_namespace,
+                                key,
+                                ..
+                            } if secondary_namespace == ACTIVITY_META_SECONDARY => {
+                                key.strip_prefix("close_txs_").map(str::to_string)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(cc_suffixes, meta_suffixes);
+                }
+                assert_eq!(
+                    kv.list(PRIMARY, ACTIVITY_SECONDARY).await.unwrap(),
+                    Vec::<String>::new()
+                );
+                assert_eq!(
+                    kv.list(PRIMARY, ACTIVITY_META_SECONDARY).await.unwrap(),
+                    vec![ACTIVITY_CHECKPOINT_KEY.to_string()]
+                );
+            });
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "defines cancellable batch store wrapper and tests prune cancellation + index rebuild"
+        )]
+        fn sqlite_cancelled_prune_batch_suspends_then_rebuilds_and_prunes() {
+            struct ParkAfterPruneCommit {
+                committed: Arc<Notify>,
+                inner: SqliteStore,
+                park_next_batch: Arc<AtomicBool>,
+                release: Arc<Notify>,
+            }
+            impl KVStore for ParkAfterPruneCommit {
+                fn read(
+                    &self,
+                    p: &str,
+                    s: &str,
+                    k: &str,
+                ) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send
+                {
+                    self.inner.read(p, s, k)
+                }
+                fn write(
+                    &self,
+                    p: &str,
+                    s: &str,
+                    k: &str,
+                    buf: Vec<u8>,
+                ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+                    self.inner.write(p, s, k, buf)
+                }
+                fn remove(
+                    &self,
+                    p: &str,
+                    s: &str,
+                    k: &str,
+                    lazy: bool,
+                ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+                    self.inner.remove(p, s, k, lazy)
+                }
+                fn list(
+                    &self,
+                    p: &str,
+                    s: &str,
+                ) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send
+                {
+                    self.inner.list(p, s)
+                }
+            }
+            impl PaginatedKVStore for ParkAfterPruneCommit {
+                fn list_paginated(
+                    &self,
+                    p: &str,
+                    s: &str,
+                    tok: Option<PageToken>,
+                ) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+                {
+                    self.inner.list_paginated(p, s, tok)
+                }
+            }
+            impl tender_ldk_engine::io::BatchKVStore for ParkAfterPruneCommit {
+                fn write_batch(
+                    &self,
+                    ops: Vec<BatchOp>,
+                ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+                    let park = self.park_next_batch.swap(false, Ordering::SeqCst);
+                    let committed = Arc::clone(&self.committed);
+                    let release = Arc::clone(&self.release);
+                    let fut = self.inner.write_batch(ops);
+                    async move {
+                        fut.await?;
+                        if park {
+                            committed.notify_one();
+                            release.notified().await;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+
+            let dir = TempDataDir::new("activity-cancel-prune");
+            let cap = MaxActivityEntries::new(50).unwrap();
+            let committed = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let park_next_batch = Arc::new(AtomicBool::new(false));
+            let (_, kv) = SharedStore::pair(ParkAfterPruneCommit {
+                committed: Arc::clone(&committed),
+                inner: open_sqlite(&dir),
+                park_next_batch: Arc::clone(&park_next_batch),
+                release: Arc::clone(&release),
+            });
+            block_on(async {
+                init_schema(&kv, Network::Regtest, false).await.unwrap();
+                let store = ActivityStore::new(kv);
+                for seq in 1..=60_u64 {
+                    store.upsert_entry(lr_entry(seq, 1_000)).await.unwrap();
+                }
+                store.run_index_scan().await.unwrap();
+                set_opening_balance(&store, SignedMsat::ZERO).await;
+
+                park_next_batch.store(true, Ordering::SeqCst);
+                let store_bg = store.clone();
+                let handle =
+                    tokio::spawn(async move { store_bg.run_checkpoint_step(cap, 100).await });
+                committed.notified().await;
+                handle.abort();
+                assert!(handle.await.unwrap_err().is_cancelled());
+
+                // MetaWriteGuard invalidated both meta and index on drop.
+                assert_eq!(
+                    store.run_checkpoint_step(cap, 150).await.unwrap(),
+                    CheckpointStepOutcome::SuspendedScanPending
+                );
+
+                // Rebuilding the index restores consistency and allows the next prune to succeed.
+                store.run_index_scan().await.unwrap();
+                assert_eq!(store.index_snapshot().await.entry_count, 10);
+                for seq in 61..=115_u64 {
+                    store.upsert_entry(lr_entry(seq, 1_000)).await.unwrap();
+                }
+                assert_eq!(
+                    store.run_checkpoint_step(cap, 200).await.unwrap(),
+                    CheckpointStepOutcome::Pruned {
+                        folded_count: 50,
+                        folded_delta: SignedMsat(50_000),
+                    }
+                );
+                let snap = store.index_snapshot().await;
+                assert_eq!(snap.entry_count, 15);
+                assert_eq!(snap.meta.as_ref().unwrap().checkpoint_count, 100);
             });
         }
     }

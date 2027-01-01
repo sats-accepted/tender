@@ -2,6 +2,7 @@
 //! the wallet's `tender/invoices` and `tender/open_invoices` records in LDK Node's store.
 
 use std::cell::LazyCell;
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
@@ -9,6 +10,7 @@ use tender_core::cursor::InvoiceCursor;
 use tender_core::error::ErrorKind;
 use tender_core::invoice::{InvoiceState as CoreState, Paid, WAKE_CAP, deadline, state, unexpired};
 use tender_core::scan::description_of;
+use tender_ldk_engine::io::MAX_BATCH_OPS;
 use tender_ldk_engine::lightning::io;
 use tender_ldk_engine::lightning::util::persist::PageToken;
 use tender_ldk_engine::lightning_invoice::Bolt11Invoice;
@@ -292,7 +294,7 @@ impl Invoice {
     }
 }
 
-/// Records `invoice` in `tender/open_invoices/<h>` first, then `tender/invoices/<h>` (spec 04).
+/// Atomically records `invoice` in `tender/open_invoices/<h>` and `tender/invoices/<h>` (spec 04).
 pub(crate) async fn record(
     kv: &KvStore,
     invoice: &Bolt11Invoice,
@@ -300,11 +302,16 @@ pub(crate) async fn record(
 ) -> Result<Option<Duration>, KvError> {
     let payment_hash = invoice.payment_hash();
     let ends = invoice.expires_at().and_then(deadline);
+    let mut ops = Vec::with_capacity(2);
     if let Some(ends) = ends {
-        kv.write_open_invoice(payment_hash, ends, capacity).await?;
+        ops.push(kv::write_open_invoice_op(payment_hash, ends, capacity));
     }
-    kv.write_invoice(payment_hash, &invoice.to_string(), None)
-        .await?;
+    ops.push(kv::write_invoice_op(
+        payment_hash,
+        &invoice.to_string(),
+        None,
+    ));
+    kv.write_batch_kv(ops).await?;
     Ok(ends)
 }
 
@@ -487,8 +494,8 @@ pub enum RepairError {
     },
 }
 
-/// Records `change` in `tender/invoices/<h>`; `Received` clears failure before removing
-/// `tender/open_invoices/<h>`, and undecodable records are left untouched (spec 04).
+/// Records `change` in `tender/invoices/<h>` and, for `Received`, removes `tender/open_invoices/<h>`
+/// atomically; undecodable records are left untouched (spec 04).
 pub(crate) async fn change(
     kv: &KvStore,
     payment_hash: PaymentHash,
@@ -510,18 +517,20 @@ pub(crate) async fn change(
         Ok(None) => return Ok(()),
         Ok(Some(record)) => record,
     };
+    let mut ops = Vec::with_capacity(2);
     match rewrite(record.failure, change) {
-        Rewrite::Clear => kv.write_invoice(payment_hash, &record.raw, None).await?,
+        Rewrite::Clear => ops.push(kv::write_invoice_op(payment_hash, &record.raw, None)),
         Rewrite::Keep => {}
-        Rewrite::Record(reason) => {
-            kv.write_invoice(payment_hash, &record.raw, Some(reason))
-                .await?;
-        }
+        Rewrite::Record(reason) => ops.push(kv::write_invoice_op(
+            payment_hash,
+            &record.raw,
+            Some(reason),
+        )),
     }
     if matches!(change, Change::Received) {
-        kv.remove_open_invoice(payment_hash).await?;
+        ops.push(kv::remove_open_invoice_op(payment_hash));
     }
-    Ok(())
+    kv.write_batch_kv(ops).await
 }
 
 /// Repairs `tender/open_invoices` on startup and returns active deadlines to watch (spec 04).
@@ -598,10 +607,14 @@ pub(crate) async fn repair_open_invoices_with(
             },
         }
     }
-    for payment_hash in removals {
-        kv.remove_open_invoice(payment_hash)
-            .await
-            .map_err(RepairError::Kv)?;
+    let mut seen = HashSet::with_capacity(removals.len());
+    removals.retain(|hash| seen.insert(*hash));
+    for chunk in removals.chunks(MAX_BATCH_OPS) {
+        let ops = chunk
+            .iter()
+            .map(|&hash| kv::remove_open_invoice_op(hash))
+            .collect();
+        kv.write_batch_kv(ops).await.map_err(RepairError::Kv)?;
     }
     Ok(deadlines)
 }
@@ -752,12 +765,24 @@ where
         }
     }
 
-    let mut remaining = removals.into_iter();
-    while let Some(payment_hash) = remaining.next() {
-        if let Err(error) = kv.remove_open_invoice(payment_hash).await {
-            let unresolved = std::iter::once(payment_hash).chain(remaining).collect();
+    let mut seen = HashSet::with_capacity(removals.len());
+    removals.retain(|hash| seen.insert(*hash));
+    for (chunk_idx, chunk) in removals.chunks(MAX_BATCH_OPS).enumerate() {
+        let Some(&failed) = chunk.first() else {
+            continue;
+        };
+        let ops = chunk
+            .iter()
+            .map(|&hash| kv::remove_open_invoice_op(hash))
+            .collect();
+        if let Err(error) = kv.write_batch_kv(ops).await {
+            let remaining_start = chunk_idx.saturating_mul(MAX_BATCH_OPS);
+            let unresolved = removals
+                .get(remaining_start..)
+                .map(<[PaymentHash]>::to_vec)
+                .unwrap_or_default();
             return Err(ExpireBatchError::Failed {
-                failed: payment_hash,
+                failed,
                 payment_hashes: unresolved,
                 source: Box::new(RecordError::Kv(error)),
             });
@@ -2019,11 +2044,11 @@ mod tests {
                 failed,
                 payment_hashes,
                 source,
-            } if failed == b
-                && payment_hashes == vec![b, c]
+            } if failed == a
+                && payment_hashes == vec![a, b, c]
                 && matches!(*source, RecordError::Kv(KvError::Io { .. }))
         ));
-        assert_eq!(block_on(kv.read_open_invoice(a)).unwrap(), None);
+        assert!(block_on(kv.read_open_invoice(a)).unwrap().is_some());
         assert!(block_on(kv.read_open_invoice(b)).unwrap().is_some());
         assert!(block_on(kv.read_open_invoice(c)).unwrap().is_some());
     }

@@ -1,7 +1,7 @@
 {
   "channels": [
     {
-      "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "channel_id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
       "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "state": "closing",
       "capacity_msat": "1000000000",
@@ -14,7 +14,7 @@
       "commitments": "anchors"
     },
     {
-      "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "channel_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
       "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "state": "offline",
       "capacity_msat": "1000000000",
@@ -27,7 +27,7 @@
       "commitments": "other"
     },
     {
-      "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "channel_id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
       "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "state": "opening",
       "capacity_msat": "1000000000",
@@ -40,7 +40,7 @@
       "commitments": null
     },
     {
-      "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
       "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "state": "usable",
       "capacity_msat": "1000000000",

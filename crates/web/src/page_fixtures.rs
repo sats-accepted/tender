@@ -11,15 +11,15 @@ use serde_json::{Value, json};
 use tender_api::{
     ActivityCheckpoint, ActivityCloseState, ActivityClosingType, ActivityEntry, ActivityKind,
     ActivityPage, ActivityPageItem, ActivitySpliceState, ActivityStatus, ActivityTxState, Address,
-    Balance, Changed, Channel, ChannelState, Channels, CloseFundingNeeded, Commitments,
-    EVENT_CHANNEL_CLOSED, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED,
-    EVENT_LAGGED, EVENT_NAMES, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
-    EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
-    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
-    EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
-    EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, FeePriority, HeldPart, Invoice,
-    InvoiceState, Lagged, LeftOutCoins, LnurlInvoice, MsatString, Node, OnchainPayment,
-    OnchainPaymentPreflight, OnchainPaymentSource, OnchainPaymentState,
+    Balance, Changed, Channel, ChannelState, Channels, CloseChannelResponse, CloseFundingNeeded,
+    CloseMode, Commitments, EVENT_CHANNEL_CLOSED, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID,
+    EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED, EVENT_NAMES, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
+    EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED,
+    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED,
+    EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee,
+    FeePriority, HeldPart, Invoice, InvoiceState, Lagged, LeftOutCoins, LnurlInvoice, MsatString,
+    Node, OnchainPayment, OnchainPaymentPreflight, OnchainPaymentSource, OnchainPaymentState,
     OnchainPaymentTierPreflight, OnchainTierOutcome, OnchainTierQuote, OnchainTierSource, Payment,
     PaymentPreflight, PaymentState, PendingPart, PreflightAttempt, PreflightFit, ProblemDetails,
     RoutingFeeEstimate, SignedMsatString,
@@ -197,6 +197,20 @@ fn balances() -> Vec<Balance> {
             onchain_synced_at: None,
             close_needs_coins: None,
         },
+        Balance {
+            spendable_msat: msat(0),
+            pending_msat: msat(0),
+            pending: Vec::new(),
+            uncounted: false,
+            synced_at: Some("2026-12-22T10:00:00Z".to_string()),
+            lightning_synced_at: Some("2026-12-22T10:00:00Z".to_string()),
+            onchain_synced_at: Some("2026-12-22T10:00:00Z".to_string()),
+            close_needs_coins: Some(CloseFundingNeeded {
+                min_msat: msat(546_000),
+                recommended_msat: msat(1_200_000),
+                unconfirmed_msat: msat(1_000_000),
+            }),
+        },
     ]
 }
 
@@ -224,9 +238,14 @@ fn held_parts() -> Vec<HeldPart> {
     parts
 }
 
-fn channel(state: ChannelState, commitments: Option<Commitments>, funded: bool) -> Channel {
+fn channel(
+    id: &str,
+    state: ChannelState,
+    commitments: Option<Commitments>,
+    funded: bool,
+) -> Channel {
     Channel {
-        channel_id: hash("cc"),
+        channel_id: hash(id),
         counterparty: format!("02{}", hash("dd")),
         state,
         capacity_msat: msat(1_000_000_000),
@@ -242,10 +261,15 @@ fn channel(state: ChannelState, commitments: Option<Commitments>, funded: bool) 
 
 fn channels() -> Channels {
     let channels = vec![
-        channel(ChannelState::Closing, Some(Commitments::Anchors), true),
-        channel(ChannelState::Offline, Some(Commitments::Other), true),
-        channel(ChannelState::Opening, None, false),
-        channel(ChannelState::Usable, Some(Commitments::ZeroFee), true),
+        channel(
+            "c0",
+            ChannelState::Closing,
+            Some(Commitments::Anchors),
+            true,
+        ),
+        channel("c1", ChannelState::Offline, Some(Commitments::Other), true),
+        channel("c2", ChannelState::Opening, None, false),
+        channel("c3", ChannelState::Usable, Some(Commitments::ZeroFee), true),
     ];
     covers(
         &channels,
@@ -268,6 +292,26 @@ fn channels() -> Channels {
         4,
     );
     Channels { channels }
+}
+
+fn close_responses() -> Vec<CloseChannelResponse> {
+    let modes = [CloseMode::Cooperative, CloseMode::Force];
+    covers(
+        &modes,
+        |mode| match mode {
+            CloseMode::Cooperative => 0,
+            CloseMode::Force => 1,
+        },
+        2,
+    );
+    modes
+        .into_iter()
+        .map(|requested_mode| CloseChannelResponse {
+            channel_id: hash("c3"),
+            counterparty: format!("02{}", hash("dd")),
+            requested_mode,
+        })
+        .collect()
 }
 
 fn overcharged() -> Failure {
@@ -1801,6 +1845,7 @@ fn the_pages_fixtures_are_what_tender_api_serializes() {
     json_fixture("address", &address());
     json_fixture("balance", &balances());
     json_fixture("channels", &channels());
+    json_fixture("close-channel", &close_responses());
     json_fixture("estimate", &estimates());
     json_fixture("events", &events());
     json_fixture("invalid", &invalids());

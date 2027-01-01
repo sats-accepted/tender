@@ -92,5 +92,19 @@
     "synced_at": null,
     "lightning_synced_at": "2026-12-22T10:00:05Z",
     "onchain_synced_at": null
+  },
+  {
+    "spendable_msat": "0",
+    "pending_msat": "0",
+    "pending": [],
+    "uncounted": false,
+    "synced_at": "2026-12-22T10:00:00Z",
+    "lightning_synced_at": "2026-12-22T10:00:00Z",
+    "onchain_synced_at": "2026-12-22T10:00:00Z",
+    "close_needs_coins": {
+      "min_msat": "546000",
+      "recommended_msat": "1200000",
+      "unconfirmed_msat": "1000000"
+    }
   }
 ]

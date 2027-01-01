@@ -225,7 +225,8 @@ enum Command {
         /// The port to listen on; 0 lets the system pick one, and 80 is refused
         #[arg(long, default_value = "0")]
         port: Port,
-        /// Let a session send from the wallet; without it the bridge only reads and receives
+        /// Let a session send from the wallet or close its channel; without it the bridge only
+        /// reads and receives
         #[arg(long)]
         allow_send: bool,
     },

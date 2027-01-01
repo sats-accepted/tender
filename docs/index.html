@@ -616,7 +616,7 @@ footer {
 <li><strong>Origin-bound exchange.</strong> <code>POST /session</code> identifies the code via <code>SHA-256</code> of the origin and code, and returns a random Bearer token and a random HMAC response key.</li>
 <li><strong>Strict admission order.</strong> <a href="../crates/web/src/admit.rs"><code>admit.rs</code></a> checks <code>Host</code>, <code>Origin</code> (required on writes), route, method, and credential before touching the daemon socket.</li>
 <li><strong>Signed answers.</strong> Authenticated API replies carry <code>Tender-Mac</code> over the caller's <code>Tender-Nonce</code>, HTTP status, and response body.</li>
-<li><strong>Cashier default.</strong> Without <code>--allow-send</code>, send, preflight, fee-estimate, and bump routes return <code>404</code> regardless of what the page renders.</li>
+<li><strong>Cashier default.</strong> Without <code>--allow-send</code>, send, preflight, fee-estimate, bump, and channel-close routes return <code>404</code> regardless of what the page renders.</li>
 </ol>
 <p class="refs">Specs &amp; code: <a href="../specs/01-surfaces.md#the-web-bridge">spec 01, The web bridge</a>, <a href="../crates/web/src/bridge.rs"><code>web/bridge.rs</code></a>, <a href="../crates/web/page/src/onchain_send.ts"><code>page/onchain_send.ts</code></a>.</p>
 </section>

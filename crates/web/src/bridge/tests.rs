@@ -1917,6 +1917,39 @@ async fn with_allow_send_an_onchain_send_and_its_bump_forward_their_json_and_mov
 }
 
 #[tokio::test]
+async fn a_channel_close_reaches_the_daemon_only_with_allow_send() {
+    let request: &[u8] = br#"{"mode":"cooperative"}"#;
+    let target = format!("/api/channels/{HASH}/close");
+    for allow_send in [false, true] {
+        let dir = Dir::new(if allow_send { "close" } else { "no-close" });
+        let daemon = Daemon::start(&dir.socket(), |_| json(StatusCode::OK, "{}"));
+        let (state, _) = state_allowing(dir.socket(), allow_send);
+        let sent = api(Method::POST, &target)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(request)))
+            .unwrap();
+        let (answer, body) = handled(&state, sent).await;
+        let seen = daemon.seen();
+        if allow_send {
+            assert_eq!(answer.status(), StatusCode::OK);
+            assert!(verifies(&answer, &body, SignedBy::Session(&session())));
+            assert_eq!(
+                seen.iter()
+                    .map(|seen| (seen.method.clone(), seen.target.clone()))
+                    .collect::<Vec<_>>(),
+                [(Method::POST, format!("/channels/{HASH}/close"))]
+            );
+            assert!(seen.iter().all(|seen| seen.body == request));
+        } else {
+            assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+            assert!(answer.headers().get(MAC).is_none());
+            assert_eq!(problem_type(&body), "/problems/web-not-found");
+            assert!(seen.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_exchange_says_in_its_signed_answer_whether_the_session_may_send() {
     for allow_send in [false, true] {
         let dir = Dir::new(if allow_send { "can-send" } else { "cannot" });
@@ -1958,7 +1991,10 @@ async fn with_allow_send_the_start_says_the_bridge_can_send() {
     lines(&stdout, 2).await;
     assert_eq!(
         stderr.text().lines().next(),
-        Some("--allow-send: a code printed here opens a session that can send from the wallet")
+        Some(
+            "--allow-send: a code printed here opens a session that can send from the wallet or \
+             close its channel"
+        )
     );
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();

@@ -739,8 +739,9 @@ detection.
   page uses, for the life of the command. Bare, it reads and receives; with
   `--allow-send` it also forwards a send (over Lightning or on chain), a
   Lightning send's preflight and fee estimate, and an on-chain send's fee
-  estimates, preflights and bump,
-  and says on stderr at the start that its codes open sessions that can send.
+  estimates, preflights and bump, and a channel close,
+  and says on stderr at the start that its codes open sessions that can send
+  or close its channel.
   It is a client of the daemon's socket, as every CLI command is. The daemon
   does not serve anything else and does not hold a credential (Motivation). It
   starts whether or not the daemon runs.
@@ -864,7 +865,8 @@ detection.
   `/api/onchain-payments/preflight`,
   `/api/onchain-payments/preflight-tiers`,
   `/api/onchain-payments/{id}/bump`, `/api/payments`,
-  `/api/payments/preflight` and `/api/payments/estimate-fee`. Each of these
+  `/api/payments/preflight`, `/api/payments/estimate-fee` and
+  `/api/channels/{channel_id}/close`. Each of these
   `POST`s takes a JSON body under a session's token and a nonce. Without
   `--allow-send` the bridge answers their paths as paths it does not serve
   (`404`, and `OPTIONS` gets `405` with an empty `Allow`), never with a
@@ -911,12 +913,36 @@ detection.
     stay expanded.
   - It holds its event stream only while it is visible, as a browser
     limits its connections to one server (External evidence).
-  - It keeps `can_send` with its session, and does not offer a send where it is
-    false. The bridge's refusals enforce the limit. What the page offers does
-    not.
+  - It keeps `can_send` with its session, and does not offer a send or a
+    close where it is false. The bridge's refusals enforce the limit. What the
+    page offers does not.
 
   It knows the event names of the `tender` it was built with, so another
   event of a newer daemon reaches it only through those reads.
+- While the balance reports the coins a waiting close needs (spec 03, Closing
+  the channel), the balance and channels pages say so, whether or not the
+  session can send. Where the unconfirmed coins reach the least deposit, the
+  page says the close waits for them to confirm. Otherwise it names the least
+  and recommended deposit and any unconfirmed amount, and links to the deposit
+  address.
+- The channels page offers a close of each channel where the session can send,
+  collapsed, beside a link to sending on chain, which keeps the channel open.
+  - A cooperative close is confirmed in a second step. A channel already
+    closing is not offered one.
+  - A force-close is behind a further disclosure and an acknowledgement that
+    the funds are timelocked and the broadcast may need on-chain coins.
+  - A read never replaces an open confirmation, its acknowledgement or a close
+    in flight.
+  - A `200`, or a cooperative close answered
+    `/problems/channel-already-closing`, is followed until `channel_closed`
+    names the channel. Once a followed channel is no longer in `/channels`, as
+    after a lag or a reopened stream, the page reads the feed for how it
+    closed. A cooperative request that ended otherwise is said to have.
+  - The close may have started after a `502` of a sent request or an answer
+    the page cannot read. The page says so and never posts it again by
+    itself.
+  - A cooperative close refused because the LSP is offline or a splice is
+    unlocked or starting points at the force-close and never starts one.
 - The page's Lightning send form takes a BOLT 11 invoice (or `bitcoin:` URI
   carrying one), a Lightning Address (including `@domain`), or an `lnurl1...`
   string, and refuses `₿` BIP 353 addresses at entry until BOLT 12 sends land.
@@ -1166,7 +1192,7 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | A page of another origin sends a request to `tender web` | Refused (`403`, `401` or `405`) before the daemon sees it | Unaffected; nothing moved |
 | Another local user connects to `tender web`'s port | It is served the page's files; every API request is refused, because it holds no code | Unaffected; nothing moved |
 | Another local user reads the command lines of the user's processes | They hold the page's address at most, never a code | Unaffected; nothing moved |
-| Another local user reads a code from the user's terminal or a captured stdout, and uses it first | Its session reads the balance, channels and events and makes invoices and addresses, all of them the wallet's (and, with `--allow-send`, can send), until the user's page presents the code or the command ends. The terminal names the session it opened; the user's page says the code was already used, and presenting it closes that session | Unaffected without `--allow-send`; with `--allow-send`, that user can send all the wallet can send until the session closes |
+| Another local user reads a code from the user's terminal or a captured stdout, and uses it first | Its session reads the balance, channels and events and makes invoices and addresses, all of them the wallet's (and, with `--allow-send`, can send and close the channel), until the user's page presents the code or the command ends. The terminal names the session it opened; the user's page says the code was already used, and presenting it closes that session | Unaffected without `--allow-send`; with `--allow-send`, that user can send all the wallet can send or close the channel until the session closes |
 | A spent code is presented again: entered in a second tab, or by anyone who read it from scrollback or a captured stdout | The session it opened is closed and its page cleared. The terminal names it, and Enter prints a new code. Whoever saw a spent code can do this for as long as the command runs | Unaffected; nothing moved |
 | A code is entered 60 s or more after it was printed, unused | The page says the code is not live; Enter in `tender web` prints another | Unaffected; nothing moved |
 | `tender web` stops while a page is open | The page ends its session, clears what it showed and says to run `tender web` again. The daemon goes on | Unaffected |
@@ -1174,7 +1200,7 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | A code of a new run is entered in a tab left open from a stopped one, whose port another local user's process holds | The tab binds its id to its own origin, so the new run refuses the id that process receives and relays, and it gets no session. The page says the code is not live, or `tender web` does not answer. A page that process served itself, as in the row above, is not the wallet's and takes the code itself | Unaffected; nothing moved |
 | The daemon restarts while a page is open | A read gets `502` and is retried every second, then the page reads everything again. A `POST` in flight is not retried, and the page says it may have been made. Events in between are not replayed | Unaffected |
 | The daemon is not running while `tender web` is | The page shows `502` naming the socket, and retries its reads | Unaffected; nothing moved |
-| A send, preflight, estimate or bump reaches `tender web` run without `--allow-send` | `404`, and the daemon sees nothing | Unaffected; nothing moved |
+| A send, preflight, estimate, bump or close reaches `tender web` run without `--allow-send` | `404`, and the daemon sees nothing | Unaffected; nothing moved |
 | The daemon's answer to a forwarded send is lost or not whole | `502` of type `/problems/web-daemon-failed`, signed: the send may have been made. Posting the invoice again answers `409` with its path if it is pending or succeeded | With the user, or with the payee once the send succeeds |
 | The browser tab reloads, navigates away, or the `tender web` session ends while a Lightning Address or LNURL send is in flight | The daemon may still settle the payment, and the page no longer holds the fetched invoice unless copied from confirmation. Check the activity feed or `tender payments` before paying the address again; re-entering the address fetches a new invoice | With the user, or with the payee if the send settled (and twice if the address is paid again without checking) |
 | The port given to `tender web` is taken | `tender web` refuses to start, naming the port | Unaffected; nothing moved |
@@ -1220,8 +1246,9 @@ Hard constraints:
 - Clients do not poll: a client waits on the event stream.
 - Only the daemon's own user reaches the API. Through `tender web`, only a
   holder of a code it printed, used within 60 s of printing, reaches the API,
-  and can send only where `tender web` was given `--allow-send`. A session that
-  can send is bounded by the wallet's balance and no smaller amount.
+  and can send or close the channel only where `tender web` was given
+  `--allow-send`. A session that can send is bounded by the wallet's balance
+  and no smaller amount.
 - Amounts on the API are integer millisatoshis, never floats (AGENTS.md).
 
 ## External evidence

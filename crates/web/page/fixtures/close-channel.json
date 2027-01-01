@@ -1,0 +1,12 @@
+[
+  {
+    "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "requested_mode": "cooperative"
+  },
+  {
+    "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "requested_mode": "force"
+  }
+]

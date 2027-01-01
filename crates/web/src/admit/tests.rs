@@ -752,7 +752,11 @@ fn a_ticket_past_30_s_is_refused() {
     assert_eq!(refused(&mut run, &req), (Refusal::Unauthorized, false));
 }
 
-const SENDS: [(&str, &str); 8] = [
+const SENDS: [(&str, &str); 9] = [
+    (
+        "/api/channels/abababababababababababababababababababababababababababababababab/close",
+        "/channels/abababababababababababababababababababababababababababababababab/close",
+    ),
     ("/api/lnurl-invoices", "/lnurl-invoices"),
     ("/api/onchain-payments", "/onchain-payments"),
     (
@@ -927,6 +931,57 @@ fn without_allow_send_an_invalid_bump_id_is_unserved_and_unsigned() {
             ),
             "OPTIONS {target}"
         );
+    }
+}
+
+#[test]
+fn without_allow_send_an_invalid_channel_id_is_unserved_and_unsigned() {
+    let mut run = run();
+    let upper = hash().to_ascii_uppercase();
+    for bad in ["not-hex", upper.as_str()] {
+        let target = format!("/api/channels/{bad}/close");
+        for req in [send_request(&run, &target), api_get(&run, &target)] {
+            assert_eq!(
+                refused(&mut run, &req),
+                (Refusal::NotFound, false),
+                "{req:?}"
+            );
+        }
+        let preflight = Req::new(Method::OPTIONS, &target).with("origin", ORIGIN_VALUE);
+        assert_eq!(
+            refused(&mut run, &preflight),
+            (Refusal::Preflight { allow: "" }, false),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn a_channel_path_of_the_wrong_shape_names_no_route() {
+    let mut run = run();
+    let hash = hash();
+    for allow_send in [false, true] {
+        let config = config_allowing(allow_send);
+        for target in [
+            "/api/channels/".to_string(),
+            "/api/channels//close".to_string(),
+            "/api/channels/close".to_string(),
+            format!("/api/channels/{hash}"),
+            format!("/api/channels/{hash}/close/"),
+            format!("/api/channels/{hash}/x/close"),
+        ] {
+            let req = send_request(&run, &target);
+            assert!(
+                matches!(
+                    admit(&req.parts(), &mut run.credentials, &config, run.now),
+                    Admission::Refuse {
+                        refusal: Refusal::NotFound,
+                        signing: None,
+                    }
+                ),
+                "{target} with allow_send {allow_send}"
+            );
+        }
     }
 }
 
@@ -1122,18 +1177,23 @@ fn row_11_refuses_a_path_parameter_that_is_not_64_lowercase_hex_digits_without_d
             let req = api_get(&run, &format!("{prefix}{parameter}"));
             assert_eq!(refused(&mut run, &req), (Refusal::BadPath, true), "{req:?}");
         }
-        let bump = send_request(&run, &format!("/api/onchain-payments/{parameter}/bump"));
         let config = config_allowing(true);
-        assert!(
-            matches!(
-                admit(&bump.parts(), &mut run.credentials, &config, run.now),
-                Admission::Refuse {
-                    refusal: Refusal::BadPath,
-                    signing: Some(_),
-                }
-            ),
-            "{bump:?}"
-        );
+        for target in [
+            format!("/api/onchain-payments/{parameter}/bump"),
+            format!("/api/channels/{parameter}/close"),
+        ] {
+            let req = send_request(&run, &target);
+            assert!(
+                matches!(
+                    admit(&req.parts(), &mut run.credentials, &config, run.now),
+                    Admission::Refuse {
+                        refusal: Refusal::BadPath,
+                        signing: Some(_),
+                    }
+                ),
+                "{req:?}"
+            );
+        }
     }
 }
 
@@ -1161,6 +1221,7 @@ fn a_daemons_location_moves_under_api_only_when_it_names_a_forwarded_read() {
         "/onchain-payments".to_string(),
         format!("/onchain-payments/{}", hash.to_uppercase()),
         format!("/onchain-payments/{hash}/bump"),
+        format!("/channels/{hash}/close"),
         format!("/invoices/{}", hash.to_uppercase()),
         format!("/invoices/{hash}?x=1"),
         "/invoices".to_string(),
@@ -1255,6 +1316,7 @@ enum Kind {
     Balance,
     BumpOnchainPayment,
     Channels,
+    CloseChannel,
     EstimateRoutingFee,
     Events,
     Exchange,
@@ -1274,13 +1336,14 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::Activity,
         Self::Addresses,
         Self::Asset,
         Self::Balance,
         Self::BumpOnchainPayment,
         Self::Channels,
+        Self::CloseChannel,
         Self::EstimateRoutingFee,
         Self::Events,
         Self::Exchange,
@@ -1308,6 +1371,7 @@ impl Kind {
         matches!(
             self,
             Self::BumpOnchainPayment
+                | Self::CloseChannel
                 | Self::EstimateRoutingFee
                 | Self::NewLnurlInvoice
                 | Self::NewOnchainPayment
@@ -1357,6 +1421,7 @@ impl Kind {
             Self::Balance => Some("/balance".to_string()),
             Self::BumpOnchainPayment => Some(format!("/onchain-payments/{}/bump", hash())),
             Self::Channels => Some("/channels".to_string()),
+            Self::CloseChannel => Some(format!("/channels/{}/close", hash())),
             Self::EstimateRoutingFee => Some("/payments/estimate-fee".to_string()),
             Self::Invoice => Some(format!("/invoices/{}", hash())),
             Self::Invoices => Some("/invoices".to_string()),
@@ -1385,6 +1450,7 @@ impl Kind {
             Self::Balance => "/api/balance".to_string(),
             Self::BumpOnchainPayment => format!("/api/onchain-payments/{parameter}/bump"),
             Self::Channels => "/api/channels".to_string(),
+            Self::CloseChannel => format!("/api/channels/{parameter}/close"),
             Self::EstimateRoutingFee => "/api/payments/estimate-fee".to_string(),
             Self::Events => format!("/api/events?ticket={}", run.ticket.expose_hex_for_test()),
             Self::Exchange => "/session".to_string(),
@@ -1624,7 +1690,11 @@ fn expected(case: &Case) -> Option<Refusal> {
             broken(11)
                 && matches!(
                     kind,
-                    Kind::BumpOnchainPayment | Kind::Invoice | Kind::OnchainPayment | Kind::Payment
+                    Kind::BumpOnchainPayment
+                        | Kind::CloseChannel
+                        | Kind::Invoice
+                        | Kind::OnchainPayment
+                        | Kind::Payment
                 ),
             Refusal::BadPath,
         ),

@@ -1035,7 +1035,8 @@ where
     let mut presses = presses(terminal.stdin);
     if options.allow_send {
         state.note(
-            "--allow-send: a code printed here opens a session that can send from the wallet",
+            "--allow-send: a code printed here opens a session that can send from the wallet \
+             or close its channel",
         );
     }
     let mut reading = print_link(&state, &mut stdout);

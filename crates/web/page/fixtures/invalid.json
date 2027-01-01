@@ -2741,7 +2741,7 @@
       "channels": [
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
           "commitments": "anchors",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2754,7 +2754,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
           "commitments": "other",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2767,7 +2767,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
           "commitments": null,
           "confirmations": 1,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2780,7 +2780,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
           "commitments": "zero_fee",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2801,7 +2801,7 @@
       "channels": [
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
           "commitments": "anchors",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2814,7 +2814,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
           "commitments": "other",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2827,7 +2827,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
           "commitments": null,
           "confirmations": null,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2840,7 +2840,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
           "commitments": "zero_fee",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2861,7 +2861,7 @@
       "channels": [
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
           "commitments": "anchors",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2874,7 +2874,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
           "commitments": "other",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2887,7 +2887,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
           "commitments": null,
           "confirmations": null,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -2900,7 +2900,7 @@
         },
         {
           "capacity_msat": "1000000000",
-          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "channel_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
           "commitments": "zero_fee",
           "confirmations": 3,
           "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",

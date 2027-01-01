@@ -122,6 +122,16 @@ impl fmt::Display for PaymentHash {
     }
 }
 
+/// The id of a channel a path names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChannelId([u8; 32]);
+
+impl fmt::Display for ChannelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(&self.0))
+    }
+}
+
 /// The id of an on-chain send a path names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OnchainSendId([u8; 32]);
@@ -140,6 +150,7 @@ pub enum Route {
     Balance,
     BumpOnchainPayment(OnchainSendId),
     Channels,
+    CloseChannel(ChannelId),
     EstimateRoutingFee,
     Invoice(PaymentHash),
     NewAddress,
@@ -168,6 +179,7 @@ impl Route {
             | Self::OnchainPayment(_)
             | Self::Payment(_) => Method::GET,
             Self::BumpOnchainPayment(_)
+            | Self::CloseChannel(_)
             | Self::EstimateRoutingFee
             | Self::NewAddress
             | Self::NewInvoice
@@ -188,6 +200,7 @@ impl Route {
             Self::Balance => "/balance".to_string(),
             Self::BumpOnchainPayment(id) => format!("/onchain-payments/{id}/bump"),
             Self::Channels => "/channels".to_string(),
+            Self::CloseChannel(id) => format!("/channels/{id}/close"),
             Self::EstimateRoutingFee => "/payments/estimate-fee".to_string(),
             Self::Invoice(hash) => format!("/invoices/{hash}"),
             Self::NewAddress => "/addresses".to_string(),
@@ -210,6 +223,7 @@ impl Route {
         matches!(
             self,
             Self::BumpOnchainPayment(_)
+                | Self::CloseChannel(_)
                 | Self::EstimateRoutingFee
                 | Self::NewInvoice
                 | Self::NewLnurlInvoice
@@ -413,6 +427,7 @@ enum Resource<'a> {
     Balance,
     BumpOnchainPayment(&'a str),
     Channels,
+    CloseChannel(&'a str),
     EstimateRoutingFee,
     Events,
     Invoice(&'a str),
@@ -468,6 +483,13 @@ impl<'a> Resource<'a> {
                     .strip_prefix("/api/onchain-payments/")
                     .and_then(|rest| rest.strip_suffix("/bump"))
                     .filter(|id| !id.is_empty() && !id.contains('/'));
+                let closed = path
+                    .strip_prefix("/api/channels/")
+                    .and_then(|rest| rest.strip_suffix("/close"))
+                    .filter(|id| !id.is_empty() && !id.contains('/'));
+                if let Some(id) = closed {
+                    return allow_send.then_some(Self::CloseChannel(id));
+                }
                 if let Some(id) = bumped {
                     return allow_send.then_some(Self::BumpOnchainPayment(id));
                 }
@@ -498,6 +520,7 @@ impl<'a> Resource<'a> {
             | Self::Payment(_) => "GET",
             Self::Addresses
             | Self::BumpOnchainPayment(_)
+            | Self::CloseChannel(_)
             | Self::EstimateRoutingFee
             | Self::Invoices
             | Self::LnurlInvoices
@@ -525,6 +548,7 @@ impl<'a> Resource<'a> {
             | Self::Payment(_) => method == Method::GET,
             Self::Addresses
             | Self::BumpOnchainPayment(_)
+            | Self::CloseChannel(_)
             | Self::EstimateRoutingFee
             | Self::Invoices
             | Self::LnurlInvoices
@@ -544,6 +568,7 @@ impl<'a> Resource<'a> {
         matches!(
             self,
             Self::BumpOnchainPayment(_)
+                | Self::CloseChannel(_)
                 | Self::EstimateRoutingFee
                 | Self::Invoices
                 | Self::LnurlInvoices
@@ -750,6 +775,7 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
             Route::BumpOnchainPayment(OnchainSendId(hex32(segment)?))
         }
         Resource::Channels => Route::Channels,
+        Resource::CloseChannel(segment) => Route::CloseChannel(ChannelId(hex32(segment)?)),
         Resource::EstimateRoutingFee => Route::EstimateRoutingFee,
         Resource::Events => {
             return ticket
@@ -818,6 +844,7 @@ pub fn bridge_location(daemon: &str) -> Option<String> {
         Resource::Addresses
         | Resource::Asset(_)
         | Resource::BumpOnchainPayment(_)
+        | Resource::CloseChannel(_)
         | Resource::EstimateRoutingFee
         | Resource::Events
         | Resource::Invoices

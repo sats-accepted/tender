@@ -12,6 +12,7 @@ use bdk_chain::local_chain::CannotConnectError as BdkChainConnectionError;
 use bdk_chain::tx_graph::CalculateFeeError as BdkChainCalculateFeeError;
 use bdk_wallet::error::CreateTxError as BdkCreateTxError;
 use bdk_wallet::signer::SignerError as BdkSignerError;
+use lightning_rapid_gossip_sync::GraphSyncBoundError;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 /// An error that possibly needs to be handled by the user.
@@ -70,6 +71,8 @@ pub enum Error {
     GossipUpdateFailed,
     /// A gossip updating operation timed out.
     GossipUpdateTimeout,
+    /// A Rapid Gossip Sync snapshot exceeded a bound.
+    GossipUpdateBoundExceeded(GraphSyncBoundError),
     /// A liquidity request operation failed.
     LiquidityRequestFailed,
     /// Parsing a URI parameter has failed.
@@ -239,6 +242,9 @@ impl fmt::Display for Error {
             Self::TxSyncTimeout => write!(f, "Syncing transactions timed out."),
             Self::GossipUpdateFailed => write!(f, "Failed to update gossip data."),
             Self::GossipUpdateTimeout => write!(f, "Updating gossip data timed out."),
+            Self::GossipUpdateBoundExceeded(err) => {
+                write!(f, "Gossip update exceeded bound: {err}.")
+            }
             Self::LiquidityRequestFailed => write!(f, "Failed to request inbound liquidity."),
             Self::UriParameterParsingFailed => write!(f, "Failed to parse a URI parameter."),
             Self::InvalidAddress => write!(f, "The given address is invalid."),

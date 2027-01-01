@@ -141,6 +141,7 @@ mod tests {
             latest_onchain_wallet_sync_timestamp: onchain,
             latest_fee_rate_cache_update_timestamp: None,
             latest_rgs_snapshot_timestamp: rgs,
+            rgs_sync_status: tender_ldk_engine::RgsSyncStatus::NotSynced,
             latest_pathfinding_scores_sync_timestamp: None,
             latest_node_announcement_broadcast_timestamp: None,
             node_features: NodeFeatures::empty(),

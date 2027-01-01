@@ -148,6 +148,7 @@ pub use fee_tiers::{
     OnchainFeeEstimates, MIN_ONCHAIN_FEERATE_SAT_PER_KWU, MIN_SPLICE_RBF_EXTRA_SAT_PER_KWU,
 };
 use gossip::GossipSource;
+pub use gossip::RgsSyncStatus;
 use graph::NetworkGraph;
 use io::utils::update_and_persist_node_metrics;
 pub use lightning;
@@ -171,9 +172,12 @@ use lightning::sign::EntropySource;
 use lightning::util::errors::APIError;
 use lightning::util::persist::KVStore;
 use lightning::util::wallet_utils::ConfirmedUtxo;
-use lightning_background_processor::process_events_async;
+use lightning_background_processor::{
+    process_events_async_with_options, BackgroundProcessorOptions,
+};
 pub use lightning_invoice;
 pub use lightning_liquidity;
+pub use lightning_rapid_gossip_sync::{GraphSyncBoundError, GraphSyncBounds};
 pub use lightning_types;
 use lightning_types::features::{
     ChannelTypeFeatures, InitFeatures, NodeFeatures as LdkNodeFeatures,
@@ -877,8 +881,9 @@ impl Node {
             })
         };
 
+        let persist_network_graph = self.config.persist_network_graph;
         self.runtime.spawn_background_processor_task(async move {
-            process_events_async(
+            process_events_async_with_options(
                 background_persister,
                 |e| background_event_handler.handle_event(e),
                 background_chain_mon,
@@ -898,6 +903,9 @@ impl Node {
                             .duration_since(SystemTime::UNIX_EPOCH)
                             .expect("current time should not be earlier than the Unix epoch"),
                     )
+                },
+                BackgroundProcessorOptions {
+                    persist_network_graph,
                 },
             )
             .await
@@ -1099,6 +1107,7 @@ impl Node {
             .network_graph
             .get_last_rapid_gossip_sync_timestamp()
             .map(|val| val as u64);
+        let rgs_sync_status = self.gossip_source.rgs_sync_status();
         let latest_pathfinding_scores_sync_timestamp =
             locked_node_metrics.latest_pathfinding_scores_sync_timestamp;
         let latest_node_announcement_broadcast_timestamp =
@@ -1113,6 +1122,7 @@ impl Node {
             latest_onchain_wallet_sync_timestamp,
             latest_fee_rate_cache_update_timestamp,
             latest_rgs_snapshot_timestamp,
+            rgs_sync_status,
             latest_pathfinding_scores_sync_timestamp,
             latest_node_announcement_broadcast_timestamp,
             node_features,
@@ -4254,6 +4264,8 @@ pub struct NodeStatus {
     ///
     /// Will be `None` if RGS isn't configured or the snapshot hasn't been updated yet.
     pub latest_rgs_snapshot_timestamp: Option<u64>,
+    /// Outcome of the most recent Rapid Gossip Sync attempt.
+    pub rgs_sync_status: RgsSyncStatus,
     /// The timestamp, in seconds since start of the UNIX epoch, when we last successfully merged external scores.
     pub latest_pathfinding_scores_sync_timestamp: Option<u64>,
     /// The timestamp, in seconds since start of the UNIX epoch, when we last broadcasted a node

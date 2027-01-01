@@ -209,8 +209,8 @@ pub(crate) const PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 // In practice the maximum we see is around 4MiB.
 pub(crate) const RGS_SNAPSHOT_MAX_SIZE: usize = 15 * 1024 * 1024;
 
-// The timeout after which we abort a RGS sync operation.
-pub(crate) const RGS_SYNC_TIMEOUT_SECS: u64 = 5;
+/// The default timeout, in seconds, after which an RGS sync download aborts.
+pub const RGS_SYNC_TIMEOUT_SECS: u64 = 5;
 
 /// The length in bytes of our wallets' keys seed.
 pub const WALLET_KEYS_SEED_LEN: usize = 64;
@@ -258,6 +258,7 @@ pub(crate) const LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY: Duration = Duration::from_
 /// | `our_to_self_delay`                    | None                                |
 /// | `emit_onchain_wallet_synced_events`    | false                               |
 /// | `emit_splice_tx_status_changed_events` | false                               |
+/// | `persist_network_graph`                | true                                |
 ///
 /// See [`AnchorChannelsConfig`] and [`RouteParametersConfig`] for more information regarding their
 /// respective default values.
@@ -397,6 +398,16 @@ pub struct Config {
     /// [`Event::SpliceTxStatusChanged`]: crate::Event::SpliceTxStatusChanged
     /// [`Node::splice_tx_status`]: crate::Node::splice_tx_status
     pub emit_splice_tx_status_changed_events: bool,
+    /// Whether to read the [`NetworkGraph`] from the [`KVStore`] at startup and persist it during
+    /// periodic pruning and on shutdown.
+    ///
+    /// When `false`, startup skips reading the persisted `network_graph` key and builds a fresh
+    /// graph in memory, and background processing skips serialising and writing it while keeping
+    /// periodic stale-channel pruning and failed-payment graph updates active.
+    ///
+    /// [`NetworkGraph`]: crate::graph::NetworkGraph
+    /// [`KVStore`]: lightning::util::persist::KVStore
+    pub persist_network_graph: bool,
 }
 
 impl Default for Config {
@@ -426,6 +437,7 @@ impl Default for Config {
             our_to_self_delay: None,
             emit_onchain_wallet_synced_events: false,
             emit_splice_tx_status_changed_events: false,
+            persist_network_graph: true,
         }
     }
 }

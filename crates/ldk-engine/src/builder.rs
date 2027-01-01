@@ -39,6 +39,7 @@ use lightning::util::persist::{
 };
 use lightning::util::ser::ReadableArgs;
 use lightning::util::sweep::OutputSweeper;
+use lightning_rapid_gossip_sync::GraphSyncBounds;
 #[cfg(feature = "storage-vss")]
 use vss_client::headers::VssHeaderProvider;
 
@@ -126,6 +127,7 @@ enum GossipSourceConfig {
     RapidGossipSync {
         server_url: String,
         timeout_secs: u64,
+        bounds: GraphSyncBounds,
     },
 }
 
@@ -617,10 +619,39 @@ impl NodeBuilder {
         rgs_server_url: String,
         timeout_secs: u64,
     ) -> &mut Self {
+        self.set_gossip_source_rgs_with_config(
+            rgs_server_url,
+            timeout_secs,
+            GraphSyncBounds::default(),
+        )
+    }
+
+    /// Configures the [`Node`] instance to source its gossip data from the given RapidGossipSync
+    /// server, with a per-download timeout and [`GraphSyncBounds`] enforced on every snapshot.
+    pub fn set_gossip_source_rgs_with_config(
+        &mut self,
+        rgs_server_url: String,
+        timeout_secs: u64,
+        bounds: GraphSyncBounds,
+    ) -> &mut Self {
         self.gossip_source_config = Some(GossipSourceConfig::RapidGossipSync {
             server_url: rgs_server_url,
             timeout_secs,
+            bounds,
         });
+        self
+    }
+
+    /// Configures whether the [`Node`] reads the [`NetworkGraph`] from the [`KVStore`] at startup
+    /// and persists it during periodic pruning and on shutdown.
+    ///
+    /// Defaults to `true`. Setting this to `false` keeps the network graph in memory only while
+    /// periodic stale-channel pruning and failed-payment graph updates remain active.
+    ///
+    /// [`NetworkGraph`]: crate::graph::NetworkGraph
+    /// [`KVStore`]: lightning::util::persist::KVStore
+    pub fn set_persist_network_graph(&mut self, persist: bool) -> &mut Self {
+        self.config.persist_network_graph = persist;
         self
     }
 
@@ -1584,13 +1615,20 @@ fn build_with_store_internal(
         Arc::clone(&fee_estimator),
     ));
 
-    // Read ChannelMonitors and the NetworkGraph
     let kv_store_ref = Arc::clone(&kv_store);
     let logger_ref = Arc::clone(&logger);
+    let persist_network_graph = config.persist_network_graph;
     let (monitor_read_res, network_graph_res) = runtime.block_on(async {
+        let graph_fut = async {
+            if persist_network_graph {
+                Some(read_network_graph(&*kv_store_ref, logger_ref).await)
+            } else {
+                None
+            }
+        };
         tokio::join!(
             monitor_reader.read_all_channel_monitors_with_updates(),
-            read_network_graph(&*kv_store_ref, logger_ref),
+            graph_fut,
         )
     });
 
@@ -1628,18 +1666,22 @@ fn build_with_store_internal(
     };
 
     // Initialize the network graph, scorer, and router
+    let new_network_graph = || {
+        let network = config.network.into();
+        let logger = Arc::clone(&logger);
+        Arc::new(match network_graph_capacity {
+            Some(NetworkGraphCapacity { nodes, channels }) => {
+                Graph::with_capacity(network, logger, nodes, channels)
+            }
+            None => Graph::new(network, logger),
+        })
+    };
     let network_graph = match network_graph_res {
-        Ok(graph) => Arc::new(graph),
-        Err(e) => {
+        None => new_network_graph(),
+        Some(Ok(graph)) => Arc::new(graph),
+        Some(Err(e)) => {
             if e.kind() == std::io::ErrorKind::NotFound {
-                let network = config.network.into();
-                let logger = Arc::clone(&logger);
-                Arc::new(match network_graph_capacity {
-                    Some(NetworkGraphCapacity { nodes, channels }) => {
-                        Graph::with_capacity(network, logger, nodes, channels)
-                    }
-                    None => Graph::new(network, logger),
-                })
+                new_network_graph()
             } else {
                 log_error!(logger, "Failed to read network graph from store: {}", e);
                 return Err(BuildError::ReadFailed);
@@ -1847,6 +1889,7 @@ fn build_with_store_internal(
         GossipSourceConfig::RapidGossipSync {
             server_url,
             timeout_secs,
+            bounds,
         } => {
             let latest_sync_timestamp = network_graph
                 .get_last_rapid_gossip_sync_timestamp()
@@ -1854,6 +1897,7 @@ fn build_with_store_internal(
             Arc::new(GossipSource::new_rgs(
                 server_url.clone(),
                 *timeout_secs,
+                *bounds,
                 latest_sync_timestamp,
                 Arc::clone(&network_graph),
                 Arc::clone(&logger),
@@ -2718,5 +2762,295 @@ mod tests {
             super::map_sqlite_setup_error(&generic_err),
             BuildError::KVStoreSetupFailed
         );
+    }
+
+    #[derive(Clone)]
+    struct SpyNetworkGraphStore {
+        inner: Arc<InMemoryStore>,
+        graph_reads: Arc<std::sync::atomic::AtomicU32>,
+        graph_writes: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl SpyNetworkGraphStore {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(InMemoryStore::new()),
+                graph_reads: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                graph_writes: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            }
+        }
+
+        fn is_network_graph_key(primary: &str, secondary: &str, key: &str) -> bool {
+            use lightning::util::persist::{
+                NETWORK_GRAPH_PERSISTENCE_KEY, NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
+                NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
+            };
+            primary == NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE
+                && secondary == NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE
+                && key == NETWORK_GRAPH_PERSISTENCE_KEY
+        }
+    }
+
+    impl KVStore for SpyNetworkGraphStore {
+        fn read(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+        ) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
+            if Self::is_network_graph_key(primary_namespace, secondary_namespace, key) {
+                self.graph_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            KVStore::read(&*self.inner, primary_namespace, secondary_namespace, key)
+        }
+
+        fn write(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+            buf: Vec<u8>,
+        ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+            if Self::is_network_graph_key(primary_namespace, secondary_namespace, key) {
+                self.graph_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            KVStore::write(
+                &*self.inner,
+                primary_namespace,
+                secondary_namespace,
+                key,
+                buf,
+            )
+        }
+
+        fn remove(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+            lazy: bool,
+        ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+            KVStore::remove(
+                &*self.inner,
+                primary_namespace,
+                secondary_namespace,
+                key,
+                lazy,
+            )
+        }
+
+        fn list(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+        ) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send {
+            KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+        }
+    }
+
+    impl PaginatedKVStore for SpyNetworkGraphStore {
+        fn list_paginated(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            page_token: Option<PageToken>,
+        ) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+        {
+            PaginatedKVStore::list_paginated(
+                &*self.inner,
+                primary_namespace,
+                secondary_namespace,
+                page_token,
+            )
+        }
+    }
+
+    #[test]
+    fn persist_network_graph_default_true_writes_and_reloads_graph() {
+        use std::sync::atomic::Ordering;
+
+        use bitcoin::Network;
+
+        use crate::config::EsploraSyncConfig;
+        use crate::gossip::test_utils::{build_v1_snapshot, now_unix_u32, MockRgsServer};
+        use crate::RgsSyncStatus;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(MockRgsServer::start());
+        let ts1 = now_unix_u32() - 600;
+        let ts2 = now_unix_u32() - 300;
+        let snapshot =
+            build_v1_snapshot(Network::Testnet, ts1, &[1, 2], &[(100, 0, 1)], &[(100, 0)]);
+        let empty_delta = build_v1_snapshot(Network::Testnet, ts2, &[], &[], &[]);
+        server.push_response(0, 200, snapshot);
+        server.push_response(ts1, 200, empty_delta);
+
+        let spy = SpyNetworkGraphStore::new();
+        let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+        let esplora_url = crate::fail_stop_tests::fake_esplora();
+        let esplora_cfg = EsploraSyncConfig {
+            background_sync_config: None,
+            ..EsploraSyncConfig::default()
+        };
+
+        let mut builder = NodeBuilder::new();
+        builder
+            .set_network(Network::Testnet)
+            .set_disable_lightning_connections(true)
+            .set_chain_source_esplora(esplora_url.clone(), Some(esplora_cfg))
+            .set_gossip_source_rgs(server.url());
+        builder.set_runtime(rt.handle().clone()).unwrap();
+        let node = builder
+            .build_with_store_and_logger(entropy, spy.clone(), Arc::new(Logger::new_log_facade()))
+            .unwrap();
+        assert!(node.config().persist_network_graph);
+
+        node.start().unwrap();
+        node.sync_rgs().unwrap();
+        assert_eq!(node.network_graph().channel_count(), 1);
+        assert_eq!(
+            node.status().rgs_sync_status,
+            RgsSyncStatus::Synced { timestamp: ts1 }
+        );
+        node.stop().unwrap();
+        drop(node);
+
+        assert!(
+            spy.graph_writes.load(Ordering::Acquire) >= 1,
+            "default persist_network_graph=true should persist network_graph on stop"
+        );
+
+        let reads_before = spy.graph_reads.load(Ordering::Acquire);
+        let mut builder2 = NodeBuilder::new();
+        builder2
+            .set_network(Network::Testnet)
+            .set_disable_lightning_connections(true)
+            .set_chain_source_esplora(esplora_url, Some(esplora_cfg))
+            .set_gossip_source_rgs(server.url());
+        builder2.set_runtime(rt.handle().clone()).unwrap();
+        let node2 = builder2
+            .build_with_store_and_logger(entropy, spy.clone(), Arc::new(Logger::new_log_facade()))
+            .unwrap();
+
+        assert!(spy.graph_reads.load(Ordering::Acquire) > reads_before);
+        assert_eq!(node2.network_graph().channel_count(), 1);
+        assert_eq!(
+            node2.status().latest_rgs_snapshot_timestamp,
+            Some(ts1 as u64)
+        );
+        assert_eq!(
+            node2.status().rgs_sync_status,
+            RgsSyncStatus::Synced { timestamp: ts1 }
+        );
+    }
+
+    #[test]
+    fn persist_network_graph_false_skips_corrupt_read_and_never_writes_graph() {
+        use std::sync::atomic::Ordering;
+
+        use bitcoin::Network;
+        use lightning::util::persist::{
+            NETWORK_GRAPH_PERSISTENCE_KEY, NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
+            NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
+        };
+        use lightning_rapid_gossip_sync::GraphSyncBounds;
+
+        use crate::config::EsploraSyncConfig;
+        use crate::gossip::test_utils::{build_v1_snapshot, now_unix_u32, MockRgsServer};
+        use crate::RgsSyncStatus;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(MockRgsServer::start());
+        let ts1 = now_unix_u32() - 600;
+        let ts2 = now_unix_u32() - 300;
+        let snapshot =
+            build_v1_snapshot(Network::Testnet, ts1, &[1, 2], &[(100, 0, 1)], &[(100, 0)]);
+        let empty_delta = build_v1_snapshot(Network::Testnet, ts2, &[], &[], &[]);
+        server.push_response(0, 200, snapshot);
+        server.push_response(ts1, 200, empty_delta);
+
+        let spy = SpyNetworkGraphStore::new();
+        let corrupt = vec![0xde, 0xad, 0xbe, 0xef];
+        rt.block_on(KVStore::write(
+            &*spy.inner,
+            NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
+            NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
+            NETWORK_GRAPH_PERSISTENCE_KEY,
+            corrupt.clone(),
+        ))
+        .unwrap();
+
+        let entropy = NodeEntropy::from_seed_bytes([43; 64]);
+        let esplora_url = crate::fail_stop_tests::fake_esplora();
+        let esplora_cfg = EsploraSyncConfig {
+            background_sync_config: None,
+            ..EsploraSyncConfig::default()
+        };
+
+        let mut control_builder = NodeBuilder::new();
+        control_builder
+            .set_network(Network::Testnet)
+            .set_chain_source_esplora(esplora_url.clone(), Some(esplora_cfg));
+        control_builder.set_runtime(rt.handle().clone()).unwrap();
+        let control_err = control_builder
+            .build_with_store_and_logger(entropy, spy.clone(), Arc::new(Logger::new_log_facade()))
+            .err();
+        assert_eq!(control_err, Some(BuildError::ReadFailed));
+
+        spy.graph_reads.store(0, Ordering::Release);
+        spy.graph_writes.store(0, Ordering::Release);
+
+        let mut builder = NodeBuilder::new();
+        builder
+            .set_network(Network::Testnet)
+            .set_disable_lightning_connections(true)
+            .set_persist_network_graph(false)
+            .set_chain_source_esplora(esplora_url, Some(esplora_cfg))
+            .set_gossip_source_rgs_with_config(server.url(), 5, GraphSyncBounds::default());
+        builder.set_runtime(rt.handle().clone()).unwrap();
+        let node = builder
+            .build_with_store_and_logger(entropy, spy.clone(), Arc::new(Logger::new_log_facade()))
+            .unwrap();
+        assert!(!node.config().persist_network_graph);
+        assert_eq!(spy.graph_reads.load(Ordering::Acquire), 0);
+        assert_eq!(spy.graph_writes.load(Ordering::Acquire), 0);
+
+        node.start().unwrap();
+        node.sync_rgs().unwrap();
+        assert_eq!(node.network_graph().channel_count(), 1);
+        assert_eq!(
+            node.status().rgs_sync_status,
+            RgsSyncStatus::Synced { timestamp: ts1 }
+        );
+        node.stop().unwrap();
+        drop(node);
+
+        assert_eq!(
+            spy.graph_reads.load(Ordering::Acquire),
+            0,
+            "persist_network_graph=false must perform zero KV reads for network_graph"
+        );
+        assert_eq!(
+            spy.graph_writes.load(Ordering::Acquire),
+            0,
+            "persist_network_graph=false must perform zero KV writes for network_graph"
+        );
+        let stored = rt
+            .block_on(KVStore::read(
+                &*spy.inner,
+                NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
+                NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
+                NETWORK_GRAPH_PERSISTENCE_KEY,
+            ))
+            .unwrap();
+        assert_eq!(stored, corrupt);
     }
 }

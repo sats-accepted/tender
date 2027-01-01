@@ -843,7 +843,7 @@ mod tests {
             },
             WalletEvent::PaymentFailed {
                 payment_hash,
-                reason: Reason(Some(PaymentFailureReason::RouteNotFound)),
+                reason: Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)),
             },
             WalletEvent::PaymentReceived { payment_hash },
             WalletEvent::PaymentSucceeded { payment_hash },
@@ -966,7 +966,7 @@ mod tests {
             Some(InvoiceEnd::Paid(paid))
         );
         assert_eq!(send_end(SendState::Pending), None);
-        let reason = Some(Reason(Some(PaymentFailureReason::RouteNotFound)));
+        let reason = Some(Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)));
         assert_eq!(
             send_end(SendState::Failed { reason }),
             Some(SendEnd::Failed { reason })

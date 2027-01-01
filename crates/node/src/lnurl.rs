@@ -14,8 +14,8 @@ use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::lnurl::{
-    LnurlParamsError, LnurlPayParams, LnurlTarget, LnurlVerifyError, OutsideSendable, PayRequest,
-    UrlError, verify_callback_invoice,
+    LnurlParamsError, LnurlPayParams, LnurlTarget, LnurlTargetError, LnurlVerifyError,
+    OutsideSendable, PayRequest, UrlError, parse_lnurl_target, verify_callback_invoice,
 };
 use tender_core::network::Network;
 use tender_core::scan::Payable;
@@ -466,6 +466,17 @@ async fn bounded<T: Send + 'static, E: From<LnurlError> + Send + 'static>(
 }
 
 impl Wallet {
+    /// Parses `text` (surrounding whitespace trimmed) as an [`LnurlTarget`] valid on the wallet's
+    /// network.
+    ///
+    /// # Errors
+    ///
+    /// `text` is not a Lightning Address or bech32 LNURL, or its request URL is refused on the
+    /// wallet's network.
+    pub fn parse_lnurl_target(&self, text: &str) -> Result<LnurlTarget, LnurlTargetError> {
+        parse_lnurl_target(text, self.network)
+    }
+
     /// What `target`'s service takes: its range and description. Reads no balance.
     ///
     /// # Errors

@@ -102,6 +102,7 @@ pub use splice_out::{
 };
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
+pub use tender_core as core;
 pub use tender_core::activity::{
     ActivityArithmeticError, ActivityEntry, ActivityId, ActivityIdError, ActivityKind,
     ActivityPage, ActivityStatus, ArithmeticOp, CheckpointSummary, CloseActivityStatus,
@@ -124,12 +125,13 @@ pub use tender_core::fee_rate::{
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, address_qr, receive_qr};
 pub use tender_core::lnurl::{
     CallbackUrl, LightningAddress, LnurlParamsError, LnurlPayParams, LnurlPayUrl, LnurlTarget,
-    LnurlTargetError, LnurlVerifyError, OutsideSendable, UrlError,
+    LnurlTargetError, LnurlVerifyError, OutsideSendable, UrlError, parse_lnurl_target,
 };
 pub use tender_core::network::{Network, NotNetwork};
 pub use tender_core::onchain_send::{
-    Amount as OnchainAmount, Cost, ExactAmount, FeeSelection, LeftOut, NamedRate, NotExactAmount,
-    RateRefused, Refused as OnchainRefused, SignedSend, SignedState, Version,
+    Amount as OnchainAmount, BumpCheck, Cost, ExactAmount, FeeSelection, LeftOut, NamedRate,
+    NotExactAmount, RateRefused, Refused as OnchainRefused, SignedSend, SignedState, Version,
+    bump_baseline_txid, check_confirming_bump, estimated_replacement_fee,
 };
 pub use tender_core::outgoing::StuckSendAfter;
 pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
@@ -138,6 +140,7 @@ use tender_core::report;
 pub use tender_core::scan::{
     BarkAddress, CashuRequest, Destination, Found, InvoiceCurrency, Malformed, Method,
     OnchainPayee, ParserContract, Payable, RetrySet, ScanError, destination,
+    payable_from_destination,
 };
 pub use tender_core::send::{SendAllError, SendAllPlan};
 pub use tender_core::splice_in::{FeeShareOutOfRange, HeldPart, MaxSpliceInFeeShare, NotFeeShare};
@@ -1310,6 +1313,10 @@ impl Wallet {
     /// [`Self::wait_channels`] on the LSP channels listed now.
     pub(crate) async fn channels(&self) -> Result<Channels, JoinError> {
         self.wait_channels(self.lsp_channels()).await
+    }
+
+    pub fn network(&self) -> Network {
+        self.network
     }
 
     pub fn node_id(&self) -> PublicKey {
@@ -3300,7 +3307,9 @@ mod tests {
                 kv::PRIMARY,
                 kv::SENDS_SECONDARY,
                 &sends_key,
-                kv::encode_send_failure(Reason(Some(PaymentFailureReason::PaymentExpired))),
+                kv::encode_send_failure(Reason::from_ldk(Some(
+                    PaymentFailureReason::PaymentExpired,
+                ))),
             )
             .unwrap();
         let failed = |amount, reason| {
@@ -3308,7 +3317,7 @@ mod tests {
                 payment_hash: hash,
                 amount: Some(Msat(amount)),
                 state: SendState::Failed {
-                    reason: Some(Reason(reason)),
+                    reason: Some(Reason::from_ldk(reason)),
                 },
             })
         };
@@ -3341,7 +3350,7 @@ mod tests {
             memory
                 .read(kv::PRIMARY, kv::SENDS_SECONDARY, &sends_key)
                 .unwrap(),
-            kv::encode_send_failure(Reason(Some(PaymentFailureReason::PaymentExpired)))
+            kv::encode_send_failure(Reason::from_ldk(Some(PaymentFailureReason::PaymentExpired)))
         );
         runtime.block_on(wallet.stop()).unwrap();
     }
@@ -3420,7 +3429,7 @@ mod tests {
             runtime.block_on(wallet.payment(hash)).unwrap(),
             failed(None)
         );
-        let route = Reason(Some(PaymentFailureReason::RouteNotFound));
+        let route = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
         runtime
             .block_on(wallet.kv.set_send_failure(hash, route))
             .unwrap();

@@ -296,6 +296,18 @@ impl fmt::Display for LnurlTarget {
     }
 }
 
+/// Parses `text` (surrounding whitespace trimmed) as an [`LnurlTarget`] whose request URL is valid
+/// on `network`.
+///
+/// # Errors
+///
+/// `text` is not a Lightning Address or bech32 LNURL, or its request URL is refused on `network`.
+pub fn parse_lnurl_target(text: &str, network: Network) -> Result<LnurlTarget, LnurlTargetError> {
+    let target: LnurlTarget = text.trim().parse()?;
+    target.request_url(network).map_err(LnurlTargetError::Url)?;
+    Ok(target)
+}
+
 /// The URL a `payRequest` has the wallet ask for an invoice.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallbackUrl(HttpUrl);
@@ -423,6 +435,15 @@ impl LnurlPayParams {
 
     pub fn max_sendable(&self) -> Msat {
         self.max_sendable
+    }
+
+    /// The smallest whole-satoshi amount inside `[min_sendable, max_sendable]`, if one exists.
+    pub fn probe_amount(&self) -> Option<Msat> {
+        self.min_sendable
+            .0
+            .checked_next_multiple_of(1_000)
+            .filter(|&probe| probe <= self.max_sendable.0)
+            .map(Msat)
     }
 
     pub fn description(&self) -> &str {
@@ -902,5 +923,51 @@ mod tests {
                 prop_assert_eq!(target.to_string().parse::<LnurlTarget>(), Ok(target));
             }
         }
+    }
+
+    #[test]
+    fn parse_lnurl_target_trims_and_checks_network_cleartext_rules() {
+        let addr = parse_lnurl_target("  Alice@Example.com \n", Network::Signet).unwrap();
+        assert_eq!(addr.to_string(), "alice@example.com");
+
+        let loopback_lnurl = encode("http://127.0.0.1:8080/lnurlp/alice");
+        assert!(parse_lnurl_target(&format!("  {loopback_lnurl}  "), Network::Regtest).is_ok());
+        assert_eq!(
+            parse_lnurl_target(&loopback_lnurl, Network::Signet),
+            Err(LnurlTargetError::Url(UrlError::Cleartext))
+        );
+        assert_eq!(
+            parse_lnurl_target(" \u{20bf}alice@example.com ", Network::Regtest),
+            Err(LnurlTargetError::Bip353Unsupported)
+        );
+        assert_eq!(
+            parse_lnurl_target("not a target", Network::Regtest),
+            Err(LnurlTargetError::NotATarget)
+        );
+    }
+
+    #[test]
+    fn probe_amount_picks_smallest_whole_sat_in_range_or_none() {
+        let params = |min, max| {
+            LnurlPayParams::new(
+                PayRequest {
+                    tag: "payRequest",
+                    callback: "https://example.com/cb",
+                    min_sendable: Msat(min),
+                    max_sendable: Msat(max),
+                    metadata: r#"[["text/plain","pay"]]"#,
+                    description: Some("pay".to_string()),
+                    mandatory_payer_data: false,
+                },
+                Network::Signet,
+            )
+            .unwrap()
+        };
+        assert_eq!(params(1_000, 10_000).probe_amount(), Some(Msat(1_000)));
+        assert_eq!(params(1, 1_000).probe_amount(), Some(Msat(1_000)));
+        assert_eq!(params(1_001, 2_000).probe_amount(), Some(Msat(2_000)));
+        assert_eq!(params(1, 999).probe_amount(), None);
+        assert_eq!(params(1_001, 1_999).probe_amount(), None);
+        assert_eq!(params(u64::MAX, u64::MAX).probe_amount(), None);
     }
 }

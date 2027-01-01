@@ -415,9 +415,18 @@ pub struct OnchainPreflight {
     pub estimate: FeeRate,
     /// The on-chain fee, paid on top of `amount`.
     pub fee: Sat,
+    /// Whether the bid exceeds the wallet's configured on-chain send fee-rate limit.
+    pub over_limit: bool,
     /// The rate the send would bid.
     pub rate: ResolvedRate,
     pub source: OnchainSendSource,
+}
+
+impl OnchainPreflight {
+    /// Whether the bid is below `self.estimate`.
+    pub fn below_estimate(&self) -> bool {
+        self.rate.fee_rate() < self.estimate
+    }
 }
 
 /// What a send at each priority would do if made now.
@@ -435,6 +444,8 @@ pub struct OnchainTierPreflight {
 /// What a send at `priority` would do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OnchainTierQuote {
+    /// Whether this tier's rate is below the medium estimate.
+    pub below_estimate: bool,
     pub priority: FeePriority,
     pub rate: SatPerKvb,
     /// Whether a send naming this priority is refused for its rate.
@@ -1052,6 +1063,7 @@ fn quote<N: SpliceOutNode>(
         amount,
         estimate: FeeRate::from(request.fee.estimate(estimates)),
         fee,
+        over_limit: rate.fee_rate() > FeeRate::from(limit),
         rate,
         source: funds.source(),
     })
@@ -1079,6 +1091,7 @@ fn quote_tiers<N: SpliceOutNode>(
     let tier = |priority, outcome| {
         let rate = estimates.rate(priority);
         OnchainTierQuote {
+            below_estimate: FeeRate::from(rate) < FeeRate::from(estimates.medium),
             priority,
             rate,
             over_limit: onchain_send::rate(FeeSelection::Priority(priority), estimates, limit)
@@ -6299,6 +6312,7 @@ pub(crate) mod tests {
                     amount,
                     estimate: ESTIMATE,
                     fee: Sat(321),
+                    over_limit: false,
                     rate: ResolvedRate::Estimate(ESTIMATE),
                     source: OnchainSendSource::SpliceOut,
                 }
@@ -6306,6 +6320,38 @@ pub(crate) mod tests {
         }
         assert_eq!(node.asked(), vec![]);
         assert_eq!(memory.mutations(), 0);
+
+        let high = quoted(
+            &memory,
+            &kv,
+            &node,
+            Request {
+                fee: FeeSelection::Custom(NamedRate {
+                    rate: SatPerKvb::new(20_000).unwrap(),
+                    below_estimate: false,
+                }),
+                ..request()
+            },
+        )
+        .unwrap();
+        assert!(high.over_limit);
+        assert!(!high.below_estimate());
+
+        let low = quoted(
+            &memory,
+            &kv,
+            &node,
+            Request {
+                fee: FeeSelection::Custom(NamedRate {
+                    rate: SatPerKvb::new(1_000).unwrap(),
+                    below_estimate: true,
+                }),
+                ..request()
+            },
+        )
+        .unwrap();
+        assert!(!low.over_limit);
+        assert!(low.below_estimate());
     }
 
     #[test]
@@ -6322,6 +6368,7 @@ pub(crate) mod tests {
                     amount,
                     estimate: ESTIMATE,
                     fee,
+                    over_limit: false,
                     rate: ResolvedRate::Estimate(ESTIMATE),
                     source: OnchainSendSource::Direct { left_out: LEFT_OUT },
                 }
@@ -6402,7 +6449,8 @@ pub(crate) mod tests {
             fake.high = Some(FeeRate::from_sat_per_kwu(3_751));
         });
         let tiers = tiers_of(&node, exactly(50_000)).unwrap();
-        let tier = |priority, kwu, over_limit| OnchainTierQuote {
+        let tier = |priority, kwu, over_limit, below_estimate| OnchainTierQuote {
+            below_estimate,
             priority,
             rate: FeeRate::from_sat_per_kwu(kwu).sat_per_kvb(),
             over_limit,
@@ -6419,9 +6467,9 @@ pub(crate) mod tests {
                 limit: MaxOnchainSendFeeRate::default(),
                 source: OnchainSendSource::SpliceOut,
                 tiers: [
-                    tier(FeePriority::Low, 25, false),
-                    tier(FeePriority::Medium, 500, false),
-                    tier(FeePriority::High, 3_751, true),
+                    tier(FeePriority::Low, 25, false, true),
+                    tier(FeePriority::Medium, 500, false, false),
+                    tier(FeePriority::High, 3_751, true, false),
                 ],
             }
         );

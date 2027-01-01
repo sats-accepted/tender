@@ -8,9 +8,9 @@ use tender_node::{
     ActivityArithmeticError, ActivityCursor, ActivityDecodeError, ActivityEntry,
     ActivityEntryError, ActivityId, ActivityIdError, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, ActivityPageNext, ActivityStatus, ActivityStoreError, ActivityTagField,
-    ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpEnd,
-    BumpOnchainError, BumpOnchainReason, CashuRequest, ChainQuery, ChainRequestError, Channel,
-    ChannelId, CheckpointSummary, CloseAccepted, CloseActivityStatus, CloseChannelError,
+    ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpCheck,
+    BumpEnd, BumpOnchainError, BumpOnchainReason, CashuRequest, ChainQuery, ChainRequestError,
+    Channel, ChannelId, CheckpointSummary, CloseAccepted, CloseActivityStatus, CloseChannelError,
     CloseError, CloseFundingNeeded, CloseMode, ClosingType, CorruptMetaError, CorruptRowError,
     CreationError, Currency, CursorError, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation,
     Destination, DuplicateSend, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency,
@@ -24,21 +24,23 @@ use tender_node::{
     MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate,
     MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
     Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
-    NotNetwork, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainFeeEstimates,
-    OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused, OnchainSendActivityStatus,
-    OnchainSendEnd, OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason,
-    OnchainSendSource, OnchainSendState, OnchainSyncInterval, OnchainTierPreflight,
-    OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError, ParseOrSemanticError,
-    ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart,
-    Ppm, PreviewedRecoverySweep, Priced, PublicKey, QuoteRefusal, RateRefused, Receivable,
-    ReceiveError, RecordAccess, RecordDecodeError, RecoverError, RecoveredSweep, Refusal,
-    ResolvedRate, RetrySet, RgsLimits, RgsSyncStatus, RgsTimeout, RgsUrl, Sat, SatPerKvb, SatPerVb,
-    ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat, SignedSend, SignedSplice,
-    SocketAddress, SocketAddressParseError, SpliceInActivityStatus, SpliceInError, SpliceInFailure,
-    StartError, StaticRemoteRecoveryReport, StuckSendAfter, Subscription, TierQuoteOutcome,
-    ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId,
-    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, destination,
-    ldk_network, receive_qr,
+    NotNetwork, NotReason, NotSendFailure, OnchainActivityStatus, OnchainAmount,
+    OnchainFeeEstimates, OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused,
+    OnchainSendActivityStatus, OnchainSendEnd, OnchainSendError, OnchainSendFailure, OnchainSendId,
+    OnchainSendReason, OnchainSendSource, OnchainSendState, OnchainSyncInterval,
+    OnchainTierPreflight, OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError,
+    ParseOrSemanticError, ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId,
+    PaymentSizes, PendingPart, Ppm, PreviewedRecoverySweep, Priced, PublicKey, QuoteRefusal,
+    RateRefused, Reason, Receivable, ReceiveError, RecordAccess, RecordDecodeError, RecoverError,
+    RecoveredSweep, Refusal, ResolvedRate, RetrySet, RgsLimits, RgsSyncStatus, RgsTimeout, RgsUrl,
+    Sat, SatPerKvb, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat,
+    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInActivityStatus,
+    SpliceInError, SpliceInFailure, StartError, StaticRemoteRecoveryReport, StuckSendAfter,
+    Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks,
+    UserSpliceId, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr,
+    bip39, bitcoin, bump_baseline_txid, check_confirming_bump, core as tender_node_core,
+    destination, estimated_replacement_fee, ldk_network, parse_lnurl_target,
+    payable_from_destination, receive_qr,
 };
 use tender_node::{
     Bolt11SendAllError, LnurlError, LnurlSendError, LnurlTransportError, NameHint,
@@ -249,6 +251,7 @@ async fn send_on_chain(
         sent => sent?.1,
     };
     let built_amount: Option<Sat> = payment.built_amount;
+    let _: (Option<Sat>, SatPerKvb) = (payment.effective_amount(), payment.effective_fee_rate());
     let _failure: Option<OnchainSendFailure> = match payment.state {
         OnchainSendState::Failed(failure) => Some(failure),
         OnchainSendState::Negotiating | OnchainSendState::Signed(_) => None,
@@ -320,6 +323,7 @@ async fn preflight_on_chain(
         OnchainSendSource::Direct { left_out } => Some(left_out),
         OnchainSendSource::SpliceOut => None,
     };
+    let _: (bool, bool) = (preflight.over_limit, preflight.below_estimate());
     Ok((
         preflight.amount,
         preflight.fee,
@@ -332,6 +336,7 @@ async fn preflight_on_chain(
 type TierParts = (
     FeePriority,
     SatPerKvb,
+    bool,
     bool,
     Option<(Sat, Sat)>,
     Option<OnchainRefused<bitcoin::Txid>>,
@@ -364,6 +369,7 @@ async fn preflight_tiers_on_chain(
             quote.priority,
             quote.rate,
             quote.over_limit,
+            quote.below_estimate,
             available,
             refused,
         )
@@ -606,6 +612,10 @@ const _: Option<
 > = None;
 
 fn lnurl_types_are_accessible() {
+    let _ = Wallet::network as fn(&Wallet) -> Network;
+    let _ =
+        Wallet::parse_lnurl_target as fn(&Wallet, &str) -> Result<LnurlTarget, LnurlTargetError>;
+    let _ = Wallet::parse_destination;
     let _ = Wallet::resolve_lnurl;
     let _ = Wallet::prepare_lnurl_send;
     let _ = Wallet::prepare_lnurl_send_all;
@@ -620,11 +630,24 @@ fn lnurl_types_are_accessible() {
     )> = None;
     let _ = lnurl_parts as fn(&LnurlTarget) -> (Option<&LightningAddress>, Option<&LnurlPayUrl>);
     let _ = "a@b".parse::<LnurlTarget>() as Result<LnurlTarget, LnurlTargetError>;
+    let _ = parse_lnurl_target as fn(&str, Network) -> Result<LnurlTarget, LnurlTargetError>;
     let _ = LnurlPayParams::callback_url
         as fn(&LnurlPayParams, Msat) -> Result<String, OutsideSendable>;
+    let _ = LnurlPayParams::probe_amount as fn(&LnurlPayParams) -> Option<Msat>;
     let _: Option<LnurlParamsError> = None;
     let _ = CallbackUrl::new as fn(&str, Network) -> Result<CallbackUrl, UrlError>;
     let _: Option<(LnurlVerifyError, SendAllPlan, SendAllError)> = None;
+    let _ = payable_from_destination as fn(&str, Destination) -> Result<Payable, ScanError>;
+    let _ = estimated_replacement_fee as fn(Sat, SatPerKvb, SatPerKvb) -> Sat;
+    let _ = check_confirming_bump::<str> as fn(&str, &str) -> BumpCheck;
+    let _ = bump_baseline_txid::<str>
+        as for<'a> fn(Option<&'a str>, bool, Option<&'a str>) -> Option<&'a str>;
+    let _ = SatPerKvb::is_sub_one as fn(SatPerKvb) -> bool;
+    let _ = tender_node_core::fee_rate::SatPerKvb::is_sub_one as fn(SatPerKvb) -> bool;
+    let reason = Reason::from(SendFailure::RouteNotFound);
+    assert_eq!(reason.as_send_failure(), SendFailure::RouteNotFound);
+    assert_eq!(SendFailure::from(reason), SendFailure::RouteNotFound);
+    assert_eq!("nope".parse::<Reason>(), Err(NotReason("nope".to_string())));
 }
 
 #[test]

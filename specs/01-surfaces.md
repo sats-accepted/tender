@@ -626,11 +626,15 @@ detection.
   `lnurl`, is ignored. The wallet does not open proof-of-payment callbacks, so
   it also ignores a single optional `pop` with a valid value. Each refusal names
   the text it acted on, and one of another network also names what it found.
-- The library also reads scanned text as a destination, which is a BOLT11, an
-  on-chain address or an LNURL-pay target. It is a target only if the whole
+- The library also reads scanned text as a destination
+  (`Wallet::parse_destination`), which is a BOLT11, an on-chain address or an
+  LNURL-pay target, checking expired BOLT11 retry sets against the wallet's
+  sends just as `Wallet::parse_invoice` does. It is a target only if the whole
   trimmed text, bare or behind `lightning:`, is a Lightning Address (LUD-16) or
-  a bech32 `lnurl1...` (LUD-01). Recognising one does not reach the network,
-  and `POST /payments` still refuses it, so a send's text stays BOLT11 only.
+  a bech32 `lnurl1...` (LUD-01); `Wallet::parse_lnurl_target` parses and checks
+  a target against the wallet's network directly. Recognising one does not reach
+  the network, and `POST /payments` still refuses it, so a send's text stays
+  BOLT11 only.
   - An address is read in any ASCII case and lowercased. Its name holds only
     `a-z`, `0-9`, `-`, `_`, `.` and `+`, and is not `.` or `..`, which would
     change the path requested. `@domain` means `_@domain`. The domain is a

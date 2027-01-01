@@ -390,7 +390,7 @@ fn translate(event: &Event) -> Option<WalletEvent> {
             ..
         } => Some(WalletEvent::PaymentFailed {
             payment_hash: *payment_hash,
-            reason: Reason(*reason),
+            reason: Reason::from_ldk(*reason),
         }),
         Event::PaymentReceiveFailed {
             payment_hash,
@@ -1208,7 +1208,7 @@ mod tests {
             translate(&event),
             Some(WalletEvent::PaymentFailed {
                 payment_hash: HASH,
-                reason: Reason(Some(PaymentFailureReason::RouteNotFound)),
+                reason: Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)),
             })
         );
     }
@@ -1363,10 +1363,10 @@ mod tests {
         assert_eq!(unexpected.withheld(), Some(Msat(3)));
         assert_eq!(unexpected.quoted(), None);
         assert_eq!(
-            Reason(Some(PaymentFailureReason::RouteNotFound)).code(),
+            Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)).code(),
             "route_not_found"
         );
-        assert_eq!(Reason(None).code(), "unknown");
+        assert_eq!(Reason::from_ldk(None).code(), "unknown");
     }
 
     #[test]
@@ -1621,7 +1621,7 @@ mod tests {
                 &kv,
                 WalletEvent::PaymentFailed {
                     payment_hash: HASH,
-                    reason: Reason(Some(PaymentFailureReason::RouteNotFound)),
+                    reason: Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)),
                 },
                 Some(FailureProvenance::Legacy),
             )
@@ -1728,7 +1728,7 @@ mod tests {
                     }
                     3 => assert_eq!(
                         handle.block_on(kv.send_failure(HASH)).unwrap(),
-                        Some(Reason(Some(PaymentFailureReason::RouteNotFound)))
+                        Some(Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)))
                     ),
                     _ => {}
                 }

@@ -2160,7 +2160,7 @@ mod tests {
         let kv = kv_with(Arc::clone(&memory));
         assert_eq!(block_on(kv.send_failure(hash)).unwrap(), None);
 
-        let first = Reason(Some(PaymentFailureReason::RouteNotFound));
+        let first = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
         block_on(kv.set_send_failure(hash, first)).unwrap();
         assert_eq!(
             memory.read(PRIMARY, SENDS_SECONDARY, &key).unwrap(),
@@ -2170,7 +2170,7 @@ mod tests {
         block_on(kv.set_send_failure(hash, first)).unwrap();
         assert_eq!(block_on(kv.send_failure(hash)).unwrap(), Some(first));
 
-        let second = Reason(Some(PaymentFailureReason::RecipientRejected));
+        let second = Reason::from_ldk(Some(PaymentFailureReason::RecipientRejected));
         block_on(kv.set_send_failure(hash, second)).unwrap();
         assert_eq!(block_on(kv.send_failure(hash)).unwrap(), Some(second));
 
@@ -2246,7 +2246,7 @@ mod tests {
 
         let hash = PaymentHash([2; 32]);
         let key = payment_hash_key(hash);
-        let reason = Reason(Some(PaymentFailureReason::RouteNotFound));
+        let reason = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
         let memory = Arc::new(Memory::default());
         let kv = kv_with(Arc::clone(&memory));
 

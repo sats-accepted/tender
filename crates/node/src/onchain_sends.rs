@@ -1009,6 +1009,31 @@ pub struct OnchainPayment {
     pub bump_id: Option<BumpId>,
 }
 
+impl OnchainPayment {
+    /// What arrives at the address: the exact requested amount, or for [`Amount::All`] what LDK
+    /// built once recorded or listed.
+    pub const fn effective_amount(&self) -> Option<Sat> {
+        match self.amount {
+            Amount::All => self.built_amount,
+            Amount::Exact(exact) => Some(exact.sat()),
+        }
+    }
+
+    /// The effective fee rate to display: preserves the exact user-named rate when the signed
+    /// version matches its `sat/kWu` rate, and uses the signed version's rate when a replacement
+    /// bid a different one. Callers needing a bump fee floor read `signed.version.cost` directly.
+    pub fn effective_fee_rate(&self) -> SatPerKvb {
+        let base = self.rate.sat_per_kvb();
+        match self.state {
+            OnchainSendState::Failed(_) | OnchainSendState::Negotiating => base,
+            OnchainSendState::Signed(signed) => match signed.version.cost {
+                Some(cost) if cost.rate != self.rate.fee_rate() => cost.rate.sat_per_kvb(),
+                Some(_) | None => base,
+            },
+        }
+    }
+}
+
 pub(crate) fn public_bump_id(id: UserSpliceId) -> BumpId {
     BumpId(id.0)
 }
@@ -9784,5 +9809,85 @@ pub(crate) mod tests {
             panic!("expected signed");
         };
         assert_eq!(signed.versions.len(), 2);
+    }
+
+    #[test]
+    fn onchain_payment_effective_amount_and_fee_rate_preserve_named_rate_and_reflect_bumps() {
+        let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+            .parse::<Address<NetworkUnchecked>>()
+            .unwrap()
+            .assume_checked();
+        let named = SatPerKvb::new(1_001).unwrap();
+        let exact_amount = Amount::Exact(Msat(50_000_000).try_into().unwrap());
+        let make = |amount, built_amount, state| OnchainPayment {
+            id: ID,
+            address: address.clone(),
+            amount,
+            built_amount,
+            estimate: FeeRate::from_sat_per_kwu(250),
+            rate: ResolvedRate::Named(named),
+            state,
+            bump_id: None,
+        };
+
+        let negotiating_all = make(Amount::All, None, OnchainSendState::Negotiating);
+        assert_eq!(negotiating_all.effective_amount(), None);
+        assert_eq!(negotiating_all.effective_fee_rate(), named);
+
+        let built_all = make(
+            Amount::All,
+            Some(Sat(42_000)),
+            OnchainSendState::Negotiating,
+        );
+        assert_eq!(built_all.effective_amount(), Some(Sat(42_000)));
+
+        let exact = make(exact_amount, None, OnchainSendState::Negotiating);
+        assert_eq!(exact.effective_amount(), Some(Sat(50_000)));
+
+        let tx = Txid::from_byte_array([1; 32]);
+        let matching_cost = make(
+            exact_amount,
+            None,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                version: Version {
+                    txid: tx,
+                    cost: Some(Cost {
+                        fee: Sat(200),
+                        rate: FeeRate::from(named),
+                    }),
+                },
+            }),
+        );
+        assert_eq!(matching_cost.effective_fee_rate(), named);
+
+        let bumped = make(
+            exact_amount,
+            None,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                version: Version {
+                    txid: tx,
+                    cost: Some(Cost {
+                        fee: Sat(600),
+                        rate: FeeRate::from_sat_per_kwu(1_000),
+                    }),
+                },
+            }),
+        );
+        assert_eq!(bumped.effective_fee_rate(), SatPerKvb::new(4_000).unwrap());
+
+        let uncosted = make(
+            exact_amount,
+            None,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                version: Version {
+                    txid: tx,
+                    cost: None,
+                },
+            }),
+        );
+        assert_eq!(uncosted.effective_fee_rate(), named);
     }
 }

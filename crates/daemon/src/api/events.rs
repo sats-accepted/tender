@@ -41,7 +41,7 @@ pub(super) fn failed_back_wire(reason: FailedBack) -> Failure {
 
 pub(super) fn reason_wire(reason: Reason) -> Failure {
     Failure {
-        reason: reason.code().to_string(),
+        reason: reason.as_send_failure().code().to_string(),
         withheld_msat: None,
         quoted_msat: None,
     }

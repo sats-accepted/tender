@@ -8,11 +8,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
+use tender_core::activity::{NotSendFailure, SendFailure};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::network::Network;
-use tender_core::scan::{InvoiceCurrency, Payable, RetrySet, ScanError, scan};
+use tender_core::scan::{
+    Destination, InvoiceCurrency, Payable, RetrySet, ScanError, destination,
+    payable_from_destination,
+};
 use tender_core::send::{self, Amount, AmountError, Fit, SendAllError, SendAllPlan};
 use tender_ldk_engine::lightning::events::PaymentFailureReason;
 use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
@@ -34,40 +38,32 @@ use crate::{Channels, RgsUrl, Wallet, joined};
 
 /// Why LDK gave up on a payment, as it said, if it said.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Reason(pub(crate) Option<PaymentFailureReason>);
+pub struct Reason(SendFailure);
 
 impl Reason {
-    /// Every reason [`Reason::code`] names, for reading one back; a reason LDK adds goes in
-    /// both.
-    const EVERY: [Self; 11] = [
-        Self(None),
-        Self(Some(PaymentFailureReason::BlindedPathCreationFailed)),
-        Self(Some(PaymentFailureReason::InvoiceRequestExpired)),
-        Self(Some(PaymentFailureReason::InvoiceRequestRejected)),
-        Self(Some(PaymentFailureReason::PaymentExpired)),
-        Self(Some(PaymentFailureReason::RecipientRejected)),
-        Self(Some(PaymentFailureReason::RetriesExhausted)),
-        Self(Some(PaymentFailureReason::RouteNotFound)),
-        Self(Some(PaymentFailureReason::UnexpectedError)),
-        Self(Some(PaymentFailureReason::UnknownRequiredFeatures)),
-        Self(Some(PaymentFailureReason::UserAbandoned)),
-    ];
+    pub(crate) fn from_ldk(reason: Option<PaymentFailureReason>) -> Self {
+        Self(SendFailure::from(reason))
+    }
+
+    pub const fn as_send_failure(self) -> SendFailure {
+        self.0
+    }
 
     /// The reason's name, in `snake_case`; `unknown` where LDK gave none.
-    pub fn code(&self) -> &'static str {
-        match self.0 {
-            None => "unknown",
-            Some(PaymentFailureReason::BlindedPathCreationFailed) => "blinded_path_creation_failed",
-            Some(PaymentFailureReason::InvoiceRequestExpired) => "invoice_request_expired",
-            Some(PaymentFailureReason::InvoiceRequestRejected) => "invoice_request_rejected",
-            Some(PaymentFailureReason::PaymentExpired) => "payment_expired",
-            Some(PaymentFailureReason::RecipientRejected) => "recipient_rejected",
-            Some(PaymentFailureReason::RetriesExhausted) => "retries_exhausted",
-            Some(PaymentFailureReason::RouteNotFound) => "route_not_found",
-            Some(PaymentFailureReason::UnexpectedError) => "unexpected_error",
-            Some(PaymentFailureReason::UnknownRequiredFeatures) => "unknown_required_features",
-            Some(PaymentFailureReason::UserAbandoned) => "user_abandoned",
-        }
+    pub const fn code(&self) -> &'static str {
+        self.0.code()
+    }
+}
+
+impl From<Reason> for SendFailure {
+    fn from(reason: Reason) -> Self {
+        reason.0
+    }
+}
+
+impl From<SendFailure> for Reason {
+    fn from(failure: SendFailure) -> Self {
+        Self(failure)
     }
 }
 
@@ -81,10 +77,9 @@ impl FromStr for Reason {
     type Err = NotReason;
 
     fn from_str(code: &str) -> Result<Self, NotReason> {
-        Self::EVERY
-            .into_iter()
-            .find(|reason| reason.code() == code)
-            .ok_or_else(|| NotReason(code.to_string()))
+        code.parse::<SendFailure>()
+            .map(Self)
+            .map_err(|NotSendFailure(s)| NotReason(s))
     }
 }
 
@@ -141,18 +136,44 @@ impl ParseInvoiceError {
     }
 }
 
+async fn parse_on<T: Send + 'static>(
+    runtime: &Handle,
+    parse: impl FnOnce(Duration) -> Result<T, ScanError> + Send + 'static,
+    now: impl FnOnce() -> Result<Duration, SystemTimeError> + Send + 'static,
+) -> Result<T, ParseInvoiceError> {
+    joined(runtime.spawn_blocking(move || {
+        let now = now().map_err(ParseInvoiceError::Clock)?;
+        parse(now).map_err(ParseInvoiceError::Scan)
+    }))
+    .await
+    .map_err(ParseInvoiceError::Shutdown)?
+}
+
+async fn parse_destination_on(
+    runtime: &Handle,
+    network: Network,
+    raw: String,
+    now: impl FnOnce() -> Result<Duration, SystemTimeError> + Send + 'static,
+) -> Result<Destination, ParseInvoiceError> {
+    parse_on(runtime, move |now| destination(&raw, network, now), now).await
+}
+
 async fn parse_invoice_on(
     runtime: &Handle,
     network: Network,
     raw: String,
     now: impl FnOnce() -> Result<Duration, SystemTimeError> + Send + 'static,
 ) -> Result<Payable, ParseInvoiceError> {
-    joined(runtime.spawn_blocking(move || {
-        let now = now().map_err(ParseInvoiceError::Clock)?;
-        scan(&raw, network, now).map_err(ParseInvoiceError::Scan)
-    }))
+    parse_on(
+        runtime,
+        move |now| {
+            let input = raw.trim();
+            let dest = destination(input, network, now)?;
+            payable_from_destination(input, dest)
+        },
+        now,
+    )
     .await
-    .map_err(ParseInvoiceError::Shutdown)?
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -573,7 +594,9 @@ fn record(payment_hash: PaymentHash, stored: Option<&PaymentRecord>) -> Record {
             state: match details.status {
                 PaymentStatus::Failed => SendState::Failed {
                     reason: match failure {
-                        Some(FailureProvenance::Recorded(reason)) => Some(Reason(*reason)),
+                        Some(FailureProvenance::Recorded(reason)) => {
+                            Some(Reason::from_ldk(*reason))
+                        }
                         Some(FailureProvenance::Legacy) | None => None,
                     },
                 },
@@ -937,6 +960,36 @@ where
     }
 }
 
+async fn check_expired_with<T>(
+    parsed: Result<T, ParseInvoiceError>,
+    read_records: impl AsyncFnOnce(&RetrySet) -> Result<Records, PayError>,
+) -> Result<T, ParseInvoiceError> {
+    match parsed {
+        Err(ParseInvoiceError::Scan(ScanError::Expired {
+            input,
+            retry_set,
+            expires_at,
+            now,
+        })) => {
+            let records = read_records(&retry_set).await;
+            let expired = ScanError::Expired {
+                input: input.clone(),
+                retry_set,
+                expires_at,
+                now,
+            };
+            Err(match records {
+                Ok(records) => expired_or_sent(&input, &records, expired),
+                Err(source) => ParseInvoiceError::Unchecked {
+                    expired,
+                    source: Box::new(source),
+                },
+            })
+        }
+        parsed => parsed,
+    }
+}
+
 impl Wallet {
     /// What the store holds under the payment ID LDK Node gives a send to each invoice of
     /// `retry_set`, refused first once the node has fail-stopped: it then refuses every send,
@@ -982,9 +1035,35 @@ impl Wallet {
         })
     }
 
+    async fn check_expired<T>(
+        &self,
+        parsed: Result<T, ParseInvoiceError>,
+    ) -> Result<T, ParseInvoiceError> {
+        check_expired_with(parsed, async |retry_set| self.records(retry_set).await).await
+    }
+
+    /// The destination that text a payer scanned or pasted names (BOLT11 invoice, on-chain
+    /// address, or LNURL-pay target), parsed on the blocking pool by
+    /// [`tender_core::scan::destination`] for the wallet's network at the wall clock's time.
+    ///
+    /// # Errors
+    ///
+    /// The text does not parse as a destination for the wallet's network, the clock is before the
+    /// Unix epoch, or the runtime shuts down. Text holding an expired BOLT11 is instead answered
+    /// with a pending or succeeded send to an invoice it names, as [`Wallet::parse_invoice`] does,
+    /// and unchecked if the store cannot be read to tell.
+    pub async fn parse_destination(&self, raw: String) -> Result<Destination, ParseInvoiceError> {
+        let parsed = parse_destination_on(&self.runtime, self.network, raw, || {
+            SystemTime::now().duration_since(UNIX_EPOCH)
+        })
+        .await;
+        self.check_expired(parsed).await
+    }
+
     /// The BOLT11 invoice that text a payer scanned or pasted pays, with that text and its
-    /// retry set, parsed on the blocking pool by [`tender_core::scan::scan`] for the wallet's
-    /// network at the wall clock's time.
+    /// retry set, parsed on the blocking pool by [`tender_core::scan::destination`] and projected
+    /// with [`tender_core::scan::payable_from_destination`] for the wallet's network at the wall
+    /// clock's time.
     ///
     /// # Errors
     ///
@@ -997,30 +1076,7 @@ impl Wallet {
             SystemTime::now().duration_since(UNIX_EPOCH)
         })
         .await;
-        match parsed {
-            Err(ParseInvoiceError::Scan(ScanError::Expired {
-                input,
-                retry_set,
-                expires_at,
-                now,
-            })) => {
-                let records = self.records(&retry_set).await;
-                let expired = ScanError::Expired {
-                    input: input.clone(),
-                    retry_set,
-                    expires_at,
-                    now,
-                };
-                Err(match records {
-                    Ok(records) => expired_or_sent(&input, &records, expired),
-                    Err(source) => ParseInvoiceError::Unchecked {
-                        expired,
-                        source: Box::new(source),
-                    },
-                })
-            }
-            parsed => parsed,
-        }
+        self.check_expired(parsed).await
     }
 
     /// The send to the invoice for `payment_hash`, its amount and why its latest attempt failed
@@ -1414,6 +1470,7 @@ async fn record_handed_over(
 
 #[cfg(test)]
 mod tests {
+    use tender_core::scan::scan;
     use tender_ldk_engine::lightning_invoice::Bolt11Invoice;
     use tender_ldk_engine::payment::{PaymentDetails, PaymentKind};
 
@@ -1512,7 +1569,7 @@ mod tests {
         assert_eq!(
             state(PaymentStatus::Failed),
             Some(SendState::Failed {
-                reason: Some(Reason(None))
+                reason: Some(Reason::from_ldk(None))
             })
         );
         assert_eq!(
@@ -1544,11 +1601,11 @@ mod tests {
         let route = Some(PaymentFailureReason::RouteNotFound);
         assert_eq!(
             failed(FailureProvenance::Recorded(route)),
-            reason(Some(Reason(route)))
+            reason(Some(Reason::from_ldk(route)))
         );
         assert_eq!(
             failed(FailureProvenance::Recorded(None)),
-            reason(Some(Reason(None)))
+            reason(Some(Reason::from_ldk(None)))
         );
         assert_eq!(failed(FailureProvenance::Legacy), reason(None));
     }
@@ -1706,10 +1763,31 @@ mod tests {
     }
 
     #[test]
-    fn a_reason_reads_back_from_its_name() {
-        for reason in Reason::EVERY {
+    fn a_reason_reads_back_from_its_name_and_converts_to_send_failure() {
+        for failure in [
+            SendFailure::BlindedPathCreationFailed,
+            SendFailure::InvoiceRequestExpired,
+            SendFailure::InvoiceRequestRejected,
+            SendFailure::PaymentExpired,
+            SendFailure::RecipientRejected,
+            SendFailure::RetriesExhausted,
+            SendFailure::RouteNotFound,
+            SendFailure::UnexpectedError,
+            SendFailure::Unknown,
+            SendFailure::UnknownRequiredFeatures,
+            SendFailure::UserAbandoned,
+        ] {
+            let reason = Reason::from(failure);
+            assert_eq!(reason.as_send_failure(), failure);
+            assert_eq!(SendFailure::from(reason), failure);
+            assert_eq!(reason.code(), failure.code());
             assert_eq!(reason.code().parse(), Ok(reason), "{}", reason.code());
         }
+        assert_eq!(Reason::from_ldk(None), Reason::from(SendFailure::Unknown));
+        assert_eq!(
+            Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)),
+            Reason::from(SendFailure::RouteNotFound)
+        );
         assert_eq!(
             "no_such_reason".parse::<Reason>(),
             Err(NotReason("no_such_reason".to_string()))
@@ -2242,18 +2320,191 @@ mod tests {
             let before_epoch = UNIX_EPOCH
                 .duration_since(UNIX_EPOCH + Duration::from_secs(1))
                 .unwrap_err();
-            let clock = parse_invoice_on(runtime.handle(), Network::Regtest, text, move || {
+            let clock = parse_invoice_on(runtime.handle(), Network::Regtest, text.clone(), move || {
                 Err(before_epoch)
             })
             .await
             .unwrap_err();
             assert!(matches!(clock, ParseInvoiceError::Clock(_)), "{clock:?}");
             assert_eq!(clock.kind(), ErrorKind::Internal);
+
+            let dest_bolt11 =
+                parse_destination_on(runtime.handle(), Network::Regtest, text, at)
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(dest_bolt11, Destination::Bolt11(payable) if payable.invoice() == &expected)
+            );
+            let dest_lnurl = parse_destination_on(
+                runtime.handle(),
+                Network::Regtest,
+                "  alice@example.com  ".to_string(),
+                at,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(dest_lnurl, Destination::Lnurl(target) if target.to_string() == "alice@example.com")
+            );
+            let dest_onchain = parse_destination_on(
+                runtime.handle(),
+                Network::Regtest,
+                "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+                at,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(dest_onchain, Destination::OnChain(_)));
         });
         assert_eq!(
             ParseInvoiceError::Shutdown(crate::cancelled()).kind(),
             ErrorKind::Transient
         );
+    }
+
+    fn check_expired_destination(
+        raw: String,
+        issued: Duration,
+        answer: Result<Records, PayError>,
+    ) -> (
+        Result<Destination, ParseInvoiceError>,
+        Option<Vec<PaymentHash>>,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let after_expiry = move || Ok(issued + Duration::from_hours(2));
+        runtime.block_on(async {
+            let mut seen = None;
+            let parsed =
+                parse_destination_on(runtime.handle(), Network::Regtest, raw, after_expiry).await;
+            let out = check_expired_with(parsed, async |retry_set| {
+                seen = Some(retry_set.hashes().collect());
+                answer
+            })
+            .await;
+            (out, seen)
+        })
+    }
+
+    #[test]
+    fn parse_destination_reports_duplicate_and_sent_to_another_on_expired_bolt11() {
+        let issued = Duration::from_hours(500_000);
+        let text = format!(
+            "bitcoin:?lightning={}&lightning={}",
+            invoice(HASH, issued),
+            invoice(OTHER, issued)
+        );
+        for state in [SendState::Pending, SendState::Succeeded { fee: None }] {
+            let (err, seen) = check_expired_destination(
+                text.clone(),
+                issued,
+                Ok(Records {
+                    chosen: (HASH, sent(HASH, state)),
+                    others: vec![(OTHER, Record::Nothing)],
+                }),
+            );
+            assert_eq!(seen.as_deref(), Some(&[HASH, OTHER][..]));
+            let duplicate = err.unwrap_err();
+            assert!(
+                matches!(
+                    duplicate,
+                    ParseInvoiceError::Duplicate {
+                        payment_hash: HASH,
+                        state: found,
+                        ref expired,
+                    } if found == state
+                        && matches!(**expired, ScanError::Expired { ref input, .. } if *input == text)
+                ),
+                "{state}: {duplicate:?}"
+            );
+            assert_eq!(duplicate.kind(), ErrorKind::State);
+
+            let (err, _) = check_expired_destination(
+                text.clone(),
+                issued,
+                Ok(Records {
+                    chosen: (HASH, Record::Nothing),
+                    others: vec![(OTHER, sent(OTHER, state))],
+                }),
+            );
+            let sent_other = err.unwrap_err();
+            assert!(
+                matches!(
+                    sent_other,
+                    ParseInvoiceError::SentToAnother {
+                        pays: HASH,
+                        sent: OTHER,
+                        state: found,
+                        ref expired,
+                    } if found == state
+                        && matches!(**expired, ScanError::Expired { ref input, .. } if *input == text)
+                ),
+                "{state}: {sent_other:?}"
+            );
+            assert_eq!(sent_other.kind(), ErrorKind::State);
+        }
+    }
+
+    #[test]
+    fn parse_destination_reports_unchecked_and_skips_records_for_non_expired() {
+        let issued = Duration::from_hours(500_000);
+        let text = format!(
+            "bitcoin:?lightning={}&lightning={}",
+            invoice(HASH, issued),
+            invoice(OTHER, issued)
+        );
+        let (err, _) = check_expired_destination(
+            text.clone(),
+            issued,
+            Err(PayError::Payment {
+                payment_hash: HASH,
+                source: NodeError::PersistenceFailed,
+            }),
+        );
+        let unchecked = err.unwrap_err();
+        assert!(
+            matches!(
+                unchecked,
+                ParseInvoiceError::Unchecked {
+                    expired: ScanError::Expired { ref input, .. },
+                    ref source,
+                } if *input == text
+                    && matches!(
+                        **source,
+                        PayError::Payment {
+                            payment_hash: HASH,
+                            source: NodeError::PersistenceFailed,
+                        }
+                    )
+            ),
+            "{unchecked:?}"
+        );
+        assert_eq!(unchecked.kind(), ErrorKind::Internal);
+
+        let (err, _) = check_expired_destination(
+            text.clone(),
+            issued,
+            Ok(Records {
+                chosen: (HASH, Record::Nothing),
+                others: vec![(OTHER, Record::Nothing)],
+            }),
+        );
+        assert!(matches!(
+            err.unwrap_err(),
+            ParseInvoiceError::Scan(ScanError::Expired { ref input, .. }) if *input == text
+        ));
+
+        let (ok, seen) = check_expired_destination(
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+            issued,
+            Err(PayError::Payment {
+                payment_hash: HASH,
+                source: NodeError::PersistenceFailed,
+            }),
+        );
+        assert_eq!(seen, None);
+        assert!(matches!(ok.unwrap(), Destination::OnChain(_)));
     }
 
     #[test]

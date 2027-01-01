@@ -273,15 +273,12 @@ fn tier_preflight_wire(preflight: &OnchainTierPreflight) -> OnchainPaymentTierPr
 }
 
 fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
-    let amount_msat = match payment.amount {
-        Amount::All => payment.built_amount.map(|sat| MsatString(Msat::from(sat))),
-        Amount::Exact(exact) => Some(MsatString(Msat::from(exact.sat()))),
-    };
-    let base_rate = payment.rate.sat_per_kvb().get();
-    let (fee_rate_sat_per_kvb, state, txid, fee_msat, confirmations, failure) = match payment.state
-    {
+    let amount_msat = payment
+        .effective_amount()
+        .map(|sat| MsatString(Msat::from(sat)));
+    let fee_rate_sat_per_kvb = payment.effective_fee_rate().get();
+    let (state, txid, fee_msat, confirmations, failure) = match payment.state {
         OnchainSendState::Failed(reason) => (
-            base_rate,
             OnchainPaymentState::Failed,
             None,
             Fee::NotYet,
@@ -289,7 +286,6 @@ fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
             Some(onchain_send_failure_wire(reason)),
         ),
         OnchainSendState::Negotiating => (
-            base_rate,
             OnchainPaymentState::Negotiating,
             None,
             Fee::NotYet,
@@ -297,18 +293,9 @@ fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
             None,
         ),
         OnchainSendState::Signed(signed) => {
-            let (fee_rate, fee_msat) = match signed.version.cost {
-                None => (base_rate, Fee::Unknown),
-                Some(cost) => {
-                    // Keep a user-named rate as given (spec 03, Fee rate); use the signed
-                    // version's rate when a replacement bid a different one.
-                    let fee_rate = if cost.rate == payment.rate.fee_rate() {
-                        base_rate
-                    } else {
-                        cost.rate.sat_per_kvb().get()
-                    };
-                    (fee_rate, Fee::Known(MsatString(Msat::from(cost.fee))))
-                }
+            let fee_msat = match signed.version.cost {
+                None => Fee::Unknown,
+                Some(cost) => Fee::Known(MsatString(Msat::from(cost.fee))),
             };
             let (state, confirmations) = match signed.state {
                 SignedState::Confirmed { confirmations } => {
@@ -318,7 +305,6 @@ fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
                 SignedState::Conflicted => (OnchainPaymentState::Conflicted, 0),
             };
             (
-                fee_rate,
                 state,
                 Some(signed.version.txid.to_string()),
                 fee_msat,
@@ -870,6 +856,7 @@ mod tests {
                 amount: Sat(50_000),
                 estimate: FeeRate::from_sat_per_kwu(501),
                 fee: Sat(321),
+                over_limit: false,
                 rate: ResolvedRate::Named(SatPerKvb::new(5_000).unwrap()),
                 source,
             }))
@@ -1011,6 +998,7 @@ mod tests {
         use tender_core::fee_rate::FeePriority as Priority;
 
         let quote = |priority, outcome| OnchainTierQuote {
+            below_estimate: false,
             priority,
             rate: SatPerKvb::new(20_000).unwrap(),
             over_limit: true,

@@ -30,7 +30,7 @@ use lightning_invoice::{
 
 use crate::amount::Sat;
 use crate::error::ErrorKind;
-use crate::lnurl::{LnurlTarget, LnurlTargetError, UrlError};
+use crate::lnurl::{LnurlTarget, LnurlTargetError, UrlError, parse_lnurl_target};
 use crate::network::Network;
 
 impl From<Network> for bitcoin::Network {
@@ -464,6 +464,29 @@ impl HrnResolver for Refuse {
     }
 }
 
+/// Projects a parsed [`Destination`] to its [`Payable`] BOLT11 invoice, refusing other
+/// destinations with the same [`ScanError`] variants as [`scan`]. `input` should be trimmed.
+///
+/// # Errors
+///
+/// `dest` is an LNURL target or an on-chain payee rather than a BOLT11 invoice.
+pub fn payable_from_destination(input: &str, dest: Destination) -> Result<Payable, ScanError> {
+    let unsupported = |method| {
+        Err(ScanError::UnsupportedMethod {
+            input: input.to_string(),
+            method,
+        })
+    };
+    match dest {
+        Destination::Bolt11(payable) => Ok(payable),
+        Destination::Lnurl(LnurlTarget::Address(_)) => unsupported(Method::HumanReadableName),
+        Destination::Lnurl(LnurlTarget::Url(_)) => unsupported(Method::Lnurl),
+        Destination::OnChain(_) => Err(ScanError::OnChainOnly {
+            input: input.to_string(),
+        }),
+    }
+}
+
 /// The BOLT11 invoice that `text`, as a payer scanned or pasted it, pays: bare, behind
 /// `lightning:`, or in a BIP 321 `bitcoin:` URI's `lightning=`, surrounding whitespace trimmed.
 /// Every method in the text is validated, and every BOLT11 in it must be of `network` and
@@ -477,20 +500,7 @@ impl HrnResolver for Refuse {
 /// wallet does not implement.
 pub fn scan(text: &str, network: Network, now: Duration) -> Result<Payable, ScanError> {
     let input = text.trim();
-    let unsupported = |method| {
-        Err(ScanError::UnsupportedMethod {
-            input: input.to_string(),
-            method,
-        })
-    };
-    match destination(input, network, now)? {
-        Destination::Bolt11(payable) => Ok(payable),
-        Destination::Lnurl(LnurlTarget::Address(_)) => unsupported(Method::HumanReadableName),
-        Destination::Lnurl(LnurlTarget::Url(_)) => unsupported(Method::Lnurl),
-        Destination::OnChain(_) => Err(ScanError::OnChainOnly {
-            input: input.to_string(),
-        }),
-    }
+    payable_from_destination(input, destination(input, network, now)?)
 }
 
 /// What `text`, as a payer scanned or pasted it, pays: the BOLT11 invoice [`scan`] finds in it,
@@ -509,7 +519,7 @@ pub fn destination(text: &str, network: Network, now: Duration) -> Result<Destin
             cause: Malformed::Lnurl(why),
         })
     };
-    match input.parse::<LnurlTarget>() {
+    match parse_lnurl_target(input, network) {
         Err(LnurlTargetError::Bip353Unsupported) => Err(ScanError::UnsupportedMethod {
             input: input.to_string(),
             method: Method::Bip353,
@@ -520,10 +530,7 @@ pub fn destination(text: &str, network: Network, now: Duration) -> Result<Destin
         Err(
             LnurlTargetError::Domain(_) | LnurlTargetError::NotATarget | LnurlTargetError::Username,
         ) => instructed(input, network, now),
-        Ok(target) => match target.request_url(network) {
-            Ok(_) => Ok(Destination::Lnurl(target)),
-            Err(error) => malformed(refused_url(error)),
-        },
+        Ok(target) => Ok(Destination::Lnurl(target)),
     }
 }
 
@@ -1833,6 +1840,46 @@ mod tests {
             }
             .kind(),
             ErrorKind::Rule
+        );
+    }
+
+    #[test]
+    fn payable_from_destination_matches_scan_for_every_destination_variant() {
+        let invoice = Invoice::regtest().signed();
+        let bolt11_text = invoice.to_string();
+        let bolt11 = destination(&bolt11_text, Network::Regtest, NOW).unwrap();
+        assert_eq!(
+            payable_from_destination(&bolt11_text, bolt11)
+                .unwrap()
+                .invoice(),
+            &invoice
+        );
+
+        let addr_text = "alice@example.com";
+        let addr = destination(addr_text, Network::Regtest, NOW).unwrap();
+        assert_eq!(
+            payable_from_destination(addr_text, addr),
+            Err(ScanError::UnsupportedMethod {
+                input: addr_text.to_string(),
+                method: Method::HumanReadableName,
+            })
+        );
+
+        let lnurl = destination(LNURL, Network::Regtest, NOW).unwrap();
+        assert_eq!(
+            payable_from_destination(LNURL, lnurl),
+            Err(ScanError::UnsupportedMethod {
+                input: LNURL.to_string(),
+                method: Method::Lnurl,
+            })
+        );
+
+        let onchain = destination(ADDRESS, Network::Regtest, NOW).unwrap();
+        assert_eq!(
+            payable_from_destination(ADDRESS, onchain),
+            Err(ScanError::OnChainOnly {
+                input: ADDRESS.to_string(),
+            })
         );
     }
 

@@ -164,6 +164,11 @@ impl SatPerKvb {
     pub const fn get(self) -> u64 {
         self.0
     }
+
+    /// Whether this rate is below 1 sat/vB (`1_000` sat/kvB).
+    pub const fn is_sub_one(self) -> bool {
+        self.0 < Self::SAT_PER_KVB_PER_SAT_PER_VB
+    }
 }
 
 /// Exact sat/vB, with no trailing zeros.
@@ -883,5 +888,15 @@ mod tests {
                 limit,
             }
         );
+    }
+
+    #[test]
+    fn is_sub_one_splits_below_and_at_one_sat_per_vb() {
+        for rate in [100, 101, 500, 999] {
+            assert!(kvb(rate).is_sub_one(), "{rate}");
+        }
+        for rate in [1_000, 1_001, 15_000, u64::MAX] {
+            assert!(!kvb(rate).is_sub_one(), "{rate}");
+        }
     }
 }

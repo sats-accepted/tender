@@ -38,7 +38,9 @@ use tender_core::fee_rate::{FeePriority, SatPerKvb, SatPerVb};
 use tender_core::invoice::Paid;
 use tender_core::lnurl::LnurlTarget;
 use tender_core::network::Network;
-use tender_core::onchain_send::{FeeSelection, NamedRate};
+use tender_core::onchain_send::{
+    BumpCheck, FeeSelection, NamedRate, bump_baseline_txid, check_confirming_bump,
+};
 use tender_core::report::causes;
 use tender_core::scan::{Destination, Found, ScanError, destination as scan_destination};
 use tender_web::admit::Port;
@@ -1231,20 +1233,15 @@ fn described_onchain_sent(sent: &SentOnchain) -> String {
     )
 }
 
-/// Under 1 sat/vB, below the floor of nodes older than Bitcoin Core's 0.1 sat/vB default.
-fn under_one_sat_per_vb(fee_rate: SatPerKvb) -> bool {
-    fee_rate.get() < SatPerKvb::SAT_PER_KVB_PER_SAT_PER_VB
-}
-
 fn confirming_hint(sent: &SentOnchain) -> Option<&'static str> {
-    (sent.confirmations.is_none() && under_one_sat_per_vb(sent.fee_rate)).then_some(
+    (sent.confirmations.is_none() && sent.fee_rate.is_sub_one()).then_some(
         "Sub-1 sat/vB sends may not relay on all nodes. If this does not confirm, bump the fee \
          above 1 sat/vB.",
     )
 }
 
 fn aborted_hint(failure: &Failure, fee_rate: SatPerKvb) -> Option<&'static str> {
-    (failure.aborted_by_counterparty() && under_one_sat_per_vb(fee_rate)).then_some(
+    (failure.aborted_by_counterparty() && fee_rate.is_sub_one()).then_some(
         "The LSP aborted this splice. If it does not accept sub-1 sat/vB rates, retry at 1 \
          sat/vB or higher.",
     )
@@ -1378,7 +1375,11 @@ fn non_confirming_outcome(payment: OnchainPayment) -> Option<BumpOutcome> {
     }
 }
 
-fn bump_immediate_outcome(after: OnchainPayment, prior_txid: Option<&str>) -> BumpDecision {
+fn bump_immediate_outcome(
+    after: OnchainPayment,
+    has_splice_bump: bool,
+    prior_txid: Option<&str>,
+) -> BumpDecision {
     let fee_rate = after.fee_rate;
     let estimate = after.estimate;
     match after.state {
@@ -1394,7 +1395,10 @@ fn bump_immediate_outcome(after: OnchainPayment, prior_txid: Option<&str>) -> Bu
             confirmations: Some(confirmations),
         })),
         OnchainPaymentState::Confirming { txid, fee } => {
-            if prior_txid.is_some_and(|prior| prior != txid) {
+            let baseline = bump_baseline_txid(Some(txid.as_str()), has_splice_bump, prior_txid);
+            if baseline
+                .is_some_and(|base| check_confirming_bump(base, txid.as_str()) == BumpCheck::Bumped)
+            {
                 BumpDecision::Done(BumpOutcome::Bumped(SentOnchain {
                     txid,
                     fee,
@@ -1418,7 +1422,9 @@ fn bump_settled_outcome(current: OnchainPayment, old_txid: &str) -> Option<BumpO
     let fee_rate = current.fee_rate;
     let estimate = current.estimate;
     match current.state {
-        OnchainPaymentState::Confirming { txid, fee } if txid != old_txid => {
+        OnchainPaymentState::Confirming { txid, fee }
+            if check_confirming_bump(old_txid, txid.as_str()) == BumpCheck::Bumped =>
+        {
             Some(BumpOutcome::Bumped(SentOnchain {
                 txid,
                 fee,
@@ -1567,7 +1573,8 @@ where
             .into());
         }
     };
-    match bump_immediate_outcome(current, prior_txid) {
+    // `current` is an ordinary GET read, not a bump handover response.
+    match bump_immediate_outcome(current, false, prior_txid) {
         BumpDecision::Done(outcome) => Ok(outcome),
         BumpDecision::Wait { old_txid } => Err(CliError::BumpOutcomeUnknown {
             path,
@@ -1646,7 +1653,7 @@ async fn bump_onchain(
         Err(error) => return Err(error.into()),
     };
     let expected = after.bump_id.clone();
-    match bump_immediate_outcome(after, prior_txid.as_deref()) {
+    match bump_immediate_outcome(after, expected.is_some(), prior_txid.as_deref()) {
         BumpDecision::Done(outcome) => Ok(outcome),
         BumpDecision::Wait { old_txid } => {
             eprintln!("waiting for the fee bump of {path} to sign; Ctrl-C stops waiting");
@@ -3785,29 +3792,35 @@ mod tests {
             )
         };
         assert!(matches!(
-            bump_immediate_outcome(confirming(&new, 10), Some(&old)),
+            bump_immediate_outcome(confirming(&new, 10), false, Some(&old)),
             BumpDecision::Done(BumpOutcome::Bumped(sent)) if sent.txid == new
         ));
         assert_eq!(
-            bump_immediate_outcome(confirming(&old, 10), None),
+            bump_immediate_outcome(confirming(&new, 10), true, Some(&old)),
+            BumpDecision::Wait {
+                old_txid: new.clone()
+            }
+        );
+        assert_eq!(
+            bump_immediate_outcome(confirming(&old, 10), false, None),
             BumpDecision::Wait {
                 old_txid: old.clone()
             }
         );
         assert_eq!(
-            bump_immediate_outcome(confirming(&old, 10), Some(&old)),
+            bump_immediate_outcome(confirming(&old, 10), false, Some(&old)),
             BumpDecision::Wait {
                 old_txid: old.clone()
             }
         );
         assert_eq!(
-            bump_immediate_outcome(confirming(&old, 4), Some(&old)),
+            bump_immediate_outcome(confirming(&old, 4), false, Some(&old)),
             BumpDecision::Wait {
                 old_txid: old.clone()
             }
         );
         assert_eq!(
-            bump_immediate_outcome(confirming(&old, 4), None),
+            bump_immediate_outcome(confirming(&old, 4), false, None),
             BumpDecision::Wait {
                 old_txid: old.clone()
             }
@@ -3822,6 +3835,7 @@ mod tests {
                         confirmations: NonZeroU32::new(1).unwrap(),
                     }
                 ),
+                false,
                 Some(&old),
             ),
             BumpDecision::Done(BumpOutcome::Confirmed(sent)) if sent.txid == old
@@ -3835,6 +3849,7 @@ mod tests {
                         fee: None,
                     }
                 ),
+                false,
                 Some(&old),
             ),
             BumpDecision::Done(BumpOutcome::Conflicted { txid }) if txid == old
@@ -3852,6 +3867,7 @@ mod tests {
                         .unwrap(),
                     }
                 ),
+                false,
                 Some(&old),
             ),
             BumpDecision::Done(BumpOutcome::Failed(_))
@@ -4047,11 +4063,25 @@ mod tests {
                 },
             )
         };
+        let mut bumped_with_id = confirming(&new, 10);
+        let StreamEvent::OnchainPaymentBumpFailed { bump_id, .. } = parse_event(
+            "onchain_payment_bump_failed",
+            &json!({
+                "path": path,
+                "bump_id": "aa".repeat(16),
+                "failure": { "reason": "peer_disconnected" }
+            })
+            .to_string(),
+        )
+        .unwrap() else {
+            panic!("expected a bump failure");
+        };
+        bumped_with_id.bump_id = bump_id;
         let done = resolve_ambiguous_bump(
             path.clone(),
             Some(&old),
             connect(io::ErrorKind::ConnectionRefused),
-            || std::future::ready(Ok(confirming(&new, 10))),
+            || std::future::ready(Ok(bumped_with_id.clone())),
         )
         .await
         .unwrap();

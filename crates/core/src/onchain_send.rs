@@ -586,6 +586,54 @@ pub fn bump_channel<Target: Copy>(channels: &[BumpChannelView<Target>]) -> BumpC
     }
 }
 
+/// Estimated fee of a replacement transaction at `new_rate` scaled from `current_fee` at
+/// `current_rate`, rounded up and saturated at `u64::MAX`.
+pub fn estimated_replacement_fee(
+    current_fee: Sat,
+    current_rate: SatPerKvb,
+    new_rate: SatPerKvb,
+) -> Sat {
+    let num = u128::from(current_fee.0).saturating_mul(u128::from(new_rate.get()));
+    // `SatPerKvb::MIN` is 100, so the denominator is always non-zero.
+    let denom = u128::from(current_rate.get());
+    let est = num.div_ceil(denom);
+    Sat(u64::try_from(est).unwrap_or(u64::MAX))
+}
+
+/// Whether a confirming transaction has already been replaced relative to its baseline txid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BumpCheck {
+    Bumped,
+    Wait,
+}
+
+/// Compares `current_txid` against `baseline_txid` for a confirming on-chain send.
+pub fn check_confirming_bump<T: Eq + ?Sized>(baseline_txid: &T, current_txid: &T) -> BumpCheck {
+    if current_txid == baseline_txid {
+        BumpCheck::Wait
+    } else {
+        BumpCheck::Bumped
+    }
+}
+
+/// Chooses the confirming baseline txid for a bump response.
+///
+/// When `has_splice_bump` is `true` (a splice-out bump handover returned `bump_id: Some(_)`),
+/// the response's own confirming txid is the baseline so an earlier round signing before the
+/// bump was accepted cannot mask the new bump. Otherwise (no splice bump in progress, e.g. a
+/// synchronous direct bump), `prior_txid` is the baseline.
+pub fn bump_baseline_txid<'a, T: ?Sized>(
+    returned_txid: Option<&'a T>,
+    has_splice_bump: bool,
+    prior_txid: Option<&'a T>,
+) -> Option<&'a T> {
+    if has_splice_bump {
+        returned_txid
+    } else {
+        prior_txid
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bitcoin::address::NetworkUnchecked;
@@ -1322,5 +1370,73 @@ mod tests {
             bump_channel(&[view(7, BumpChannelState::Usable, false, true)]),
             BumpChannel::Usable(7)
         );
+    }
+
+    #[test]
+    fn estimated_replacement_fee_scales_rounds_up_and_saturates() {
+        assert_eq!(
+            estimated_replacement_fee(Sat(0), kvb(1_000), kvb(5_000)),
+            Sat(0)
+        );
+        assert_eq!(
+            estimated_replacement_fee(Sat(1_000), kvb(2_000), kvb(2_000)),
+            Sat(1_000)
+        );
+        assert_eq!(
+            estimated_replacement_fee(Sat(1_000), kvb(2_000), kvb(6_000)),
+            Sat(3_000)
+        );
+        assert_eq!(
+            estimated_replacement_fee(Sat(1_000), kvb(3_000), kvb(4_000)),
+            Sat(1_334)
+        );
+        assert_eq!(
+            estimated_replacement_fee(Sat(1), kvb(10_000), kvb(100)),
+            Sat(1)
+        );
+        assert_eq!(
+            estimated_replacement_fee(Sat(u64::MAX), kvb(100), kvb(u64::MAX)),
+            Sat(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn check_confirming_bump_compares_baseline_and_current() {
+        assert_eq!(check_confirming_bump("tx1", "tx1"), BumpCheck::Wait);
+        assert_eq!(check_confirming_bump("tx1", "tx2"), BumpCheck::Bumped);
+        assert_eq!(check_confirming_bump(&7_u8, &7_u8), BumpCheck::Wait);
+        assert_eq!(check_confirming_bump(&7_u8, &8_u8), BumpCheck::Bumped);
+    }
+
+    #[test]
+    fn bump_baseline_txid_prefers_returned_for_splice_bump_and_prior_otherwise() {
+        assert_eq!(bump_baseline_txid(Some("t1"), true, Some("t0")), Some("t1"));
+        assert_eq!(bump_baseline_txid(Some("t1"), true, None), Some("t1"));
+        assert_eq!(bump_baseline_txid::<str>(None, true, Some("t0")), None);
+        assert_eq!(
+            bump_baseline_txid(Some("t1"), false, Some("t0")),
+            Some("t0")
+        );
+        assert_eq!(bump_baseline_txid(Some("t1"), false, None), None);
+        assert_eq!(bump_baseline_txid(None, false, Some("t0")), Some("t0"));
+    }
+
+    proptest! {
+        #[test]
+        fn estimated_replacement_fee_is_ceiling_ratio_saturated_at_u64_max(
+            fee in prop_oneof![3 => 0..=10_000_000_u64, 1 => any::<u64>()],
+            current_rate in any_sat_per_kvb(),
+            new_rate in any_sat_per_kvb(),
+        ) {
+            let est = estimated_replacement_fee(Sat(fee), current_rate, new_rate).0;
+            let product = u128::from(fee) * u128::from(new_rate.get());
+            let denom = u128::from(current_rate.get());
+            if est < u64::MAX {
+                prop_assert!(u128::from(est) * denom >= product);
+                prop_assert!(est == 0 || u128::from(est - 1) * denom < product);
+            } else {
+                prop_assert!(product.div_ceil(denom) >= u128::from(u64::MAX));
+            }
+        }
     }
 }

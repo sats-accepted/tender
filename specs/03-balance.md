@@ -635,7 +635,7 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
 | `ls_` | Lightning send (`PaymentHash`) | `Wallet::send`, `PaymentSuccessful`, and `PaymentFailed` (each serialised around reading `Node::payment_record` and updating `ls_`; status, amount, and failure reason follow the record, never downgrading `Settled`) | `-(amount + fee)` when `Settled` with known fee. `0` when `Pending` or `Failed`. `Unknown` while `Settled` without fee until finalised, then `0` |
 | `od_` | On-chain deposit (`PaymentId`) | `OnchainWalletSynced` (`tx_type: None`, inbound; Phase 1 writes `od_` with `finalised: false` before BDK persists the sync changeset, and Phase 2 flips `finalised: true` after `EventCommit::release()`). The authoritative `txid` always comes from `Node::payment_record(payment_id)`, never from `OnchainSyncedTx.txid` (a replaced transaction can emit an older txid under the same `PaymentId`) | `+amount` when `Confirmed` or `Unconfirmed` and still in `list_unspent()`. `0` when evicted or `Conflicted` |
 | `os_` | On-chain send (`OnchainSendId`) | `onchain_sends` creation, signing, RBF bump, and settlement | `-(amount + fee) + returned_to_wallet` when `Confirmed`, or `Confirming` while `is_canonical`. `0` when evicted (`!is_canonical`), `Negotiating`, `Failed`, or `Conflicted`. `Unknown` while `Confirmed` without amount/fee until finalised, then `0` |
-| `si_` | Splice-in (`UserSpliceId`) | `SpliceNegotiated`, `SpliceDiscarded`, `SpliceNegotiationFailed`, `ChannelReady`, and `OnchainWalletSynced` (persisted before `tender / splice_ins` removes the record) | `-fee` when `Unconfirmed` or `Confirmed`. `0` when `Conflicted` or `Failed` |
+| `si_` | Splice-in (`UserSpliceId`) | `SpliceNegotiated`, `SpliceDiscarded`, `SpliceNegotiationFailed`, `ChannelReady`, and `OnchainWalletSynced` (committed atomically with `tender / splice_ins` removal in one batch) | `-fee` when `Unconfirmed` or `Confirmed`. `0` when `Conflicted` or `Failed` |
 | `ab_` | Anchor bump (`Txid`) | `OnchainWalletSynced` (`TransactionType::AnchorBump`; Phase 1 writes `ab_` with `finalised: false` before BDK persists the sync changeset, and Phase 2 flips `finalised: true` after `EventCommit::release()`) | `-fee` when `Confirmed`, or `Unconfirmed` and `is_canonical`. `0` when evicted or `Conflicted`. The fee is `None` if `sent_sats < received_sats` |
 | `cc_` | Channel close (`ChannelId`) | `ChannelClosed` plus confirmed `CooperativeClose`, `UnilateralClose`, `Claim`, and `Sweep` transactions tracked in `tender / activity_meta / close_txs_<channel_id_hex>` (Phase 1 writes `cc_` with `finalised: false` before `ChannelManager` and BDK commit, and Phase 2 flips `finalised: true` once committed) | `0` while `Closing`. Once `Settled`, `claimed - channel_balance` for cooperative closes that carry `channel_balance`, `-fee` when `channel_balance` is absent and fee is known, `Unknown` when both are absent until finalised, then `0` |
 | `un_` | Unattributed drift (`UnattributedId`) | Settled-snapshot reconciliation | `delta` (signed) |
@@ -742,7 +742,7 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
     or `Splicing` `PendingPart` is present,
   - no pending outbound HTLCs and no `Negotiating` on-chain send exist,
   - no `Unpriced` entry and no corrupt row or corrupt checkpoint metadata are
-    present, and `pending_delete` is empty.
+    present, and any legacy `pending_delete` map is empty.
 
   On the first settled snapshots with `opening_balance == None`, open on-chain
   sends, signed splice-ins, and unconfirmed inbound on-chain deposits (`od_`)
@@ -773,9 +773,11 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
   inbound receives continue. A corrupt existing activity row, corrupt close-tx
   metadata, or corrupt checkpoint metadata is passed over without overwriting
   bytes, sets `corrupt_rows_present = true` (suspending `un_` reconciliation),
-  and leaves payments running. Bounded two-phase pruning (`PRUNE_BATCH = 50`,
-  `Settings::max_activity_entries` default `10_000`, minimum `50`) and
-  `resume_pending_delete` run in Phase 2 strictly after
+  and leaves payments running. Bounded atomic pruning (`PRUNE_BATCH = 50`,
+  `Settings::max_activity_entries` default `10_000`, minimum `50`, removing
+  folded rows, companion `close_txs_<channel_id>` metadata, and updating
+  `checkpoint` in one `BatchKVStore::write_batch`) and legacy
+  `resume_pending_delete` recovery run in Phase 2 strictly after
   `EventCommit::release()` (and `resume_pending_delete` at startup before the
   legacy drain).
 

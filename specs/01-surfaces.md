@@ -1150,8 +1150,9 @@ detection.
 - Spec 04 specifies store selection, store features, `LogSink` and local
   locking (spec 05 covers remote VSS leasing, and spec 06 covers freshness).
   The daemon offers SQLite (default) or VSS; an embedder passes an owned
-  single-session `PaginatedKVStore` and an explicit `LogSink` through
-  `Wallet::start_with_store`.
+  single-session `PaginatedKVStore + BatchKVStore` (re-exported by
+  `tender-node` alongside `BatchKVStoreSync`, `BatchOp`, and `MAX_BATCH_OPS`)
+  and an explicit `LogSink` through `Wallet::start_with_store`.
 - Both starts take the host's fail-stop handler, armed from the build. The node
   calls it once, in the thread whose payment-store call or write of the
   wallet's lock records (spec 03, Failure modes) had an unknown outcome, before

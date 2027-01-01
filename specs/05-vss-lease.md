@@ -360,26 +360,38 @@ across two keyspaces and double the internal runtimes and connections of
   `request.lease_epoch.is_some()`, the server returns
   `LEASE_EPOCH_MISMATCH_EXCEPTION`.
 - **Per-key sequence fencing and retry-before-CAS**:
-  - `VssStore` preserves synchronous call order per target key across both
-    `PutObject` and `lazy: true` `DeleteObject` (matching spec 04, Contract
-    for a host's own `KVStore` #4). It stamps every item with a strictly
-    increasing `key_seq`, reused identically across retries of that call and
-    never reused for different content.
+  - `VssStore` preserves synchronous call order per target key across
+    `PutObject`, `BatchKVStore::write_batch`, and `lazy: true` `DeleteObject`
+    (matching spec 04, Contract for a host's own `KVStore` #4 and #9). It
+    stamps every item with a strictly increasing `key_seq`, reused identically
+    across retries of that call and never reused for different content.
+    Single-op batches (`ops.len() == 1`) delegate directly to the existing
+    non-lazy single-key `write` or `remove` path; multi-op batches acquire
+    per-key locks in canonical sorted `locking_key` order (after
+    `money_state_lock` whenever any op targets money state) under one
+    synchronously assigned `batch_version` and reject reserved internal keys
+    (`vss_freshness_manifest`, `vss_schema_version`), duplicates, and batches
+    over `MAX_BATCH_OPS` (`999`) with `ErrorKind::InvalidInput`.
   - Unrelated non-money writes (`PutObject` with `global_version = None`,
-    spec 06) and standalone non-lazy `DeleteObject`s of non-money keys run
-    **concurrently** across unrelated keys, under per-key locks and with their
-    synchronously assigned per-key sequence (`next_version`).
+    spec 06), pure non-money `write_batch` calls, and standalone non-lazy
+    `DeleteObject`s of non-money keys run **concurrently** across unrelated
+    keys, under per-key locks and with their synchronously assigned per-key
+    sequence (`next_version`). For an absent non-money `Remove` inside a
+    multi-op batch, `VssStore` fences it with a standalone `DeleteObject`
+    tombstone and advances that key's watermark immediately on `Ok(())` so an
+    older queued write cannot conflict if a later op fails.
   - `lazy: true` removals run one at a time, on a client of their own and so
     on a connection of their own, so that a batch of them holds up no write to
     another key. Each removal waits its turn before it takes its key's lock.
     It keeps the sequence assigned when it was requested, so a later write to
     the key wins and the removal does nothing. A removal is tried briefly,
     then given up and logged (External evidence).
-  - Only money-state `PutObject`s, including money-state non-lazy removes,
-    serialise through the money-state freshness lock. This makes the `key_seq`
-    of `vss_freshness_manifest` and the conditional per-key `version`s advance
-    in strict commit order, while synchronous call order per target key is
-    still honoured (spec 06).
+  - Only money-state `PutObject`s (including money-state non-lazy removes and
+    any `write_batch` containing a money-state op) serialise through the
+    money-state freshness lock. This makes the `key_seq` of
+    `vss_freshness_manifest` and the conditional per-key `version`s advance in
+    strict commit order, while synchronous call order per target key is still
+    honoured (spec 06).
 - Inside the server transaction, items lock `vss_key_fences` in sorted key
   order (`INSERT ... ON CONFLICT DO NOTHING` plus `SELECT ... FOR UPDATE`)
   **before** the server checks conditional per-key `version`s (and
@@ -602,7 +614,7 @@ Hard constraints:
   facts about the package in the store, where a failed write is only logged
   (`crates/ldk-engine/src/wallet/mod.rs:574-585`), and it holds a package back
   only when the package carries a channel open whose record cannot be written
-  (`crates/ldk-engine/src/wallet/owned_locks.rs:784-811`). Inference: a
+  (`crates/ldk-engine/src/wallet/owned_locks.rs:823-867`). Inference: a
   commitment broadcast needs no successful store write.
 - **Upstream `VssStore` writes, schema fallback and setup errors** (upstream
   `09dc294`, the fork's base, checked 2026-12-31; `src/io/vss_store.rs`):
@@ -630,7 +642,8 @@ Hard constraints:
   an unrecoverable persistence failure may panic LDK.
 - **`vss_seed_bytes` derivation and `NodeEntropy` visibility**
   (`crates/ldk-engine`, checked 2027-01-01): `build_with_header_provider`
-  (`crates/ldk-engine/src/io/vss_store.rs:1977-2008`) derives `vss_seed_bytes`
+  (`crates/ldk-engine/src/io/vss_store.rs:2235-2248`, via
+  `derive_vss_seed_and_crypto` at `:2092-2115`) derives `vss_seed_bytes`
   via `Xpriv::new_master(network, node_entropy.to_seed_bytes())` at `m/877'`.
   `NodeEntropy::to_seed_bytes` is `pub(crate)`
   (`crates/ldk-engine/src/entropy.rs:55`), so an embedder cannot read the seed

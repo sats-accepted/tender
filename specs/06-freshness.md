@@ -157,9 +157,12 @@ the `VssStoreBuildError` named below.
     lookups. For any other key mutated later with no cached version, `VssStore`
     queries `ListKeyVersions(key_prefix = obfuscated_key, page_size = 1)` once
     (zero value bytes; `0` if absent, else `v`) instead of scanning the store
-    at startup;
+    at startup; multi-op `write_batch` calls pre-resolve uncached keys under
+    their individual per-key locks before acquiring `money_state_lock`;
   - every `PutObjectRequest` sends `global_version: None` and conditional
     per-key `KeyValue.version` (`0` for create, `v` for update/delete),
+    preserving caller `ops` order in `transaction_items` (with
+    `vss_freshness_manifest` appended last when money state changes) and
     omitting already-absent keys from `delete_items` because VSS conditional
     `delete_items` returns `CONFLICT_EXCEPTION` on missing keys (External
     evidence). Every `DeleteObjectRequest` sends conditional per-key `version`;
@@ -167,7 +170,8 @@ the `VssStoreBuildError` named below.
     (`v + 1`). After any successful delete (`DeleteObjectRequest` or
     `PutObjectRequest.delete_items`), `VssStore` invalidates the cached per-key
     version to **absent** (never incrementing), so the next create sends
-    `version = 0`;
+    `version = 0`; omitted absent removals in a batch are evicted from the
+    version cache so negative entries never accumulate;
   - every write seals the written per-key version (`expected_version + 1 >= 1`)
     into `StorableBuilder::build` (`PlaintextBlob.version`, authenticated under
     `data_encryption_key` and `V1` AAD). Every read checks
@@ -305,29 +309,36 @@ the `VssStoreBuildError` named below.
   (`1`), `handoff_state: u8` (`Active` or `HandedOff`), and `FreshnessMark {
   lease_epoch: u64, freshness_seq: u64, lineage_hash: [u8; 32] }`.
 - **Write order and serialisation**: `VssStore` preserves synchronous call
-  order per target key across both `PutObjectRequest` and `DeleteObjectRequest`
-  (including `lazy: true`, spec 04, Contract #4; spec 05).
+  order per target key across `PutObjectRequest`, `BatchKVStore::write_batch`,
+  and `DeleteObjectRequest` (including `lazy: true`, spec 04, Contract #4 and
+  #9; spec 05).
   - Unrelated non-money `PutObjectRequest`s (`network_graph`, `scorer`,
-    `bdk_wallet`, `payments`, `peers`, etc.) and standalone non-lazy
-    non-money `DeleteObjectRequest`s (including the one-shot startup removal of
-    a legacy `events` key) run **concurrently** across unrelated keys
-    under per-key locks, conditional per-key `KeyValue.version`, and
+    `bdk_wallet`, `payments`, `peers`, etc.), pure non-money `write_batch`
+    calls, and standalone non-lazy non-money `DeleteObjectRequest`s (including
+    the one-shot startup removal of a legacy `events` key) run **concurrently**
+    across unrelated keys under per-key locks (acquired in canonical sorted
+    order for batches), conditional per-key `KeyValue.version`, and
     `vss_key_fences`. They never block behind a global `PutObject` lock or
-    `RenewLease`.
+    `RenewLease`, never arm the money-state freeze gate, and cancel on store
+    drop before lease takeover.
   - `lazy: true` removals, money-state cleanups among them, run one at a time
     on a client of their own (spec 05).
-  - Only money-state writes and money-state non-lazy removes serialise under
-    the **money-state freshness lock**, so `vss_freshness_manifest`'s
-    `key_seq`, `freshness_seq`, and conditional per-key `version`s advance in
-    strict commit order while preserving synchronous per-key call order. On
-    money-state writes or money-state non-lazy removes, `VssStore` commits
-    `[target, vss_freshness_manifest]` (or `transaction_items:
-    [vss_freshness_manifest], delete_items: [target]` if `target` exists) with
-    `global_version: None` on `VssStore`'s runtime. **Only after VSS
-    acknowledges success** does `VssStore` update its cached per-key versions
-    and spawn `cell.write(id, Active(FreshnessMark(E, new_seq, new_lineage)))`
-    outside store-drop cancellation, **before returning `Ok(())` to LDK or the
-    caller**.
+  - Only money-state writes, money-state non-lazy removes, and `write_batch`
+    calls containing a money-state op serialise under the **money-state
+    freshness lock**, so `vss_freshness_manifest`'s `key_seq`,
+    `freshness_seq`, and conditional per-key `version`s advance in strict
+    commit order while preserving synchronous per-key call order. On
+    money-state writes, removes, or batches that change the manifest (including
+    `tender/*` unlisted keys), `VssStore` commits all surviving
+    `transaction_items` (in caller order) plus ONE trailing
+    `vss_freshness_manifest` item alongside any existing-key `delete_items` in
+    one `PutObjectRequest` with `global_version: None` on `VssStore`'s runtime
+    (returning early without sending an empty request or advancing
+    `FreshnessCell` if every op was superseded or an omitted absent remove).
+    **Only after VSS acknowledges success** does `VssStore` update its cached
+    per-key versions and spawn ONE `cell.write(id, Active(FreshnessMark(E,
+    new_seq, new_lineage)))` outside store-drop cancellation, **before
+    returning `Ok(())` to LDK or the caller**.
   - **In-process monotonic cell guard**: `VssStore` serialises cell writes
     in-process per `StoreIdentity` and reads the cell inside that critical
     section before writing. On normal writes, it refuses with

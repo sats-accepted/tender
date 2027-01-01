@@ -72,11 +72,13 @@ Rejected:
 - **The system's SQLite.** Host SQLite sits outside `Cargo.lock` and
   supply-chain audit. `storage-sqlite` bundles SQLite via LDK Node's
   `storage-sqlite-bundled` (External evidence).
-- **Requiring multi-key transactions in the `KVStore` contract.** Neither
-  `KVStore` nor `FilesystemStoreV2` exposes multi-key transactions (External
-  evidence). Single-key `KVStore` is the portable baseline, and every crash-safe
-  transition (including `open_invoices` beside `invoices`) holds without backend
-  batching.
+- **A silent non-atomic fallback on `BatchKVStore`.** Both shipping backends
+  in `crates/ldk-engine` execute atomic multi-key batches natively
+  (`BEGIN IMMEDIATE` in `SqliteStore`, a single `PutObjectRequest` in
+  `VssStore`). Requiring `BatchKVStore` with no default sequential
+  implementation closes torn-write windows between related keys and cuts VSS
+  round-trips and `FreshnessCell` writes without allowing a host's custom
+  store to inherit silent non-atomicity.
 - **Scanning every historical invoice on start, or every LDK payment on an
   invoice read.** Reading all `invoices` on start, or scanning all pages of
   `Node::list_payments` on `GET /invoices/{payment_hash}`, costs O(total
@@ -114,8 +116,11 @@ Rejected:
   forward LDK Node's store features: `storage-sqlite` (default, bundled via
   `storage-sqlite-bundled`) and `storage-vss`.
 - `Wallet::start_with_store` takes two arguments:
-  - an owned, move-only `S: PaginatedKVStore + Send + Sync + 'static`. It is one
-    exclusive session, never a cloned `Arc` shared across starts.
+  - an owned, move-only `S: PaginatedKVStore + BatchKVStore + Send + Sync +
+    'static`. It is one exclusive session, never a cloned `Arc` shared across
+    starts. `tender-node` publicly re-exports `BatchKVStore`,
+    `BatchKVStoreSync`, `BatchOp`, and `MAX_BATCH_OPS` alongside
+    `PaginatedKVStore`.
   - an explicit `LogSink` (`Facade`, `Custom(Arc<dyn LogWriter>)`, or `File {
     path, max_level }`).
 
@@ -294,18 +299,32 @@ Rejected:
 
 ### Atomicity, startup repair and crash recovery
 
-- Every mutation to `sends`, `splice_ins`, `onchain_payments`, or an invoice's
-  failure reason is a single atomic `KVStore::write` or `KVStore::remove`.
-  Persistence before LDK calls, per-`id` serialisation, and direct-send and
-  splice-out state transitions follow spec 03, Records and restarts.
-- **Creating an invoice.** Write `open_invoices/<h>` first, then `invoices/<h>`.
-  Return the invoice only after the `invoices/<h>` write succeeds. A crash
-  between them leaves an orphan `open_invoices/<h>`, which startup repair
-  removes on an authoritative `NotFound` from `invoices/<h>`. A crash after both
-  leaves an unseen open invoice that expires normally.
+- Single-key mutations to `sends` or standalone records use `KVStore::write`
+  or `KVStore::remove`; multi-key transitions across `invoices` /
+  `open_invoices`, `onchain_payments` / `activity`, `splice_ins` / `activity`,
+  `activity` / `activity_meta`, BDK wallet changesets, owned outpoint locks,
+  payment reservations and tombstones, and splice watch updates commit
+  atomically through `BatchKVStore::write_batch` (bounded by
+  `MAX_BATCH_OPS = 999` per call). Persistence before LDK calls, per-`id`
+  serialisation, and direct-send and splice-out state transitions follow spec
+  03, Records and restarts.
+  - On an ambiguous batch failure (transport/timeout error, `FreshnessCell`
+    write failure after remote commit, or caller future cancellation after
+    commit), callers invalidate affected in-memory caches, never broadcast an
+    unacknowledged prepared transaction from the failed attempt, and hold
+    retryable transition intents (`BroadcastPrepared`, `Confirmed`, `Failed`) in
+    a separate marker released only once a retry reads durable state confirming
+    the transition landed.
+- **Creating an invoice.** Write `open_invoices/<h>` (when the invoice has a
+  deadline) and `invoices/<h>` in one atomic `write_batch`, returning the
+  invoice only after the batch succeeds. Startup repair still removes any
+  legacy orphan `open_invoices/<h>` on an authoritative `NotFound` from
+  `invoices/<h>`. A crash after the batch commits leaves an unseen open invoice
+  that expires normally.
 - **Recording a received payment.** On `PaymentReceived`, update `invoices/<h>`
-  (clearing failure) first, then remove `open_invoices/<h>`. Startup repair
-  heals a crash between them via `Node::inbound_payment_by_hash`.
+  (clearing any recorded failure) and remove `open_invoices/<h>` in one atomic
+  `write_batch`. Startup repair still heals any legacy mismatch via
+  `Node::inbound_payment_by_hash`.
 - **Expiring open invoices (three-phase batch).** For `due` invoices past their
   deadline:
   1. **Read-only evaluation.** For each `payment_hash` in `due`, read
@@ -329,23 +348,25 @@ Rejected:
      and report `Unhandled::Expiry` naming the failing invoice and unresolved
      `payment_hashes`. On a task join failure, report
      `Unhandled::ExpiryUnfinished` naming the full `due` slice.
-  2. **Index removal.** Remove `open_invoices/<h>` only for `Claimed`, `Missing`
-     and `Expired`. On a removal error in the middle of the batch, stop the
-     batch immediately, emit zero `InvoiceExpired`, and report
-     `Unhandled::Expiry` naming the failing invoice and unresolved
-     `payment_hashes`.
-  3. **Event emission.** Once all Phase 2 removals succeed, emit
+  2. **Index removal.** Deduplicate the `Claimed`, `Missing` and `Expired`
+     hashes and remove their `open_invoices/<h>` keys in atomic `write_batch`
+     chunks of at most `MAX_BATCH_OPS` keys. On a chunk failure, stop
+     immediately, emit zero `InvoiceExpired`, and report `Unhandled::Expiry`
+     naming the first hash of the failing chunk and all remaining unremoved
+     `payment_hashes` from the failing and subsequent chunks.
+  3. **Event emission.** Once all Phase 2 removal chunks succeed, emit
      `InvoiceExpired` for each `Expired` item and re-add `Open(deadline)` items
      to memory.
 
-  After an expiry error (or a crash in the middle of Phase 2):
+  After an expiry error (or a crash between chunks in Phase 2):
   - on a transient error, Phase 2 restores every due deadline to memory and
     retries with backoff while keeping `/events` open;
   - on a permanent error, Phase 2 closes `/events` subscribers (`503`), drops
     only the failing invoice's deadline while restoring the remaining due
     deadlines, and stays alive for receives and broadcasts;
-  - `Claimed` and `Expired` items that were already removed still read `paid` or
-    `expired` from the permanent `invoices/<h>` and `inbound_payment_by_hash`;
+  - `Claimed` and `Expired` items from any earlier committed chunk still read
+    `paid` or `expired` from the permanent `invoices/<h>` and
+    `inbound_payment_by_hash`;
   - remaining entries re-evaluate on live retry or on the next startup repair
     (below);
   - live `/events` clients re-read state when the stream ends (spec 01, Invoices
@@ -367,9 +388,10 @@ Rejected:
     the referenced `tender / invoices/<h>` keys (it never scans all historical
     `invoices` or rebuilds a cache via `list_payments`), and queries
     `Node::inbound_payment_by_hash`:
-    - remove `open_invoices/<h>` (with no event raised, spec 01) only on an
-      authoritative `ErrorKind::NotFound` from `invoices/<h>`, on `Claimed`, or
-      on an authoritative `None` with `now > deadline`;
+    - remove `open_invoices/<h>` (deduplicated and batched in chunks of at most
+      `MAX_BATCH_OPS`, with no event raised, spec 01) only on an authoritative
+      `ErrorKind::NotFound` from `invoices/<h>`, on `Claimed`, or on an
+      authoritative `None` with `now > deadline`;
     - retain `open_invoices/<h>` untouched in these cases:
       - `invoices/<h>` fails to decode (repair passes over it so reads report
         `500`);
@@ -388,9 +410,11 @@ Rejected:
      BDK changeset persistence, `ChannelManager` persistence, or tracker
      cleanup). Tender persists its own durable updates idempotently (writing
      newly settled `lr_<claim_id>`, `od_<payment_id>`, `ab_<txid>`, and
-     `cc_<channel_id>` rows with `finalised: false`, fencing on-chain send
-     failure reports and capturing deferred direct-broadcast intents before
-     fallible activity writes) and returns a consuming `EventCommit`.
+     `cc_<channel_id>` rows with `finalised: false`, co-writing
+     `onchain_payments` / `splice_ins` with their activity rows in one atomic
+     `write_batch`, fencing on-chain send failure reports, and capturing
+     deferred direct-broadcast intents only after the batch commits) and returns
+     a consuming `EventCommit`.
   2. **Engine commit and `EventCommit::release()`.** The engine producer
      commits its durable state (for `EventHandler`, after draining the current
      `ChannelManager` event batch; for `Wallet`, after `KVStoreWalletPersister`
@@ -402,38 +426,37 @@ Rejected:
      finalisation of crash-left committed rows), removing paid invoice
      deadlines, broadcasting SSE events, executing deferred direct broadcasts,
      settling open on-chain sends, driving splice-ins, expiring due invoices,
-     and running two-phase activity checkpointing and reconciliation.
-- **Two-phase activity checkpointing.** Pruning of `tender / activity` runs in
-  Phase 2 strictly after `EventCommit::release()`. It is serialised with
-  upserts and reconciliation under one writer lock, and it never folds
-  unfinalised entries (`Pending` or pre-commit `lr_`, `od_`, `ab_`, and `cc_`
-  rows) or refuses writes.
-  1. **Phase 1.** Write `tender / activity_meta / checkpoint` with the updated
-     `checkpoint_balance`, `checkpoint_count`, and a non-empty `pending_delete`
-     that maps each folded key to its signed delta. Immediately after Phase 1
-     succeeds, subtract the batch's delta from the in-memory `settled_sum` and
-     remove those keys from the in-memory index, so a failed Phase 2 delete
-     never double-counts in memory.
-  2. **Phase 2.** Delete each key in `pending_delete` non-lazily from `tender /
-     activity`, then write `checkpoint` with an empty `pending_delete`.
-
-  If a crash or I/O failure interrupts Phase 2, the next startup or checkpoint
-  step deletes any remaining keys in `pending_delete` and clears
-  `pending_delete` without re-adding `checkpoint_balance`.
-
-  A live upsert can reuse a key still listed in `pending_delete` (for example, a
-  retried `ls_` send or a late sweep updating a `cc_` close):
-  - If the old row is still present on disk, the upsert reverses that key's
-    folded delta and count in `checkpoint` and persists the updated `checkpoint`
-    before it writes the reused row.
-  - If Phase 2 already deleted the old row on disk, the upsert removes the key
-    from `pending_delete` without reversing `checkpoint_balance` or
-    `checkpoint_count`, and persists the updated `checkpoint` before it writes
-    the new row.
-
-  In either case it then inserts the new row's full delta into the in-memory
-  index. Any error or cancellation while writing `checkpoint` invalidates the
-  cached `checkpoint` and resets the in-memory index to rescan from the store.
+     and running atomic activity checkpointing and reconciliation.
+- **Atomic activity checkpointing and legacy `pending_delete` recovery.**
+  Pruning of `tender / activity` runs in Phase 2 strictly after
+  `EventCommit::release()`. It is serialised with upserts and reconciliation
+  under one writer lock, and it never folds unfinalised entries (`Pending` or
+  pre-commit `lr_`, `od_`, `ab_`, and `cc_` rows) or refuses writes.
+  - Because `2 * PRUNE_BATCH < MAX_BATCH_OPS` (checked at compile time), every
+    new prune removes up to `PRUNE_BATCH` (`50`) folded rows from `tender /
+    activity`, removes any companion `tender / activity_meta /
+    close_txs_<channel_id>` keys for folded `cc_` rows, and writes `tender /
+    activity_meta / checkpoint` with the updated `checkpoint_balance`,
+    `checkpoint_count`, and empty `pending_delete` in one atomic `write_batch`.
+    The in-memory index applies the prune only after `write_batch` returns
+    `Ok(())`.
+  - Stores upgraded from older builds may hold a non-empty `pending_delete` in
+    `checkpoint`. Startup and checkpoint steps resume legacy `pending_delete`
+    recovery by chunking removals (keeping each `cc_<channel_id>` and its
+    companion `close_txs_<channel_id>` delete in the same chunk, capping
+    non-final chunks at `MAX_BATCH_OPS`, and writing the cleared `checkpoint` in
+    the final chunk) without re-adding `checkpoint_balance`.
+  - If a live upsert reuses a key still listed in a legacy `pending_delete` (for
+    example, a retried `ls_` send or a late sweep updating a `cc_` close), the
+    upsert folds the `checkpoint` update (reversing the key's folded delta and
+    count if the old row is still on disk, or only removing the key from
+    `pending_delete` if the old row was already deleted) into the same atomic
+    `write_batch` as the reused row (and any updated `close_txs_<channel_id>`).
+  - Any error or cancellation across a batch that touches `checkpoint`
+    invalidates the cached `checkpoint` and resets the in-memory index to rescan
+    from the store (`SuspendedScanPending` until the next `run_index_scan`
+    completes); a batch touching only an activity row invalidates the in-memory
+    index.
 - **Background activity index build.** Startup reads only `tender /
   activity_meta / checkpoint` and does not block on a scan of `tender /
   activity`. A background task pages `tender / activity` with at most 8
@@ -581,8 +604,8 @@ Rejected:
 
 ### Contract for a host's own `KVStore`
 
-A host that passes a custom `PaginatedKVStore` to `Wallet::start_with_store`
-must uphold:
+A host that passes a custom `PaginatedKVStore + BatchKVStore` to
+`Wallet::start_with_store` must uphold:
 
 1. **Exclusive writer session.** Each owned handle is one exclusive session
    (never cloned across two concurrent starts) that enforces at most one valid
@@ -624,6 +647,25 @@ must uphold:
    channel state older than the one last persisted. On stateless remote storage
    without a local `FreshnessCell`, this is a trust assumption on the server
    (spec 06; spec 00, What the defaults trust).
+9. **Atomic multi-key batches (`BatchKVStore::write_batch`).** Every call
+   applies all `BatchOp::Put` and `BatchOp::Remove` operations atomically in one
+   durable transaction (all commit or none commit), with no silent sequential
+   fallback:
+   - an empty `ops` slice returns `Ok(())` without mutating storage;
+   - `ops.len() > MAX_BATCH_OPS` (`999`) or duplicate `(primary, secondary,
+     key)` triples return `ErrorKind::InvalidInput`;
+   - namespace and key validity follow Contract #5;
+   - per-key synchronous call order is preserved across single-key and batch
+     calls (any op whose key already committed a strictly newer call is
+     superseded without overwriting newer state);
+   - `Put` items are applied in caller `ops` order so creation-order pagination
+     (Contract #6) preserves caller order;
+   - removing an absent key is a no-op and never rolls back sibling puts.
+
+   On VSS deployments, callers must stay within both `MAX_BATCH_OPS` (`999`,
+   leaving one slot for `vss_freshness_manifest` under `vss-server`'s
+   `1000`-item `PutObjectRequest` limit) and the server's `maxRequestBodySize`
+   HTTP limit (External evidence).
 
 ## Failure modes
 
@@ -654,7 +696,7 @@ must uphold:
 | An older build opens a store holding `open_invoices` rows of version `2` | It passes them over: no `invoice_expired` for those invoices, and each row stays until its invoice is paid or a newer build expires it | Unaffected; payments to them still claim |
 | An older build opens a store holding `splice_ins` records of version `2` | It passes them over: no `splice_in_confirmed` or `splice_in_failed` for them, `/balance` reads `uncounted`, and its on-chain sync finalises each `si_` entry by the one `txid` the entry names, which may be a candidate that lost. A record of version `1` written before the upgrade names only the last `txid` signed, so if an earlier candidate confirms, the splice-in fails as `conflicted` and its entry finalises so, although the splice succeeded | Unaffected; the splice pays the wallet's own channel whichever candidate confirms |
 | A build on an older schema (`1`, `2`, `3` or `4`) opens a store a newer build has started on | Start refused naming both schema versions, whether or not the store holds a send on chain; there is no way back to the older build | Unaffected; nothing moved |
-| Two-phase activity checkpoint interrupted after Phase 1 writes `pending_delete` | Next startup or checkpoint attempt deletes remaining `pending_delete` keys and clears `pending_delete` without re-adding `checkpoint_balance`; reusing a key before Phase 2 persists the unpended `checkpoint` before writing the row so resume preserves it | Unaffected; activity totals stay exact |
+| Legacy two-phase activity checkpoint interrupted after Phase 1 wrote `pending_delete` | Next startup or checkpoint attempt deletes remaining `pending_delete` keys in `MAX_BATCH_OPS` chunks and clears `pending_delete` without re-adding `checkpoint_balance`; reusing a key folds the `checkpoint` unpend into the same atomic batch as the row | Unaffected; activity totals stay exact |
 | Transient KV I/O failure during background activity index scan | Index remains unready and reconciliation/pruning stay suspended until a retry completes the scan; paginated activity reads continue serving directly from `tender / activity` | Unaffected |
 | Send failure record cannot be removed before retry | Retry answers `500` naming record and is not sent (spec 01) | Unaffected; nothing moved |
 
@@ -741,9 +783,9 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
 `amackillop/ldk-node` `6d3123f`, checked 2027-01-01).
 
 - **Builders, features, runtime and logger**: `Builder` exposes `build`
-  (`storage-sqlite`, `crates/ldk-engine/src/builder.rs:811`),
-  `build_with_vss_store*` (`storage-vss`, `:854`), and `build_with_store<S:
-  PaginatedKVStore + Send + Sync + 'static>` (`:996`); our LDK Node fork
+  (`storage-sqlite`, `crates/ldk-engine/src/builder.rs:827`),
+  `build_with_vss_store*` (`storage-vss`, `:870`), and `build_with_store<S:
+  PaginatedKVStore + BatchKVStore + Send + Sync + 'static>` (`:1035`); our LDK Node fork
   (`6d3123f`, checked 2027-01-01; previously checked at `cc477bc` on
   2026-12-18) also had `build_with_postgres_store` (`storage-postgres`) and
   `build_with_fs_store` (`storage-filesystem`, returning
@@ -753,35 +795,35 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   ["dep:sqlite-thin"]`, `storage-sqlite-bundled = ["storage-sqlite",
   "sqlite-thin/bundled"]`, `storage-vss = ["dep:vss-client", "dep:prost"]`.
   `sqlite_store` and `vss_store` are `pub mod`
-  (`crates/ldk-engine/src/io/mod.rs:13, 26`). `setup_runtime`
-  (`crates/ldk-engine/src/builder.rs:1006`) rejects any runtime other than
+  (`crates/ldk-engine/src/io/mod.rs:196, 209`). `setup_runtime`
+  (`crates/ldk-engine/src/builder.rs:1045`) rejects any runtime other than
   `RuntimeFlavor::MultiThread` on every builder path.
   `Config::storage_dir_path` (`crates/ldk-engine/src/config.rs:268, 405`,
   default `"/tmp/ldk_node"` at `:131`) is read by `setup_logger`
-  (`crates/ldk-engine/src/builder.rs:2183-2207`) when the logger is `None` or
+  (`crates/ldk-engine/src/builder.rs:2227-2259`) when the logger is `None` or
   `LogWriterConfig::File { log_file_path: None, .. }`, which defaults to
   `<storage_dir_path>/ldk_node.log` (`DEFAULT_LOG_FILENAME`,
   `crates/ldk-engine/src/config.rs:128`), and is never read on
-  `build_with_store` (`:996`) when the logger is `Log`, `Custom`, or `File`
+  `build_with_store` (`:1035`) when the logger is `Log`, `Custom`, or `File`
   with an explicit path.
 - **SQLite durability, permissions, runtime, lazy removals and pagination**:
   our LDK Node fork `cc477bc` (checked 2026-12-18;
   `src/io/sqlite_store/mod.rs:34, 48, 53-80, 128-185, 246-340, 609-625`;
   `src/builder.rs:782`) previously inherited SQLite's `DELETE` + `FULL`
   defaults. In `crates/ldk-engine`, `Builder::build`
-  (`crates/ldk-engine/src/builder.rs:811`) opens `SqliteStore` at
+  (`crates/ldk-engine/src/builder.rs:827`) opens `SqliteStore` at
   `ldk_node_data.sqlite` (`SQLITE_DB_FILE_NAME`,
   `crates/ldk-engine/src/io/sqlite_store/mod.rs:38`) inside
   `create_dir_all_private` (`crates/ldk-engine/src/io/utils.rs:56`, `0o700` on
   newly created dirs only), creates new DB files mode `0600` on Unix without
-  tightening existing ones (`crates/ldk-engine/src/io/sqlite_store/mod.rs:614`),
+  tightening existing ones (`crates/ldk-engine/src/io/sqlite_store/mod.rs:661`),
   and takes no OS file lock. On open it sets `PRAGMA main.journal_mode = 'wal'`
   and `PRAGMA main.synchronous = 'FULL'` before reading `user_version` or
   running migrations, reads both effective values back, and refuses to open
   with `DurabilityModeError` (`configure_durability`,
-  `crates/ldk-engine/src/io/sqlite_store/mod.rs:61-182, 638`), which
+  `crates/ldk-engine/src/io/sqlite_store/mod.rs:61-182, 685`), which
   `Builder::build` maps to `BuildError::KVStoreDurabilityModeUnsupported`
-  (`crates/ldk-engine/src/builder.rs:266, 2241-2250`). It owns one SQLite
+  (`crates/ldk-engine/src/builder.rs:266, 2276-2306`). It owns one SQLite
   `Connection` and plain `next_sort_order: i64` on a single `"ldk-node-sqlite"`
   FIFO worker thread (`crates/ldk-engine/src/io/sqlite_store/mod.rs`),
   enqueuing every operation synchronously before returning its future and
@@ -799,12 +841,12 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   `sort_order`, tokens are decimal `i64` strings, and unparseable tokens return
   `io::ErrorKind::InvalidInput`.
 - **`VssStore` pagination and decode errors**
-  (`crates/ldk-engine/src/io/vss_store.rs:90, 882-925, 927-964, 1531-1534`):
+  (`crates/ldk-engine/src/io/vss_store.rs:91, 1119-1162, 1164-1214, 1789-1792`):
   `PAGE_SIZE = 50`; `list_keys` maps `VssError::InvalidRequestError` (when a
-  token was supplied) to `io::ErrorKind::InvalidInput` (`:904-907`) and filters
-  empty `next_page_token` to `None` (`:923`); `read_internal` maps
-  `Storable::decode` failures (`:964`) to `io::ErrorKind::InvalidData`
-  (`:1531-1534`).
+  token was supplied) to `io::ErrorKind::InvalidInput` (`:1141-1144`) and filters
+  empty `next_page_token` to `None` (`:1160`); `read_internal` maps
+  `Storable::decode` failures (`:1201`) to `io::ErrorKind::InvalidData`
+  (`:1789-1792`).
 - **Persistence failure, `ChainMonitor`, BDK sync and `EventSink`**:
   `process_events_async` panics on unrecoverable persistence failure
   (`crates/ldk-engine/src/lib.rs`). `ChainMonitor` is built deferred
@@ -862,7 +904,7 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   None` (`receive_inner`, `:114-141`). Manual zero-conf LSPS2 JIT receives
   hold funding transaction broadcast until `claim_for_id` releases the preimage
   (checked 2026-12-19 at fork `a85058b`, `tests/integration_tests_rust.rs:9206-9229`).
-- **KV namespaces** (`crates/ldk-engine/src/io/mod.rs:31-142`,
+- **KV namespaces** (`crates/ldk-engine/src/io/mod.rs:213-320`,
   `crates/ldk-engine/src/payment/reservation.rs:40`,
   `crates/ldk-engine/src/payment/tombstone.rs:25`,
   `crates/ldk-engine/src/wallet/static_remote_sweep.rs:42`): `""` (`events`,
@@ -969,13 +1011,19 @@ All at fork `1e8a300cc`, checked 2027-01-01.
 
 ### vss-server
 
-- **Pagination and token validation** (`4063706`, checked 2026-12-25;
-  `impls/src/postgres/sql/v0_create_vss_db.sql:9`,
-  `impls/src/postgres_store.rs:39-57, 391-397, 689-735`): `sort_order` is
-  `BIGSERIAL NOT NULL UNIQUE`, untouched by upsert;
-  `LIST_KEY_VERSIONS_MAX_PAGE_SIZE = 100`; tokens are decimal `sort_order`
-  strings, and `decode_page_token` rejects non-integers or negative values with
-  `VssError::InvalidRequestError`.
+- **Pagination, batch limits, and token validation** (`6b123c1`, checked
+  2027-01-01; `impls/src/postgres/sql/v0_create_vss_db.sql:9`,
+  `impls/src/postgres_store.rs:39-87, 292, 391-397, 689-775, 829-1037`):
+  `sort_order` is `BIGSERIAL NOT NULL UNIQUE`, untouched by upsert, and
+  `transaction_items` are inserted in request order;
+  `LIST_KEY_VERSIONS_MAX_PAGE_SIZE = 100`; `MAX_PUT_REQUEST_ITEM_COUNT = 1000`
+  (bounding `MAX_BATCH_OPS` to `999` so `vss_freshness_manifest` fits in the
+  same `PutObjectRequest`); duplicate keys across `transaction_items` and
+  `delete_items`, empty leased requests, and oversized payloads (HTTP `413`
+  against the server's `maxRequestBodySize`) are rejected; absent keys in
+  `delete_items` roll back the transaction with `ConflictError`; tokens are
+  decimal `sort_order` strings, and `decode_page_token` rejects non-integers or
+  negative values with `VssError::InvalidRequestError`.
 
 ### BOLT 2
 

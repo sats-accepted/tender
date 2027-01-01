@@ -54,6 +54,8 @@ use tender_node::{
 #[cfg(feature = "storage-vss")]
 mod vss {
     use std::collections::HashMap;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::Arc;
 
     use tender_node::{
@@ -67,26 +69,34 @@ mod vss {
     struct Cell;
 
     impl FreshnessCell for Cell {
-        fn read(
-            &self,
-            _: &StoreIdentity,
-        ) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
-            Ok(Some(FreshnessCellState {
-                handoff: FreshnessHandoffState::Active,
-                mark: FreshnessMark {
-                    lease_epoch: 1,
-                    freshness_seq: 1,
-                    lineage_hash: [0; 32],
-                },
-            }))
+        fn read<'a>(
+            &'a self,
+            _: &'a StoreIdentity,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(Some(FreshnessCellState {
+                    handoff: FreshnessHandoffState::Active,
+                    mark: FreshnessMark {
+                        lease_epoch: 1,
+                        freshness_seq: 1,
+                        lineage_hash: [0; 32],
+                    },
+                }))
+            })
         }
 
-        fn write(
-            &self,
-            _: &StoreIdentity,
-            _: &FreshnessCellState,
-        ) -> Result<(), FreshnessCellError> {
-            Ok(())
+        fn write<'a>(
+            &'a self,
+            _: &'a StoreIdentity,
+            _: &'a FreshnessCellState,
+        ) -> Pin<Box<dyn Future<Output = Result<(), FreshnessCellError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
         }
     }
 
@@ -140,10 +150,10 @@ mod vss {
         );
     }
 
-    #[test]
-    fn a_host_can_name_the_lease_and_freshness_types() {
+    #[tokio::test]
+    async fn a_host_can_name_the_lease_and_freshness_types() {
         let id = StoreIdentity::derive("https://vss.invalid", "store");
-        assert!(matches!(Cell.read(&id), Ok(Some(_))));
+        assert!(matches!(Cell.read(&id).await, Ok(Some(_))));
         let _ = (
             FreshnessStartMode::ResetCell,
             LeasePolicy::DeviceId(PersistentDeviceId([0; 32])),

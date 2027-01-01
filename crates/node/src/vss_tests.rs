@@ -241,17 +241,32 @@ impl MockVss {
 struct Cell(Mutex<Option<FreshnessCellState>>);
 
 impl FreshnessCell for Cell {
-    fn read(&self, _: &StoreIdentity) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
-        Ok(*self.0.lock().unwrap())
+    fn read<'a>(
+        &'a self,
+        _: &'a StoreIdentity,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let state = *self.0.lock().unwrap();
+        Box::pin(async move { Ok(state) })
     }
 
-    fn write(
-        &self,
-        _: &StoreIdentity,
-        state: &FreshnessCellState,
-    ) -> Result<(), FreshnessCellError> {
-        *self.0.lock().unwrap() = Some(*state);
-        Ok(())
+    fn write<'a>(
+        &'a self,
+        _: &'a StoreIdentity,
+        state: &'a FreshnessCellState,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), FreshnessCellError>> + Send + 'a>,
+    > {
+        let state = *state;
+        Box::pin(async move {
+            *self.0.lock().unwrap() = Some(state);
+            Ok(())
+        })
     }
 }
 
@@ -698,4 +713,63 @@ fn a_send_dropped_during_its_activity_write_leaves_the_money_state_gate_open() {
 
 async fn recorded_sends(wallet: &Wallet) -> usize {
     wallet.activity(None).await.unwrap().entries.len()
+}
+
+#[test]
+fn start_with_vss_on_one_worker_spawns_no_vss_or_fail_stop_threads() {
+    let esplora = StubEsplora::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let settings = Settings {
+        esplora_url: esplora.url().parse().unwrap(),
+        log: LogSink::Facade,
+        rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+        ..settings()
+    };
+    let vss = MockVss::start();
+    let config = VssConfig {
+        url: vss.url.clone(),
+        headers: HashMap::new(),
+        lease_policy: LeasePolicy::Strict,
+        start_mode: VssStartMode::InitializeEmpty,
+        freshness: None,
+        max_response_body_size: None,
+    };
+
+    runtime.block_on(async {
+        let wallet = Wallet::start_with_vss(
+            &settings,
+            vector(),
+            config,
+            runtime.handle().clone(),
+            unexpected_fail_stop,
+            Arc::new(|lost| panic!("unexpected lease loss: {lost}")),
+        )
+        .await
+        .unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut forbidden = Vec::new();
+            for entry in std::fs::read_dir("/proc/self/task").unwrap() {
+                let path = entry.unwrap().path().join("comm");
+                if let Ok(comm) = std::fs::read_to_string(path) {
+                    let name = comm.trim();
+                    if name.starts_with("ldk-node-vss") || name.starts_with("ldk-node-fail") {
+                        forbidden.push(name.to_string());
+                    }
+                }
+            }
+            assert!(
+                forbidden.is_empty(),
+                "unexpected internal runtime/fail-stop threads: {forbidden:?}"
+            );
+        }
+
+        wallet.stop().await.unwrap();
+        assert_eq!(vss.released(), [1]);
+    });
 }

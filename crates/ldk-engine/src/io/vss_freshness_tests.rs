@@ -6,6 +6,8 @@
 // accordance with one or both of these licenses.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,7 +29,7 @@ use crate::io::vss_manifest::{
     check_before_acquire, check_lineage, latest_update_id, AttachedCell, Body, CellWriteFailed,
     CellWritePolicy, Expected, GateFrozen, Manifest, ManifestError, Slot, MANIFEST_KEY,
 };
-use crate::io::vss_store::{VssOptions, VssStartMode, VssStore, VssStoreBuildError};
+use crate::io::vss_store::{VssOptions, VssRuntime, VssStartMode, VssStore, VssStoreBuildError};
 
 #[derive(Clone, Copy, PartialEq)]
 enum CellFault {
@@ -78,33 +80,47 @@ impl MemoryCell {
 }
 
 impl FreshnessCell for MemoryCell {
-    fn read(&self, _: &StoreIdentity) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
-        if *self.fault.lock().unwrap() == Some(CellFault::Read) {
-            return Err(FreshnessCellError::Storage {
-                message: "unreadable".to_string(),
-            });
-        }
-        Ok(self.state())
+    fn read<'a>(
+        &'a self,
+        _: &'a StoreIdentity,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>> + Send + 'a,
+        >,
+    > {
+        let fault = *self.fault.lock().unwrap();
+        let state = self.state();
+        Box::pin(async move {
+            if fault == Some(CellFault::Read) {
+                return Err(FreshnessCellError::Storage {
+                    message: "unreadable".to_string(),
+                });
+            }
+            Ok(state)
+        })
     }
 
-    fn write(
-        &self,
-        _: &StoreIdentity,
-        state: &FreshnessCellState,
-    ) -> Result<(), FreshnessCellError> {
-        let fault = *self.fault.lock().unwrap();
-        match fault {
-            Some(CellFault::Write) => Err(FreshnessCellError::Storage {
-                message: "full".to_string(),
-            }),
-            Some(CellFault::Panic) => panic!("cell storage broke"),
-            Some(CellFault::Read) | None => {
-                let puts = self.server.count("/putObjects");
-                self.writes.lock().unwrap().push((*state, puts));
-                self.set(Some(*state));
-                Ok(())
+    fn write<'a>(
+        &'a self,
+        _: &'a StoreIdentity,
+        state: &'a FreshnessCellState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FreshnessCellError>> + Send + 'a>> {
+        let state = *state;
+        Box::pin(async move {
+            let fault = *self.fault.lock().unwrap();
+            match fault {
+                Some(CellFault::Write) => Err(FreshnessCellError::Storage {
+                    message: "full".to_string(),
+                }),
+                Some(CellFault::Panic) => panic!("cell storage broke"),
+                Some(CellFault::Read) | None => {
+                    let puts = self.server.count("/putObjects");
+                    self.writes.lock().unwrap().push((state, puts));
+                    self.set(Some(state));
+                    Ok(())
+                }
             }
-        }
+        })
     }
 }
 
@@ -1289,6 +1305,7 @@ fn a_takeover_while_opening_fails_the_build_without_renewing() {
 
 #[tokio::test]
 async fn a_monotonic_cell_write_refuses_lower_epoch_or_seq_and_freezes_superseded_session() {
+    let runtime = VssRuntime::Handle(tokio::runtime::Handle::current());
     let server = MockVss::start();
     let cell = MemoryCell::new(&server);
     let id = StoreIdentity::derive("https://vss.example/monotonic", "lower");
@@ -1304,7 +1321,7 @@ async fn a_monotonic_cell_write_refuses_lower_epoch_or_seq_and_freezes_supersede
         mark: current_mark,
     };
     attached
-        .write(current_mark, CellWritePolicy::Monotonic)
+        .write(&runtime, current_mark, CellWritePolicy::Monotonic)
         .await
         .unwrap();
     assert_eq!(cell.writes.lock().unwrap().len(), 1);
@@ -1316,7 +1333,9 @@ async fn a_monotonic_cell_write_refuses_lower_epoch_or_seq_and_freezes_supersede
             lineage_hash: [tag; 32],
         };
         assert_eq!(
-            attached.write(attempted, CellWritePolicy::Monotonic).await,
+            attached
+                .write(&runtime, attempted, CellWritePolicy::Monotonic)
+                .await,
             Err(FreshnessCellError::Regressed {
                 current: Some(current_state),
                 attempted,
@@ -1349,6 +1368,7 @@ async fn a_monotonic_cell_write_refuses_lower_epoch_or_seq_and_freezes_supersede
 
 #[tokio::test]
 async fn a_monotonic_cell_write_checks_lineage_at_equal_position() {
+    let runtime = VssRuntime::Handle(tokio::runtime::Handle::current());
     let server = MockVss::start();
     let cell = MemoryCell::new(&server);
     let id = StoreIdentity::derive("https://vss.example/monotonic", "equal");
@@ -1364,7 +1384,7 @@ async fn a_monotonic_cell_write_checks_lineage_at_equal_position() {
         mark,
     };
     attached
-        .write(mark, CellWritePolicy::Monotonic)
+        .write(&runtime, mark, CellWritePolicy::Monotonic)
         .await
         .unwrap();
     assert_eq!(cell.writes.lock().unwrap().len(), 1);
@@ -1374,7 +1394,9 @@ async fn a_monotonic_cell_write_checks_lineage_at_equal_position() {
         ..mark
     };
     assert_eq!(
-        attached.write(divergent, CellWritePolicy::Monotonic).await,
+        attached
+            .write(&runtime, divergent, CellWritePolicy::Monotonic)
+            .await,
         Err(FreshnessCellError::Regressed {
             current: Some(state),
             attempted: divergent,
@@ -1384,7 +1406,9 @@ async fn a_monotonic_cell_write_checks_lineage_at_equal_position() {
     assert_eq!(cell.writes.lock().unwrap().len(), 1);
 
     assert_eq!(
-        attached.write(mark, CellWritePolicy::Monotonic).await,
+        attached
+            .write(&runtime, mark, CellWritePolicy::Monotonic)
+            .await,
         Ok(())
     );
     assert_eq!(cell.state(), Some(state));
@@ -1393,6 +1417,7 @@ async fn a_monotonic_cell_write_checks_lineage_at_equal_position() {
 
 #[tokio::test]
 async fn a_monotonic_cell_write_refuses_a_handed_off_cell() {
+    let runtime = VssRuntime::Handle(tokio::runtime::Handle::current());
     let server = MockVss::start();
     let cell = MemoryCell::new(&server);
     let id = StoreIdentity::derive("https://vss.example/monotonic", "handed-off");
@@ -1416,7 +1441,9 @@ async fn a_monotonic_cell_write_refuses_a_handed_off_cell() {
     };
     for attempted in [higher, mark] {
         assert_eq!(
-            attached.write(attempted, CellWritePolicy::Monotonic).await,
+            attached
+                .write(&runtime, attempted, CellWritePolicy::Monotonic)
+                .await,
             Err(FreshnessCellError::Regressed {
                 current: Some(handed_off),
                 attempted,
@@ -1434,24 +1461,35 @@ async fn concurrent_cell_writes_never_regress_the_persisted_mark() {
     }
 
     impl FreshnessCell for DelayedCell {
-        fn read(
-            &self,
-            _: &StoreIdentity,
-        ) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
-            Ok(*self.state.lock().unwrap())
+        fn read<'a>(
+            &'a self,
+            _: &'a StoreIdentity,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let state = *self.state.lock().unwrap();
+            Box::pin(async move { Ok(state) })
         }
 
-        fn write(
-            &self,
-            _: &StoreIdentity,
-            state: &FreshnessCellState,
-        ) -> Result<(), FreshnessCellError> {
-            std::thread::sleep(Duration::from_millis(2));
-            *self.state.lock().unwrap() = Some(*state);
-            Ok(())
+        fn write<'a>(
+            &'a self,
+            _: &'a StoreIdentity,
+            state: &'a FreshnessCellState,
+        ) -> Pin<Box<dyn Future<Output = Result<(), FreshnessCellError>> + Send + 'a>> {
+            let state = *state;
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                *self.state.lock().unwrap() = Some(state);
+                Ok(())
+            })
         }
     }
 
+    let runtime = VssRuntime::Handle(tokio::runtime::Handle::current());
     let stale = FreshnessMark {
         lease_epoch: 1,
         freshness_seq: 5,
@@ -1477,14 +1515,16 @@ async fn concurrent_cell_writes_never_regress_the_persisted_mark() {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
 
         let b_a = Arc::clone(&barrier);
+        let rt_a = runtime.clone();
         let task_a = tokio::spawn(async move {
             b_a.wait().await;
-            a.write(stale, CellWritePolicy::Monotonic).await
+            a.write(&rt_a, stale, CellWritePolicy::Monotonic).await
         });
         let b_b = Arc::clone(&barrier);
+        let rt_b = runtime.clone();
         let task_b = tokio::spawn(async move {
             b_b.wait().await;
-            b.write(newer, CellWritePolicy::Monotonic).await
+            b.write(&rt_b, newer, CellWritePolicy::Monotonic).await
         });
 
         let (res_a, res_b) = tokio::join!(task_a, task_b);
@@ -1513,26 +1553,37 @@ async fn a_reset_cell_start_refuses_if_the_cell_changed_mid_startup() {
     }
 
     impl FreshnessCell for MutateAfterFirstReadCell {
-        fn read(
-            &self,
-            _: &StoreIdentity,
-        ) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
-            let mut state = self.state.lock().unwrap();
-            let observed = *state;
-            if let Some(replacement) = self.next_after_read.lock().unwrap().take() {
-                *state = replacement;
-            }
-            Ok(observed)
+        fn read<'a>(
+            &'a self,
+            _: &'a StoreIdentity,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                let observed = *state;
+                if let Some(replacement) = self.next_after_read.lock().unwrap().take() {
+                    *state = replacement;
+                }
+                Ok(observed)
+            })
         }
 
-        fn write(
-            &self,
-            _: &StoreIdentity,
-            state: &FreshnessCellState,
-        ) -> Result<(), FreshnessCellError> {
-            *self.writes.lock().unwrap() += 1;
-            *self.state.lock().unwrap() = Some(*state);
-            Ok(())
+        fn write<'a>(
+            &'a self,
+            _: &'a StoreIdentity,
+            state: &'a FreshnessCellState,
+        ) -> Pin<Box<dyn Future<Output = Result<(), FreshnessCellError>> + Send + 'a>> {
+            let state = *state;
+            Box::pin(async move {
+                *self.writes.lock().unwrap() += 1;
+                *self.state.lock().unwrap() = Some(state);
+                Ok(())
+            })
         }
     }
 
@@ -1578,6 +1629,158 @@ async fn a_reset_cell_start_refuses_if_the_cell_changed_mid_startup() {
         assert_eq!(*racing_cell.state.lock().unwrap(), concurrent);
         assert_eq!(*racing_cell.writes.lock().unwrap(), 0);
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_cell_write_and_owned_runtime_drop_completes_and_never_regresses_on_reopen() {
+    struct GatedCell {
+        state: Mutex<Option<FreshnessCellState>>,
+        gate_seq: u64,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        completed: Arc<tokio::sync::Notify>,
+    }
+
+    impl FreshnessCell for GatedCell {
+        fn read<'a>(
+            &'a self,
+            _: &'a StoreIdentity,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let state = *self.state.lock().unwrap();
+            Box::pin(async move { Ok(state) })
+        }
+
+        fn write<'a>(
+            &'a self,
+            _: &'a StoreIdentity,
+            state: &'a FreshnessCellState,
+        ) -> Pin<Box<dyn Future<Output = Result<(), FreshnessCellError>> + Send + 'a>> {
+            let state = *state;
+            Box::pin(async move {
+                if state.mark.freshness_seq == self.gate_seq {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                *self.state.lock().unwrap() = Some(state);
+                if state.mark.freshness_seq == self.gate_seq {
+                    self.completed.notify_one();
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let server = MockVss::start();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let cell = Arc::new(GatedCell {
+        state: Mutex::default(),
+        gate_seq: 2,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        completed: Arc::clone(&completed),
+    });
+
+    let (mut opts, _lost) = no_renewal();
+    opts.lease.start_mode = VssStartMode::InitializeEmpty;
+    opts.freshness = Some(FreshnessOptions {
+        cell: Arc::clone(&cell) as Arc<dyn FreshnessCell>,
+        mode: FreshnessStartMode::Normal,
+    });
+    let store = open(&server, opts).unwrap();
+    assert_eq!(cell.state.lock().unwrap().unwrap().mark.freshness_seq, 1);
+
+    {
+        let mut fut = Box::pin(put(&store, MANAGER, b"v2"));
+        tokio::select! {
+            _ = &mut fut => panic!("write finished before cell gate was released"),
+            _ = entered.notified() => {}
+        }
+    }
+    drop(store);
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), completed.notified())
+        .await
+        .expect("cell write on owned runtime must finish after store drop");
+    assert_eq!(cell.state.lock().unwrap().unwrap().mark.freshness_seq, 2);
+
+    release_lease(&server);
+    let other_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut opts2, _lost2) = no_renewal();
+    opts2.runtime_handle = Some(other_runtime.handle().clone());
+    opts2.freshness = Some(FreshnessOptions {
+        cell: Arc::clone(&cell) as Arc<dyn FreshnessCell>,
+        mode: FreshnessStartMode::Normal,
+    });
+    let reopened = open(&server, opts2).unwrap();
+    assert_eq!(cell.state.lock().unwrap().unwrap().mark.freshness_seq, 3);
+    assert_eq!(get(&reopened, MANAGER).await.unwrap(), b"v2");
+    reopened.release_if_quiescent(true).await.unwrap();
+    drop(reopened);
+    other_runtime.shutdown_background();
+}
+
+#[test]
+fn a_saturated_blocking_pool_does_not_deadlock_money_state_vss_and_cell_writes() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = MockVss::start();
+    let cell = MemoryCell::new(&server);
+    let (mut opts, _lost) = no_renewal();
+    opts.lease.start_mode = VssStartMode::InitializeEmpty;
+    opts.runtime_handle = Some(runtime.handle().clone());
+    opts.freshness = Some(FreshnessOptions {
+        cell: Arc::clone(&cell) as Arc<dyn FreshnessCell>,
+        mode: FreshnessStartMode::Normal,
+    });
+    let store = open(&server, opts).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let mut blockers = Vec::new();
+    for _ in 0..2 {
+        let entered_tx = entered_tx.clone();
+        let release_rx = Arc::clone(&release_rx);
+        blockers.push(runtime.spawn_blocking(move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+    }
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), put(&store, MANAGER, b"saturated"))
+            .await
+            .expect("money-state write deadlocked on saturated blocking pool")
+            .unwrap();
+    });
+    assert_eq!(cell.seq(), 2);
+
+    drop(release_tx);
+    runtime.block_on(async {
+        for b in blockers {
+            b.await.unwrap();
+        }
+        store.release_if_quiescent(true).await.unwrap();
+    });
 }
 
 mod node_stop {

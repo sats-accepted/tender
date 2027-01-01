@@ -6,6 +6,7 @@
 // accordance with one or both of these licenses.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use bitcoin::Network;
 use lightning::io::{self, ErrorKind};
-use lightning::util::persist::KVStore;
+use lightning::util::persist::{KVStore, MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL};
 use prost::Message;
 use vss_client::headers::FixedHeaders;
 use vss_client::types::{
@@ -896,4 +897,305 @@ async fn the_builder_bounds_response_bodies() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Other);
     assert!(error.to_string().contains("exceeded 1024 bytes"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_vss_setup_releases_lease_and_stops_renewal_pre_and_post_delivery() {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct NoopWaker;
+    impl Wake for NoopWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let handle = tokio::runtime::Handle::current();
+    for supplied_handle in [Some(handle), None] {
+        // Pre-delivery cancellation: drop `new_async` while `/putObjects` in `open` is delayed.
+        let server = MockVss::start();
+        server.delay("/putObjects", Duration::from_millis(150));
+        let (mut opts, _lost) = timed(Duration::from_millis(20), Duration::from_secs(5));
+        opts.lease.start_mode = VssStartMode::InitializeEmpty;
+        opts.runtime_handle = supplied_handle.clone();
+        {
+            let mut setup = Box::pin(VssStore::new_async(
+                server.url.clone(),
+                "abandoned-pre".to_string(),
+                [7; 32],
+                Arc::new(FixedHeaders::new(HashMap::new())),
+                Arc::new(Logger::new_log_facade()),
+                opts,
+            ));
+            tokio::select! {
+                _ = &mut setup => panic!("setup completed before delay elapsed"),
+                _ = server.wait_for("/putObjects", 1) => {}
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), server.wait_for("/releaseLease", 1))
+            .await
+            .expect("pre-delivery abandoned setup did not release lease");
+        let renewals_after_release = server.count("/renewLease");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            server.count("/renewLease"),
+            renewals_after_release,
+            "renewal kept running after pre-delivery abandoned setup release"
+        );
+
+        // Post-delivery cancellation: let the spawned setup task finish and store `Ok(PendingStore)`
+        // in its `JoinHandle` without polling `new_async` a second time, then drop the future.
+        let server = MockVss::start();
+        let (mut opts, _lost) = timed(Duration::from_millis(20), Duration::from_secs(5));
+        opts.lease.start_mode = VssStartMode::InitializeEmpty;
+        opts.runtime_handle = supplied_handle;
+        {
+            let mut setup = Box::pin(VssStore::new_async(
+                server.url.clone(),
+                "abandoned-post".to_string(),
+                [8; 32],
+                Arc::new(FixedHeaders::new(HashMap::new())),
+                Arc::new(Logger::new_log_facade()),
+                opts,
+            ));
+            let waker = Waker::from(Arc::new(NoopWaker));
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(setup.as_mut().poll(&mut cx), Poll::Pending));
+            server.wait_for("/putObjects", 1).await;
+            // Give the spawned setup task time to return `Ok(PendingStore)` into the `JoinHandle`.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), server.wait_for("/releaseLease", 1))
+            .await
+            .expect("post-delivery abandoned setup did not release lease");
+        let renewals_after_release = server.count("/renewLease");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            server.count("/renewLease"),
+            renewals_after_release,
+            "renewal kept running after post-delivery abandoned setup release"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vss_store_drop_guard_keeps_in_flight_futures_and_cancels_detached_lazy_removals() {
+    let handle = tokio::runtime::Handle::current();
+    for supplied_handle in [Some(handle), None] {
+        let server = MockVss::start();
+        let (mut opts, _lost) = no_renewal();
+        opts.runtime_handle = supplied_handle.clone();
+        let store = open(&server, opts).unwrap();
+
+        // `drop(store); fut.await` must complete cleanly because the returned future holds
+        // `VssStoreDropGuard`.
+        let write_fut = KVStore::write(&store, "ns", "", "k", vec![1, 2, 3]);
+        let read_store = store.clone();
+        drop(store);
+        write_fut.await.unwrap();
+        let read_fut = KVStore::read(&read_store, "ns", "", "k");
+        let release_store = read_store.clone();
+        drop(read_store);
+        assert_eq!(read_fut.await.unwrap(), vec![1, 2, 3]);
+        let release_fut = async move { release_store.release_if_quiescent(true).await };
+        release_fut.await.unwrap();
+
+        // Detached lazy removal queued behind a delayed first lazy removal is cancelled on last
+        // store drop instead of leaking.
+        let server = MockVss::start();
+        let (mut opts, _lost) = timed(Duration::from_millis(20), Duration::from_secs(5));
+        opts.runtime_handle = supplied_handle;
+        let store = open(&server, opts).unwrap();
+        server.delay("/deleteObject", Duration::from_millis(200));
+        KVStore::remove(&store, "ns", "", "first", true)
+            .await
+            .unwrap();
+        KVStore::remove(&store, "ns", "", "second", true)
+            .await
+            .unwrap();
+        server.wait_for("/deleteObject", 1).await;
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Second lazy removal was waiting on `lazy_removal_permit` and cancelled by `shutdown`.
+        assert_eq!(server.count("/deleteObject"), 1);
+        let renewals = server.count("/renewLease");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(server.count("/renewLease"), renewals);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_last_vss_store_cancels_abandoned_non_money_mutations_before_lease_lost() {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct NoopWaker;
+    impl Wake for NoopWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let handle = tokio::runtime::Handle::current();
+    for supplied_handle in [Some(handle), None] {
+        let server = MockVss::start();
+        let (mut opts, lost) = no_renewal();
+        opts.runtime_handle = supplied_handle.clone();
+        let store = open(&server, opts).unwrap();
+        let setup_puts = server.count("/putObjects");
+        let setup_lists = server.count("/listKeyVersions");
+
+        server.delay("/listKeyVersions", Duration::from_millis(200));
+        server.fault(
+            "/putObjects",
+            Fault::Refuse(ErrorCode::LeaseEpochMismatchException),
+        );
+        {
+            let mut write_fut = Box::pin(KVStore::write(&store, "ns", "", "k", vec![1, 2, 3]));
+            let waker = Waker::from(Arc::new(NoopWaker));
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(write_fut.as_mut().poll(&mut cx), Poll::Pending));
+            server.wait_for("/listKeyVersions", setup_lists + 1).await;
+            drop(write_fut);
+            drop(store);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.count("/putObjects"), setup_puts);
+        assert_eq!(lost.try_recv(), Err(TryRecvError::Disconnected));
+
+        let server = MockVss::start();
+        let (mut opts, lost) = no_renewal();
+        opts.runtime_handle = supplied_handle.clone();
+        let store = open(&server, opts).unwrap();
+        let setup_lists = server.count("/listKeyVersions");
+
+        server.delay("/listKeyVersions", Duration::from_millis(200));
+        server.fault(
+            "/deleteObject",
+            Fault::Refuse(ErrorCode::LeaseEpochMismatchException),
+        );
+        {
+            let mut remove_fut = Box::pin(KVStore::remove(&store, "ns", "", "k", false));
+            let waker = Waker::from(Arc::new(NoopWaker));
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(remove_fut.as_mut().poll(&mut cx), Poll::Pending));
+            server.wait_for("/listKeyVersions", setup_lists + 1).await;
+            drop(remove_fut);
+            drop(store);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.count("/deleteObject"), 0);
+        assert_eq!(lost.try_recv(), Err(TryRecvError::Disconnected));
+
+        // Superseded monitor-update writes and orphaned monitor-update removals bypass
+        // money-state persistence in `Freshness::claim` and must also cancel on last drop.
+        let server = MockVss::start();
+        let (mut opts, lost) = no_renewal();
+        opts.runtime_handle = supplied_handle.clone();
+        let store = open(&server, opts).unwrap();
+        let monitor_bytes = [
+            MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL,
+            &[1, 1],
+            &3u64.to_be_bytes(),
+        ]
+        .concat();
+        KVStore::write(&store, "monitors", "", "m", monitor_bytes)
+            .await
+            .unwrap();
+        let setup_puts = server.count("/putObjects");
+        let setup_lists = server.count("/listKeyVersions");
+
+        server.delay("/listKeyVersions", Duration::from_millis(200));
+        server.fault(
+            "/putObjects",
+            Fault::Refuse(ErrorCode::LeaseEpochMismatchException),
+        );
+        {
+            let mut write_fut =
+                Box::pin(KVStore::write(&store, "monitor_updates", "m", "2", vec![9]));
+            let waker = Waker::from(Arc::new(NoopWaker));
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(write_fut.as_mut().poll(&mut cx), Poll::Pending));
+            server.wait_for("/listKeyVersions", setup_lists + 1).await;
+            drop(write_fut);
+            drop(store);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.count("/putObjects"), setup_puts);
+        assert_eq!(lost.try_recv(), Err(TryRecvError::Disconnected));
+
+        let server = MockVss::start();
+        let (mut opts, lost) = no_renewal();
+        opts.runtime_handle = supplied_handle;
+        let store = open(&server, opts).unwrap();
+        let setup_lists = server.count("/listKeyVersions");
+
+        server.delay("/listKeyVersions", Duration::from_millis(200));
+        server.fault(
+            "/deleteObject",
+            Fault::Refuse(ErrorCode::LeaseEpochMismatchException),
+        );
+        {
+            let mut remove_fut = Box::pin(KVStore::remove(
+                &store,
+                "monitor_updates",
+                "gone",
+                "9",
+                false,
+            ));
+            let waker = Waker::from(Arc::new(NoopWaker));
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(remove_fut.as_mut().poll(&mut cx), Poll::Pending));
+            server.wait_for("/listKeyVersions", setup_lists + 1).await;
+            drop(remove_fut);
+            drop(store);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.count("/deleteObject"), 0);
+        assert_eq!(lost.try_recv(), Err(TryRecvError::Disconnected));
+    }
+}
+
+#[test]
+fn current_thread_runtime_is_refused_without_acquiring_a_lease() {
+    let current_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = MockVss::start();
+    let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+
+    let mut builder = VssStore::builder(
+        entropy,
+        server.url.clone(),
+        "store".to_string(),
+        Network::Regtest,
+    );
+    builder
+        .set_runtime(current_rt.handle().clone())
+        .set_start_mode(VssStartMode::InitializeEmpty);
+    assert_eq!(
+        builder.build_with_fixed_headers(HashMap::new()).err(),
+        Some(VssStoreBuildError::UnsupportedRuntime)
+    );
+    assert_eq!(
+        current_rt
+            .block_on(builder.build_with_fixed_headers_async(HashMap::new()))
+            .err(),
+        Some(VssStoreBuildError::UnsupportedRuntime)
+    );
+    assert_eq!(server.count("/getLease"), 0);
+    assert_eq!(server.count("/acquireLease"), 0);
+
+    // `Builder::build_with_vss_store` from a current-thread caller also fails upfront before
+    // acquiring any lease.
+    let res = current_rt.block_on(async {
+        let mut node_builder = crate::Builder::new();
+        node_builder.set_network(Network::Regtest);
+        node_builder.set_log_facade_logger();
+        node_builder.build_with_vss_store_and_fixed_headers(
+            entropy,
+            server.url.clone(),
+            "store".to_string(),
+            HashMap::new(),
+        )
+    });
+    assert_eq!(res.err(), Some(crate::BuildError::RuntimeSetupFailed));
+    assert_eq!(server.count("/getLease"), 0);
+    assert_eq!(server.count("/acquireLease"), 0);
 }

@@ -1238,7 +1238,7 @@ where
     /// That LDK still has the round, its funding and the id it is recorded under come from one
     /// listing of the channel. The counterparty can drop the round between two, and get it signed
     /// all the same by building it again: a second listing would then show no id for it.
-    fn watch_splice_out(
+    async fn watch_splice_out(
         &self,
         _hand_over: &HandOverGuard<'_>,
         round: RoundToSign,
@@ -1271,7 +1271,8 @@ where
             return Ok(());
         };
         self.splice_watch
-            .watch(round, self.channel_manager.current_best_block())
+            .watch_async(round, self.channel_manager.current_best_block())
+            .await
             .map_err(WatchSpliceOutError::Persist)
     }
 
@@ -4170,7 +4171,10 @@ where
                         // Held until LDK has the signatures, so that no other splice can take the round's place
                         // after it is recorded below.
                         let hand_over = self.begin_hand_over().await?;
-                        match self.watch_splice_out(&hand_over, round, &partially_signed_tx) {
+                        match self
+                            .watch_splice_out(&hand_over, round, &partially_signed_tx)
+                            .await
+                        {
                             Ok(()) => {}
                             Err(WatchSpliceOutError::Persist(e)) => {
                                 log_error!(

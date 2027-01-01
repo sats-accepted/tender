@@ -1180,10 +1180,10 @@ checked on the date in External evidence.
   0.22.3: `TxSource::Raw`, `full_scan_with_source`, `sync_with_source`,
   `ScanResponse::prevouts_dropped`, plus matching `bdk_chain` and `bdk_core`).
   `tender-ldk-engine` forwards all six `response_limits` fields to the on-chain
-  client (`bdk_client_builder`, `crates/ldk-engine/src/chain/esplora.rs:664`)
+  client (`bdk_client_builder`, `crates/ldk-engine/src/chain/esplora.rs:674`)
   and only the first four (`max_redirects`, `max_raw_response_size`,
   `max_response_size`, `max_error_message_len`) to the Lightning client
-  (`ldk_client_builder`, `crates/ldk-engine/src/chain/esplora.rs:692`). Under
+  (`ldk_client_builder`, `crates/ldk-engine/src/chain/esplora.rs:702`). Under
   `EsploraTxSource::Raw`, script history (`scripthash_history`) and summaries
   (`get_tx_summary`) stream without `max_response_size`, raw txs use
   `max_raw_response_size`, and `max_response_size` bounds only fixed-shape or

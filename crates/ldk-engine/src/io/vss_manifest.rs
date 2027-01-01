@@ -33,7 +33,7 @@ use crate::io::freshness::{
 use crate::io::utils::check_namespace_key_validity;
 use crate::io::vss_lease::setup_error;
 use crate::io::vss_store::{
-    CustomRetryPolicy, FetchError, StoredSchema, VssStoreBuildError, VssStoreInner,
+    CustomRetryPolicy, FetchError, StoredSchema, VssRuntime, VssStoreBuildError, VssStoreInner,
 };
 use crate::io::vss_versions::Mutation;
 use crate::io::{
@@ -636,9 +636,10 @@ impl Drop for PendingAck {
     }
 }
 
-static CELL_WRITE_LOCKS: OnceLock<Mutex<HashMap<StoreIdentity, Arc<Mutex<()>>>>> = OnceLock::new();
+static CELL_WRITE_LOCKS: OnceLock<Mutex<HashMap<StoreIdentity, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
 
-fn cell_lock(id: StoreIdentity) -> Arc<Mutex<()>> {
+fn cell_lock(id: StoreIdentity) -> Arc<tokio::sync::Mutex<()>> {
     let locks = CELL_WRITE_LOCKS.get_or_init(Mutex::default);
     let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(map.entry(id).or_default())
@@ -664,9 +665,19 @@ impl AttachedCell {
         Self { cell, id }
     }
 
-    async fn read(&self) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
+    async fn read(
+        &self,
+        runtime: &VssRuntime,
+    ) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
         let Self { cell, id } = self.clone();
-        tokio::task::spawn_blocking(move || cell.read(&id))
+        let keep_runtime = runtime.clone();
+        runtime
+            .handle()
+            .spawn(async move {
+                // Keep `VssRuntime::Owned` alive until the cell call finishes.
+                let _runtime = keep_runtime;
+                cell.read(&id).await
+            })
             .await
             .map_err(|e| FreshnessCellError::Panicked {
                 message: e.to_string(),
@@ -675,6 +686,7 @@ impl AttachedCell {
 
     pub(super) async fn write(
         &self,
+        runtime: &VssRuntime,
         mark: FreshnessMark,
         policy: CellWritePolicy,
     ) -> Result<(), FreshnessCellError> {
@@ -683,56 +695,61 @@ impl AttachedCell {
             handoff: FreshnessHandoffState::Active,
             mark,
         };
-        tokio::task::spawn_blocking(move || {
-            let lock = cell_lock(id);
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let current = cell.read(&id)?;
-            match policy {
-                CellWritePolicy::Monotonic => {
-                    if let Some(cur) = current {
-                        if cur.handoff != FreshnessHandoffState::Active {
-                            return Err(FreshnessCellError::Regressed {
-                                current: Some(cur),
-                                attempted: mark,
-                            });
-                        }
-                        match (mark.lease_epoch, mark.freshness_seq)
-                            .cmp(&(cur.mark.lease_epoch, cur.mark.freshness_seq))
-                        {
-                            std::cmp::Ordering::Equal => {
-                                if mark.lineage_hash != cur.mark.lineage_hash {
-                                    return Err(FreshnessCellError::Regressed {
-                                        current: Some(cur),
-                                        attempted: mark,
-                                    });
-                                }
-                                return Ok(());
-                            }
-                            std::cmp::Ordering::Greater => {}
-                            std::cmp::Ordering::Less => {
+        let keep_runtime = runtime.clone();
+        let lock = cell_lock(id);
+        runtime
+            .handle()
+            .spawn(async move {
+                // Keep `VssRuntime::Owned` alive and hold the per-store lock until the write ends.
+                let _runtime = keep_runtime;
+                let _guard = lock.lock_owned().await;
+                let current = cell.read(&id).await?;
+                match policy {
+                    CellWritePolicy::Monotonic => {
+                        if let Some(cur) = current {
+                            if cur.handoff != FreshnessHandoffState::Active {
                                 return Err(FreshnessCellError::Regressed {
                                     current: Some(cur),
                                     attempted: mark,
                                 });
                             }
+                            match (mark.lease_epoch, mark.freshness_seq)
+                                .cmp(&(cur.mark.lease_epoch, cur.mark.freshness_seq))
+                            {
+                                std::cmp::Ordering::Equal => {
+                                    if mark.lineage_hash != cur.mark.lineage_hash {
+                                        return Err(FreshnessCellError::Regressed {
+                                            current: Some(cur),
+                                            attempted: mark,
+                                        });
+                                    }
+                                    return Ok(());
+                                }
+                                std::cmp::Ordering::Greater => {}
+                                std::cmp::Ordering::Less => {
+                                    return Err(FreshnessCellError::Regressed {
+                                        current: Some(cur),
+                                        attempted: mark,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    CellWritePolicy::Reset { expected } => {
+                        if current != expected {
+                            return Err(FreshnessCellError::Regressed {
+                                current,
+                                attempted: mark,
+                            });
                         }
                     }
                 }
-                CellWritePolicy::Reset { expected } => {
-                    if current != expected {
-                        return Err(FreshnessCellError::Regressed {
-                            current,
-                            attempted: mark,
-                        });
-                    }
-                }
-            }
-            cell.write(&id, &state)
-        })
-        .await
-        .map_err(|e| FreshnessCellError::Panicked {
-            message: e.to_string(),
-        })?
+                cell.write(&id, &state).await
+            })
+            .await
+            .map_err(|e| FreshnessCellError::Panicked {
+                message: e.to_string(),
+            })?
     }
 }
 
@@ -769,6 +786,7 @@ impl Freshness {
         options: Option<FreshnessOptions>,
         vss_url: &str,
         store_id: &str,
+        runtime: &VssRuntime,
     ) -> Result<Self, VssStoreBuildError> {
         let mode = options
             .as_ref()
@@ -779,14 +797,12 @@ impl Freshness {
             id: StoreIdentity::derive(vss_url, store_id),
         });
         let found = match cell.as_ref() {
-            Some(cell) => {
-                cell.read()
-                    .await
-                    .map_err(|error| VssStoreBuildError::FreshnessCellFailed {
-                        operation: "read",
-                        error,
-                    })?
-            }
+            Some(cell) => cell.read(runtime).await.map_err(|error| {
+                VssStoreBuildError::FreshnessCellFailed {
+                    operation: "read",
+                    error,
+                }
+            })?,
             None => None,
         };
         Ok(Self {
@@ -826,28 +842,33 @@ impl Freshness {
 
     async fn record(
         &self,
+        runtime: &VssRuntime,
         mark: FreshnessMark,
         policy: CellWritePolicy,
     ) -> Result<(), FreshnessCellError> {
         match self.cell.as_ref() {
-            Some(cell) => cell.write(mark, policy).await,
+            Some(cell) => cell.write(runtime, mark, policy).await,
             None => Ok(()),
         }
     }
 
-    async fn record_at_setup(&self, mark: FreshnessMark) -> Result<(), VssStoreBuildError> {
+    async fn record_at_setup(
+        &self,
+        runtime: &VssRuntime,
+        mark: FreshnessMark,
+    ) -> Result<(), VssStoreBuildError> {
         let policy = match self.mode {
             FreshnessStartMode::Normal => CellWritePolicy::Monotonic,
             FreshnessStartMode::ResetCell => CellWritePolicy::Reset {
                 expected: self.found,
             },
         };
-        self.record(mark, policy)
-            .await
-            .map_err(|error| VssStoreBuildError::FreshnessCellFailed {
+        self.record(runtime, mark, policy).await.map_err(|error| {
+            VssStoreBuildError::FreshnessCellFailed {
                 operation: "write",
                 error,
-            })
+            }
+        })
     }
 
     pub(super) fn proven(&self) -> bool {
@@ -1002,6 +1023,7 @@ impl VssStoreInner {
     pub(super) async fn open(
         &self,
         client: &VssClient<CustomRetryPolicy>,
+        runtime: &VssRuntime,
         initialized: bool,
         store_epoch: u64,
     ) -> Result<(), VssStoreBuildError> {
@@ -1010,15 +1032,16 @@ impl VssStoreInner {
             return Err(self.freshness.mismatch(FreshnessMismatch::Uninitialized));
         }
         match schema {
-            StoredSchema::V1 => self.verify(client, store_epoch).await,
+            StoredSchema::V1 => self.verify(client, runtime, store_epoch).await,
             StoredSchema::Absent if initialized => Err(VssStoreBuildError::MissingInitializedState),
-            StoredSchema::Absent => self.bootstrap(client).await,
+            StoredSchema::Absent => self.bootstrap(client, runtime).await,
         }
     }
 
     async fn bootstrap(
         &self,
         client: &VssClient<CustomRetryPolicy>,
+        runtime: &VssRuntime,
     ) -> Result<(), VssStoreBuildError> {
         let manifest = Manifest::genesis(self.lease.epoch().unsigned_abs());
         let items = vec![
@@ -1040,7 +1063,7 @@ impl VssStoreInner {
         }
         let mark = manifest.mark();
         self.freshness.adopt(manifest, pinned);
-        self.freshness.record_at_setup(mark).await?;
+        self.freshness.record_at_setup(runtime, mark).await?;
         self.freshness.proven.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -1048,6 +1071,7 @@ impl VssStoreInner {
     async fn verify(
         &self,
         client: &VssClient<CustomRetryPolicy>,
+        runtime: &VssRuntime,
         store_epoch: u64,
     ) -> Result<(), VssStoreBuildError> {
         let store_key = self.build_obfuscated_key("", "", MANIFEST_KEY);
@@ -1075,14 +1099,16 @@ impl VssStoreInner {
         // A commit the cell missed has to be recorded before another one is made, or the next
         // start finds the store two ahead.
         if binding.is_some_and(|cell| cell.mark.freshness_seq < manifest.freshness_seq) {
-            self.freshness.record_at_setup(manifest.mark()).await?;
+            self.freshness
+                .record_at_setup(runtime, manifest.mark())
+                .await?;
         }
         let next = manifest.next(self.lease.epoch().unsigned_abs(), body);
         self.put_at_setup(client, vec![self.manifest_item(&next, SETUP_KEY_SEQ)])
             .await?;
         let mark = next.mark();
         self.freshness.adopt(next, pinned);
-        self.freshness.record_at_setup(mark).await?;
+        self.freshness.record_at_setup(runtime, mark).await?;
         self.freshness
             .proven
             .store(binding.is_some(), Ordering::SeqCst);
@@ -1226,6 +1252,7 @@ impl VssStoreInner {
     pub(super) async fn commit_money_state(
         &self,
         client: &VssClient<CustomRetryPolicy>,
+        runtime: &VssRuntime,
         slot: &Slot,
         store_key: String,
         name: String,
@@ -1307,7 +1334,7 @@ impl VssStoreInner {
         let mark = next.mark();
         *self.freshness.manifest.lock().expect("lock") = next;
         self.freshness
-            .record(mark, CellWritePolicy::Monotonic)
+            .record(runtime, mark, CellWritePolicy::Monotonic)
             .await
             .map_err(|error| io::Error::new(ErrorKind::Other, CellWriteFailed { mark, error }))?;
         freeze.disarm();

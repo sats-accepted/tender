@@ -10,6 +10,8 @@
 //! [`VssStore`]: crate::io::vss_store::VssStore
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
@@ -245,17 +247,29 @@ impl std::error::Error for FreshnessCellError {}
 /// A small record a host keeps on the device, out of the VSS server's reach.
 ///
 /// [`Self::write`] must be failure-atomic, leaving the old or the new state after a crash and never
-/// a mix, and durable once it returns `Ok`. Both calls run on a blocking thread.
+/// a mix, and durable once it returns `Ok`.
+///
+/// Calls run on the store's Tokio runtime and must not block a worker thread. When used on a
+/// caller-supplied runtime that may shut down while a write is in flight, implementations must
+/// serialize physical writes in submission order (such as through a dedicated FIFO storage thread)
+/// or the host must stop and drain the store before dropping its runtime.
 pub trait FreshnessCell: Send + Sync {
     /// Returns the state last written for `id`, or `None` if there never was one.
-    fn read(&self, id: &StoreIdentity) -> Result<Option<FreshnessCellState>, FreshnessCellError>;
+    fn read<'a>(
+        &'a self,
+        id: &'a StoreIdentity,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>> + Send + 'a,
+        >,
+    >;
 
     /// Replaces the state of `id`.
-    fn write(
-        &self,
-        id: &StoreIdentity,
-        state: &FreshnessCellState,
-    ) -> Result<(), FreshnessCellError>;
+    fn write<'a>(
+        &'a self,
+        id: &'a StoreIdentity,
+        state: &'a FreshnessCellState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FreshnessCellError>> + Send + 'a>>;
 }
 
 #[derive(Clone)]

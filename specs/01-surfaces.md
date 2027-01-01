@@ -1424,9 +1424,9 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   at `crates/ldk-engine/src/lib.rs:468-476`), failing the start if any fails,
   but not on-chain sync; the background loop drops sync errors after logging
   them (`crates/ldk-engine/src/chain/mod.rs:318-325`,
-  `crates/ldk-engine/src/chain/esplora.rs:242-250, 429-438`). A sync that
+  `crates/ldk-engine/src/chain/esplora.rs:242-250, 439-448`). A sync that
   succeeds sets the wallet's timestamp in `NodeStatus`
-  (`crates/ldk-engine/src/chain/esplora.rs:231-238, 420-427`), documented as
+  (`crates/ldk-engine/src/chain/esplora.rs:231-238, 426-436`), documented as
   `None` until the wallet has synced
   (`crates/ldk-engine/src/lib.rs:4224-4248`), and persists them across restarts
   (`crates/ldk-engine/src/io/utils.rs:518`,

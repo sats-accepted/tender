@@ -452,6 +452,18 @@ impl LeaseSession {
         *self.renewal.lock().expect("lock") = Some(renewal);
     }
 
+    /// Stops periodic renewal when the store drops without releasing the lease.
+    pub(crate) fn abort_renewal(&self) {
+        if let Some(renewal) = self
+            .renewal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            renewal.abort();
+        }
+    }
+
     async fn renew(self: Arc<Self>, client: VssClient<CustomRetryPolicy>) {
         let request = RenewLeaseRequest {
             store_id: self.lease.store_id.clone(),

@@ -876,14 +876,13 @@ impl NodeBuilder {
         store_id: String,
         fixed_headers: HashMap<String, String>,
     ) -> Result<Node, BuildError> {
-        let logger = setup_logger(&self.log_writer_config, &self.config)?;
-        let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
-            .with_logger(Arc::clone(&logger));
+        let (runtime, logger, builder) =
+            self.setup_vss_runtime_and_builder(node_entropy, vss_url, store_id)?;
         let vss_store = builder
             .build_with_sigs_auth(fixed_headers)
             .map_err(|e| vss_store_build_error(&logger, e))?;
 
-        self.build_with_store_and_logger(node_entropy, vss_store, logger)
+        self.build_with_store_runtime_and_logger(node_entropy, vss_store, runtime, logger)
     }
 
     /// Builds a [`Node`] instance with a [VSS] backend and according to the options
@@ -924,14 +923,13 @@ impl NodeBuilder {
         lnurl_auth_server_url: String,
         fixed_headers: HashMap<String, String>,
     ) -> Result<Node, BuildError> {
-        let logger = setup_logger(&self.log_writer_config, &self.config)?;
-        let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
-            .with_logger(Arc::clone(&logger));
+        let (runtime, logger, builder) =
+            self.setup_vss_runtime_and_builder(node_entropy, vss_url, store_id)?;
         let vss_store = builder
             .build_with_lnurl(lnurl_auth_server_url, fixed_headers)
             .map_err(|e| vss_store_build_error(&logger, e))?;
 
-        self.build_with_store_and_logger(node_entropy, vss_store, logger)
+        self.build_with_store_runtime_and_logger(node_entropy, vss_store, runtime, logger)
     }
 
     /// Builds a [`Node`] instance with a [VSS] backend and according to the options
@@ -962,14 +960,13 @@ impl NodeBuilder {
         store_id: String,
         fixed_headers: HashMap<String, String>,
     ) -> Result<Node, BuildError> {
-        let logger = setup_logger(&self.log_writer_config, &self.config)?;
-        let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
-            .with_logger(Arc::clone(&logger));
+        let (runtime, logger, builder) =
+            self.setup_vss_runtime_and_builder(node_entropy, vss_url, store_id)?;
         let vss_store = builder
             .build_with_fixed_headers(fixed_headers)
             .map_err(|e| vss_store_build_error(&logger, e))?;
 
-        self.build_with_store_and_logger(node_entropy, vss_store, logger)
+        self.build_with_store_runtime_and_logger(node_entropy, vss_store, runtime, logger)
     }
 
     /// Builds a [`Node`] instance with a [VSS] backend and according to the options
@@ -998,14 +995,40 @@ impl NodeBuilder {
         store_id: String,
         header_provider: Arc<dyn VssHeaderProvider>,
     ) -> Result<Node, BuildError> {
-        let logger = setup_logger(&self.log_writer_config, &self.config)?;
-        let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
-            .with_logger(Arc::clone(&logger));
+        let (runtime, logger, builder) =
+            self.setup_vss_runtime_and_builder(node_entropy, vss_url, store_id)?;
         let vss_store = builder
             .build_with_header_provider(header_provider)
             .map_err(|e| vss_store_build_error(&logger, e))?;
 
-        self.build_with_store_and_logger(node_entropy, vss_store, logger)
+        self.build_with_store_runtime_and_logger(node_entropy, vss_store, runtime, logger)
+    }
+
+    #[cfg(feature = "storage-vss")]
+    fn setup_vss_runtime_and_builder(
+        &self,
+        node_entropy: NodeEntropy,
+        vss_url: String,
+        store_id: String,
+    ) -> Result<(Arc<Runtime>, Arc<Logger>, VssStoreBuilder), BuildError> {
+        let logger = setup_logger(&self.log_writer_config, &self.config)?;
+        // Reject a current-thread outer caller before acquiring any VSS lease, as node setup
+        // subsequently enters `block_in_place`.
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            log_error!(
+                logger,
+                "Failed to setup tokio runtime: we require a multithreaded runtime."
+            );
+            return Err(BuildError::RuntimeSetupFailed);
+        }
+        let runtime = self.setup_runtime(&logger)?;
+        let mut builder =
+            VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
+                .with_logger(Arc::clone(&logger));
+        builder.set_runtime(runtime.handle().clone());
+        Ok((runtime, logger, builder))
     }
 
     /// Builds a [`Node`] instance according to the options previously configured.
@@ -2211,6 +2234,7 @@ fn vss_store_build_error(logger: &Logger, e: VssStoreBuildError) -> BuildError {
         VssStoreBuildError::UnsupportedSchemaVersion { .. } => BuildError::UnsupportedSchemaVersion,
         VssStoreBuildError::TransportFailed { .. } => BuildError::TransportFailed,
         VssStoreBuildError::TlsCryptoProviderMissing => BuildError::TlsCryptoProviderMissing,
+        VssStoreBuildError::UnsupportedRuntime => BuildError::RuntimeSetupFailed,
     }
 }
 

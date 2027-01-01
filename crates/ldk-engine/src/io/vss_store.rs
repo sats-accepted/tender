@@ -30,6 +30,7 @@ use lightning::util::persist::{
 };
 use lightning::util::ser::{Readable, Writeable};
 use prost::Message;
+use tokio_util::sync::CancellationToken;
 use vss_client::client::VssClient;
 use vss_client::error::VssError;
 use vss_client::headers::sigs_auth::SigsAuthProvider;
@@ -99,6 +100,62 @@ const VSS_SCHEMA_VERSION_KEY: &str = "vss_schema_version";
 // would hit a blocking case
 const INTERNAL_RUNTIME_WORKERS: usize = 2;
 
+#[derive(Clone)]
+pub(super) enum VssRuntime {
+    Handle(tokio::runtime::Handle),
+    Owned(Arc<StoreRuntime>),
+}
+
+impl VssRuntime {
+    pub(super) fn handle(&self) -> &tokio::runtime::Handle {
+        match self {
+            Self::Handle(handle) => handle,
+            Self::Owned(runtime) => runtime.handle(),
+        }
+    }
+}
+
+struct VssStoreDropGuard {
+    lease: Arc<LeaseSession>,
+    shutdown: CancellationToken,
+    runtime: VssRuntime,
+}
+
+impl Drop for VssStoreDropGuard {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        self.lease.abort_renewal();
+    }
+}
+
+/// Releases an acquired lease if `VssStore::new_async` is dropped before delivering the store.
+struct PendingStore(Option<(VssStoreInner, VssRuntime, Arc<Logger>)>);
+
+impl PendingStore {
+    fn take(mut self) -> (VssStoreInner, VssRuntime, Arc<Logger>) {
+        self.0.take().expect("pending store taken once")
+    }
+}
+
+impl Drop for PendingStore {
+    fn drop(&mut self) {
+        if let Some((inner, runtime, logger)) = self.0.take() {
+            let handle = runtime.handle().clone();
+            handle.spawn(async move {
+                // Keep `VssRuntime::Owned` alive while `release` aborts renewal and sends release.
+                let _runtime = runtime;
+                if let Err(e) = inner.lease.release(&inner.release_client).await {
+                    log_error!(
+                        logger,
+                        "Failed to release the VSS lease after abandoned setup: {}",
+                        e
+                    );
+                }
+            });
+        }
+    }
+}
+
 /// A [`KVStore`] implementation that writes to and reads from a [VSS] backend.
 ///
 /// Building a store takes a lease on it, which fences off every earlier instance. See
@@ -108,13 +165,91 @@ const INTERNAL_RUNTIME_WORKERS: usize = 2;
 #[derive(Clone)]
 pub struct VssStore {
     pub(super) inner: Arc<VssStoreInner>,
-    // A VSS-internal runtime that drives VSS I/O independently from the node runtime.
-    internal_runtime: Option<Arc<StoreRuntime>>,
+    drop_guard: Arc<VssStoreDropGuard>,
     logger: Arc<Logger>,
 }
 
 impl VssStore {
+    fn resolve_runtime(
+        runtime_handle: Option<tokio::runtime::Handle>,
+        logger: &Logger,
+    ) -> Result<VssRuntime, VssStoreBuildError> {
+        match runtime_handle {
+            Some(handle) => {
+                if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                    return Err(VssStoreBuildError::UnsupportedRuntime);
+                }
+                Ok(VssRuntime::Handle(handle))
+            }
+            None => {
+                let owned =
+                    StoreRuntime::new("ldk-node-vss-runtime", INTERNAL_RUNTIME_WORKERS, "VSS")
+                        .map_err(|e| {
+                            log_error!(logger, "{}", e);
+                            VssStoreBuildError::StoreSetupFailed
+                        })?;
+                Ok(VssRuntime::Owned(Arc::new(owned)))
+            }
+        }
+    }
+
     pub(crate) fn new(
+        base_url: String,
+        store_id: String,
+        vss_seed: [u8; 32],
+        header_provider: Arc<dyn VssHeaderProvider>,
+        logger: Arc<Logger>,
+        mut options: VssOptions,
+    ) -> Result<Self, VssStoreBuildError> {
+        let runtime = Self::resolve_runtime(options.runtime_handle.take(), &logger)?;
+        let handle = runtime.handle().clone();
+        let fut = Self::new_with_runtime(
+            runtime,
+            base_url,
+            store_id,
+            vss_seed,
+            header_provider,
+            Arc::clone(&logger),
+            options,
+        );
+        match tokio::runtime::Handle::try_current() {
+            Ok(current)
+                if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            }
+            Ok(_) => std::thread::scope(|scope| scope.spawn(|| handle.block_on(fut)).join())
+                .map_err(|_| {
+                    log_error!(logger, "VSS setup thread panicked");
+                    VssStoreBuildError::StoreSetupFailed
+                })?,
+            Err(_) => handle.block_on(fut),
+        }
+    }
+
+    pub(crate) async fn new_async(
+        base_url: String,
+        store_id: String,
+        vss_seed: [u8; 32],
+        header_provider: Arc<dyn VssHeaderProvider>,
+        logger: Arc<Logger>,
+        mut options: VssOptions,
+    ) -> Result<Self, VssStoreBuildError> {
+        let runtime = Self::resolve_runtime(options.runtime_handle.take(), &logger)?;
+        Self::new_with_runtime(
+            runtime,
+            base_url,
+            store_id,
+            vss_seed,
+            header_provider,
+            logger,
+            options,
+        )
+        .await
+    }
+
+    async fn new_with_runtime(
+        runtime: VssRuntime,
         base_url: String,
         store_id: String,
         vss_seed: [u8; 32],
@@ -122,15 +257,6 @@ impl VssStore {
         logger: Arc<Logger>,
         options: VssOptions,
     ) -> Result<Self, VssStoreBuildError> {
-        let internal_runtime = Arc::new(
-            StoreRuntime::new("ldk-node-vss-runtime", INTERNAL_RUNTIME_WORKERS, "VSS").map_err(
-                |e| {
-                    log_error!(logger, "{}", e);
-                    VssStoreBuildError::StoreSetupFailed
-                },
-            )?,
-        );
-
         let (data_encryption_key, obfuscation_master_key) =
             derive_data_encryption_and_obfuscation_keys(&vss_seed);
         let key_obfuscator = KeyObfuscator::new(obfuscation_master_key);
@@ -157,10 +283,12 @@ impl VssStore {
         let release_client = new_client(lazy_removal_retry_policy());
         let renew_client = new_client(renew_retry_policy());
 
-        let runtime_handle = internal_runtime.handle().clone();
+        let setup_runtime = runtime.clone();
         let setup_logger = Arc::clone(&logger);
-        let setup = async move {
-            let freshness = Freshness::read_cell(options.freshness, &base_url, &store_id).await?;
+        let setup = runtime.handle().spawn(async move {
+            let freshness =
+                Freshness::read_cell(options.freshness, &base_url, &store_id, &setup_runtime)
+                    .await?;
             let lease = AcquiredLease::acquire(
                 &setup_client,
                 &base_url,
@@ -182,7 +310,10 @@ impl VssStore {
                 entropy_source,
                 freshness,
             );
-            if let Err(e) = inner.open(&setup_client, initialized, store_epoch).await {
+            if let Err(e) = inner
+                .open(&setup_client, &setup_runtime, initialized, store_epoch)
+                .await
+            {
                 // Nothing has started that could still write. A store in use has a successor,
                 // which the server would not let us release.
                 if !matches!(e, VssStoreBuildError::KVStoreAlreadyInUse { .. }) {
@@ -200,19 +331,24 @@ impl VssStore {
             // the lease of a store that no host holds yet.
             inner
                 .lease
-                .start_renewal(renew_client, &tokio::runtime::Handle::current());
-            Ok(inner)
-        };
-        let inner =
-            std::thread::scope(|scope| scope.spawn(|| runtime_handle.block_on(setup)).join())
-                .map_err(|_| {
-                    log_error!(logger, "VSS setup task panicked");
-                    VssStoreBuildError::StoreSetupFailed
-                })??;
+                .start_renewal(renew_client, setup_runtime.handle());
+            Ok(PendingStore(Some((inner, setup_runtime, setup_logger))))
+        });
 
+        let pending = setup.await.map_err(|e| {
+            log_error!(logger, "VSS setup task failed: {}", e);
+            VssStoreBuildError::StoreSetupFailed
+        })??;
+        let (inner, runtime, logger) = pending.take();
+        let inner = Arc::new(inner);
+        let drop_guard = Arc::new(VssStoreDropGuard {
+            lease: Arc::clone(&inner.lease),
+            shutdown: CancellationToken::new(),
+            runtime,
+        });
         Ok(Self {
-            inner: Arc::new(inner),
-            internal_runtime: Some(internal_runtime),
+            inner,
+            drop_guard,
             logger,
         })
     }
@@ -245,20 +381,15 @@ impl VssStore {
             return Err(VssReleaseError::NotQuiescent);
         }
         let inner = Arc::clone(&self.inner);
-        let task = self
-            .internal_runtime()
-            .spawn(async move { inner.lease.release(&inner.release_client).await });
+        let drop_guard = Arc::clone(&self.drop_guard);
+        let handle = drop_guard.runtime.handle().clone();
+        let task = handle.spawn(async move {
+            let _drop_guard = drop_guard;
+            inner.lease.release(&inner.release_client).await
+        });
         task.await.map_err(|e| VssReleaseError::TaskFailed {
             message: e.to_string(),
         })?
-    }
-
-    fn internal_runtime(&self) -> Arc<StoreRuntime> {
-        Arc::clone(
-            self.internal_runtime
-                .as_ref()
-                .expect("VSS runtime must be available"),
-        )
     }
     /// Returns a [`VssStoreBuilder`] allowing to build a [`VssStore`].
     pub fn builder(
@@ -310,9 +441,10 @@ impl KVStore for VssStore {
         let key = key.to_string();
         let locking_key = self.build_locking_key(&primary_namespace, &secondary_namespace, &key);
         let inner = Arc::clone(&self.inner);
-        let runtime = self.internal_runtime();
+        let drop_guard = Arc::clone(&self.drop_guard);
         async move {
-            let task = runtime.spawn(async move {
+            let _drop_guard = drop_guard;
+            let task = _drop_guard.runtime.handle().spawn(async move {
                 inner
                     .read_verified(
                         &inner.data_client,
@@ -350,17 +482,23 @@ impl KVStore for VssStore {
         let secondary_namespace = secondary_namespace.to_string();
         let key = key.to_string();
         let inner = Arc::clone(&self.inner);
-        let runtime = self.internal_runtime();
+        let drop_guard = Arc::clone(&self.drop_guard);
         async move {
+            let _drop_guard = drop_guard;
             let (in_flight, inner_lock_ref, locking_key, version) = prepared?;
             let lease = Arc::clone(&inner.lease);
             let pending = inner.freshness.pending_ack();
             let send = pending.state();
-            let task = runtime.spawn(async move {
+            let runtime = _drop_guard.runtime.clone();
+            let handle = runtime.handle().clone();
+            let shutdown = _drop_guard.shutdown.clone();
+            let task = handle.spawn(async move {
                 let _in_flight = in_flight;
                 inner
                     .write_internal(
                         &inner.data_client,
+                        &runtime,
+                        &shutdown,
                         inner_lock_ref,
                         locking_key,
                         version,
@@ -393,6 +531,8 @@ impl KVStore for VssStore {
         } else {
             self.inner.lease.admit().map(Some)
         };
+        let cell_runtime = (!lazy).then(|| self.drop_guard.runtime.clone());
+        let shutdown = (!lazy).then(|| self.drop_guard.shutdown.clone());
         let prepared = admitted.map(|in_flight| {
             let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
             let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
@@ -427,6 +567,8 @@ impl KVStore for VssStore {
                 inner
                     .remove_internal(
                         client,
+                        cell_runtime.as_ref(),
+                        shutdown.as_ref(),
                         inner_lock_ref,
                         locking_key,
                         version,
@@ -441,19 +583,29 @@ impl KVStore for VssStore {
             (removal, pending)
         });
         let lease = Arc::clone(&self.inner.lease);
-        let runtime = self.internal_runtime();
+        let drop_guard = Arc::clone(&self.drop_guard);
         let logger = Arc::clone(&self.logger);
         async move {
             let (fut, pending) = prepared?;
             if lazy {
-                runtime.spawn(async move {
-                    if let Err(e) = fut.await {
-                        log_error!(logger, "Gave up on a lazy removal, its key stays: {}", e);
+                // Detached lazy removals do not hold `drop_guard`, so dropping the last store
+                // cancels them via `shutdown` instead of keeping them or an owned runtime alive.
+                let shutdown = drop_guard.shutdown.clone();
+                drop_guard.runtime.handle().spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => {},
+                        res = fut => {
+                            if let Err(e) = res {
+                                log_error!(logger, "Gave up on a lazy removal, its key stays: {}", e);
+                            }
+                        }
                     }
                 });
                 Ok(())
             } else {
-                let task = runtime.spawn(fut);
+                let _drop_guard = drop_guard;
+                let task = _drop_guard.runtime.handle().spawn(fut);
                 let result = task.await;
                 pending.acknowledge();
                 result.map_err(|e| lease.task_error(e))?
@@ -468,9 +620,10 @@ impl KVStore for VssStore {
         let primary_namespace = primary_namespace.to_string();
         let secondary_namespace = secondary_namespace.to_string();
         let inner = Arc::clone(&self.inner);
-        let runtime = self.internal_runtime();
+        let drop_guard = Arc::clone(&self.drop_guard);
         async move {
-            let task = runtime.spawn(async move {
+            let _drop_guard = drop_guard;
+            let task = _drop_guard.runtime.handle().spawn(async move {
                 inner
                     .list_internal(&inner.data_client, primary_namespace, secondary_namespace)
                     .await
@@ -495,9 +648,10 @@ impl PaginatedKVStore for VssStore {
         let primary_namespace = primary_namespace.to_string();
         let secondary_namespace = secondary_namespace.to_string();
         let inner = Arc::clone(&self.inner);
-        let runtime = self.internal_runtime();
+        let drop_guard = Arc::clone(&self.drop_guard);
         async move {
-            let task = runtime.spawn(async move {
+            let _drop_guard = drop_guard;
+            let task = _drop_guard.runtime.handle().spawn(async move {
                 inner
                     .list_paginated_internal(
                         &inner.data_client,
@@ -523,9 +677,12 @@ impl MigratableKVStore for VssStore {
     ) -> impl Future<Output = Result<Vec<(String, String, String)>, io::Error>> + 'static + Send
     {
         let inner = Arc::clone(&self.inner);
-        let runtime = self.internal_runtime();
+        let drop_guard = Arc::clone(&self.drop_guard);
         async move {
-            let task = runtime
+            let _drop_guard = drop_guard;
+            let task = _drop_guard
+                .runtime
+                .handle()
                 .spawn(async move { inner.list_all_keys_internal(&inner.data_client).await });
             task.await.map_err(|e| {
                 io::Error::new(
@@ -533,16 +690,6 @@ impl MigratableKVStore for VssStore {
                     format!("VSS runtime task failed: {}", e),
                 )
             })?
-        }
-    }
-}
-
-impl Drop for VssStore {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.internal_runtime.take() {
-            if let Ok(runtime) = Arc::try_unwrap(runtime) {
-                runtime.shutdown_background();
-            }
         }
     }
 }
@@ -885,6 +1032,8 @@ impl VssStoreInner {
     async fn write_internal(
         &self,
         client: &VssClient<CustomRetryPolicy>,
+        runtime: &VssRuntime,
+        shutdown: &CancellationToken,
         inner_lock_ref: Arc<tokio::sync::Mutex<u64>>,
         locking_key: String,
         version: u64,
@@ -905,54 +1054,74 @@ impl VssStoreInner {
         let slot = Slot::route(&primary_namespace, &secondary_namespace, &key)?;
         let claim = self.freshness.claim(slot, false).await;
         let claimed = claim.as_ref().map(|claim| &claim.slot);
-        self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
-            if let Some(slot) = claimed {
-                let name = format!("{}/{}/{}", primary_namespace, secondary_namespace, key);
-                let key_seq = key_seq(version);
-                return self
-                    .commit_money_state(client, slot, store_key, name, Some(buf), key_seq, send)
-                    .await;
+        let work =
+            self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
+                if let Some(slot) = claimed {
+                    let name = format!("{}/{}/{}", primary_namespace, secondary_namespace, key);
+                    let key_seq = key_seq(version);
+                    return self
+                        .commit_money_state(
+                            client,
+                            runtime,
+                            slot,
+                            store_key,
+                            name,
+                            Some(buf),
+                            key_seq,
+                            send,
+                        )
+                        .await;
+                }
+                self.lease.check_held()?;
+                let expected = self.expected_version(client, &store_key).await?;
+                let sealed = expected.unwrap_or(0).checked_add(1).ok_or_else(|| {
+                    let msg = format!("The version of key {} is exhausted", store_key);
+                    Error::new(ErrorKind::InvalidData, msg)
+                })?;
+                let value = self.seal(&store_key, sealed, buf);
+                let request = PutObjectRequest {
+                    store_id: self.store_id.clone(),
+                    global_version: None,
+                    transaction_items: vec![KeyValue {
+                        key: store_key.clone(),
+                        version: expected.unwrap_or(0),
+                        value,
+                        key_seq: Some(key_seq(version)),
+                    }],
+                    delete_items: vec![],
+                    lease_epoch: Some(self.lease.epoch()),
+                };
+
+                self.lease.check_held()?;
+                let result = client.put_object(&request).await;
+                self.versions
+                    .settle(&store_key, expected, Mutation::Put, &result);
+                result.map_err(|e| {
+                    let context = format!(
+                        "Failed to write to key {}/{}/{}",
+                        primary_namespace, secondary_namespace, key
+                    );
+                    self.lease.mutation_error(e, context)
+                })?;
+
+                Ok(())
+            });
+        if claimed.is_some() {
+            work.await
+        } else {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Ok(()),
+                res = work => res,
             }
-            self.lease.check_held()?;
-            let expected = self.expected_version(client, &store_key).await?;
-            let sealed = expected.unwrap_or(0).checked_add(1).ok_or_else(|| {
-                let msg = format!("The version of key {} is exhausted", store_key);
-                Error::new(ErrorKind::InvalidData, msg)
-            })?;
-            let value = self.seal(&store_key, sealed, buf);
-            let request = PutObjectRequest {
-                store_id: self.store_id.clone(),
-                global_version: None,
-                transaction_items: vec![KeyValue {
-                    key: store_key.clone(),
-                    version: expected.unwrap_or(0),
-                    value,
-                    key_seq: Some(key_seq(version)),
-                }],
-                delete_items: vec![],
-                lease_epoch: Some(self.lease.epoch()),
-            };
-
-            self.lease.check_held()?;
-            let result = client.put_object(&request).await;
-            self.versions
-                .settle(&store_key, expected, Mutation::Put, &result);
-            result.map_err(|e| {
-                let context = format!(
-                    "Failed to write to key {}/{}/{}",
-                    primary_namespace, secondary_namespace, key
-                );
-                self.lease.mutation_error(e, context)
-            })?;
-
-            Ok(())
-        })
-        .await
+        }
     }
 
     async fn remove_internal(
         &self,
         client: &VssClient<CustomRetryPolicy>,
+        runtime: Option<&VssRuntime>,
+        shutdown: Option<&CancellationToken>,
         inner_lock_ref: Arc<tokio::sync::Mutex<u64>>,
         locking_key: String,
         version: u64,
@@ -978,24 +1147,35 @@ impl VssStoreInner {
         };
         let claimed = claim.as_ref().map(|claim| &claim.slot);
 
-        self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
-            let name = format!("{}/{}/{}", primary_namespace, secondary_namespace, key);
-            if let Some(slot) = claimed {
-                let key_seq = key_seq(version);
-                return self
-                    .commit_money_state(client, slot, store_key, name, None, key_seq, send)
-                    .await;
-            }
-            // Removing a key the manifest requires would leave a store that no start accepts.
-            if lazy && slot.is_some_and(|slot| self.freshness.requires(&slot)) {
-                return Ok(());
-            }
-            self.lease.check_held()?;
-            let expected = self.expected_version(client, &store_key).await?;
-            self.delete_target(client, store_key, name, expected, key_seq(version))
-                .await
-        })
-        .await
+        let work =
+            self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
+                let name = format!("{}/{}/{}", primary_namespace, secondary_namespace, key);
+                if let Some(slot) = claimed {
+                    let key_seq = key_seq(version);
+                    let runtime = runtime.expect("non-lazy money-state removal requires runtime");
+                    return self
+                        .commit_money_state(
+                            client, runtime, slot, store_key, name, None, key_seq, send,
+                        )
+                        .await;
+                }
+                // Removing a key the manifest requires would leave a store that no start accepts.
+                if lazy && slot.is_some_and(|slot| self.freshness.requires(&slot)) {
+                    return Ok(());
+                }
+                self.lease.check_held()?;
+                let expected = self.expected_version(client, &store_key).await?;
+                self.delete_target(client, store_key, name, expected, key_seq(version))
+                    .await
+            });
+        match shutdown {
+            Some(shutdown) if claimed.is_none() => tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Ok(()),
+                res = work => res,
+            },
+            _ => work.await,
+        }
     }
 
     pub(super) async fn delete_target(
@@ -1474,6 +1654,8 @@ pub enum VssStoreBuildError {
     ///
     /// [`CryptoProvider`]: rustls::crypto::CryptoProvider
     TlsCryptoProviderMissing,
+    /// The caller-supplied Tokio runtime is not multi-threaded.
+    UnsupportedRuntime,
 }
 
 impl fmt::Display for VssStoreBuildError {
@@ -1528,6 +1710,9 @@ impl fmt::Display for VssStoreBuildError {
                 write!(f, "VSS {} failed: {}", operation, message)
             }
             Self::TlsCryptoProviderMissing => write!(f, "No rustls CryptoProvider is installed"),
+            Self::UnsupportedRuntime => {
+                write!(f, "The supplied Tokio runtime is not multi-threaded")
+            }
         }
     }
 }
@@ -1539,6 +1724,7 @@ pub(crate) struct VssOptions {
     pub(crate) lease: LeaseOptions,
     pub(crate) max_response_body_size: Option<usize>,
     pub(crate) freshness: Option<FreshnessOptions>,
+    pub(crate) runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 /// A builder for a [`VssStore`] instance.
@@ -1590,16 +1776,28 @@ impl VssStoreBuilder {
         self
     }
 
-    /// Sets a callback run once, on one of the store's threads, if the lease is lost.
+    /// Sets a callback run once, on the store's runtime, if the lease is lost.
     ///
-    /// The store then panics on that thread. A host that does not build with `panic = "abort"` must
-    /// halt or reset the device from this callback. A loss that
-    /// [`VssStore::release_if_quiescent`] finds is only returned from it.
+    /// The callback must not block a Tokio worker thread. The store then panics on that task. A
+    /// host that does not build with `panic = "abort"` must halt or reset the device from this
+    /// callback. A loss that [`VssStore::release_if_quiescent`] finds is only returned from it.
     pub fn set_on_lease_lost(
         &mut self,
         on_lease_lost: Arc<dyn Fn(VssLeaseLost) + Send + Sync>,
     ) -> &mut Self {
         self.options.lease.on_lease_lost = Some(on_lease_lost);
+        self
+    }
+
+    /// Runs the store's tasks on `handle` instead of spawning an internal `StoreRuntime`.
+    ///
+    /// `handle` must belong to a multi-threaded Tokio runtime; otherwise building fails with
+    /// [`VssStoreBuildError::UnsupportedRuntime`]. Hosts with a bounded blocking pool must reserve
+    /// headroom beyond concurrent synchronous `Node` calls for nested `spawn_blocking` work
+    /// (VSS hostname DNS lookups, RGS graph updates, and any synchronous `build_with_*` calls on a
+    /// multi-threaded worker).
+    pub fn set_runtime(&mut self, handle: tokio::runtime::Handle) -> &mut Self {
+        self.options.runtime_handle = Some(handle);
         self
     }
 
@@ -1624,21 +1822,10 @@ impl VssStoreBuilder {
         Self { logger, ..self }
     }
 
-    /// Builds a [`VssStore`] with the simple signature-based authentication scheme.
-    ///
-    /// `fixed_headers` are included as it is in all the requests made to VSS and LNURL auth
-    /// server.
-    ///
-    /// **Caution**: VSS support is in **alpha** and is considered experimental. Using VSS (or any
-    /// remote persistence) may cause LDK to panic if persistence failures are unrecoverable, i.e.,
-    /// if they remain unresolved after internal retries are exhausted.
-    ///
-    /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
-    /// [LNURL-auth]: https://github.com/lnurl/luds/blob/luds/04.md
-    pub fn build_with_sigs_auth(
+    fn derive_sigs_auth_provider(
         &self,
         fixed_headers: HashMap<String, String>,
-    ) -> Result<VssStore, VssStoreBuildError> {
+    ) -> Result<Arc<dyn VssHeaderProvider>, VssStoreBuildError> {
         let secp_ctx = Secp256k1::new();
         let seed_bytes = self.node_entropy.to_seed_bytes();
         let vss_xprv = Xpriv::new_master(self.network, &seed_bytes)
@@ -1663,8 +1850,64 @@ impl VssStoreBuilder {
             )
             .map_err(|_| VssStoreBuildError::KeyDerivationFailed)?;
 
-        let auth_provider = SigsAuthProvider::new(sigs_auth_xprv.private_key, fixed_headers);
-        self.build_with_header_provider(Arc::new(auth_provider))
+        Ok(Arc::new(SigsAuthProvider::new(
+            sigs_auth_xprv.private_key,
+            fixed_headers,
+        )))
+    }
+
+    fn derive_vss_seed_and_crypto(&self) -> Result<[u8; 32], VssStoreBuildError> {
+        let seed_bytes = self.node_entropy.to_seed_bytes();
+        let vss_xprv = Xpriv::new_master(self.network, &seed_bytes)
+            .map_err(|_| VssStoreBuildError::KeyDerivationFailed)
+            .and_then(|master| {
+                master
+                    .derive_priv(
+                        &Secp256k1::new(),
+                        &[ChildNumber::Hardened {
+                            index: VSS_HARDENED_CHILD_INDEX,
+                        }],
+                    )
+                    .map_err(|_| VssStoreBuildError::KeyDerivationFailed)
+            })?;
+
+        let vss_seed_bytes: [u8; 32] = vss_xprv.private_key.secret_bytes();
+
+        // Setting up the store already issues requests to the VSS server, which requires a
+        // `CryptoProvider` to be available for TLS connections.
+        optionally_install_rustls_cryptoprovider()
+            .ok_or(VssStoreBuildError::TlsCryptoProviderMissing)?;
+
+        Ok(vss_seed_bytes)
+    }
+
+    /// Builds a [`VssStore`] with the simple signature-based authentication scheme.
+    ///
+    /// `fixed_headers` are included as it is in all the requests made to VSS and LNURL auth
+    /// server.
+    ///
+    /// **Caution**: VSS support is in **alpha** and is considered experimental. Using VSS (or any
+    /// remote persistence) may cause LDK to panic if persistence failures are unrecoverable, i.e.,
+    /// if they remain unresolved after internal retries are exhausted.
+    ///
+    /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
+    /// [LNURL-auth]: https://github.com/lnurl/luds/blob/luds/04.md
+    pub fn build_with_sigs_auth(
+        &self,
+        fixed_headers: HashMap<String, String>,
+    ) -> Result<VssStore, VssStoreBuildError> {
+        let auth_provider = self.derive_sigs_auth_provider(fixed_headers)?;
+        self.build_with_header_provider(auth_provider)
+    }
+
+    /// Async [`Self::build_with_sigs_auth`], awaiting setup on the store's runtime without
+    /// occupying a blocking thread.
+    pub async fn build_with_sigs_auth_async(
+        &self,
+        fixed_headers: HashMap<String, String>,
+    ) -> Result<VssStore, VssStoreBuildError> {
+        let auth_provider = self.derive_sigs_auth_provider(fixed_headers)?;
+        self.build_with_header_provider_async(auth_provider).await
     }
 
     /// Builds a [`VssStore`] with [LNURL-auth] based authentication scheme as default method for
@@ -1738,6 +1981,15 @@ impl VssStoreBuilder {
         self.build_with_header_provider(header_provider)
     }
 
+    /// Async [`Self::build_with_fixed_headers`].
+    pub async fn build_with_fixed_headers_async(
+        &self,
+        fixed_headers: HashMap<String, String>,
+    ) -> Result<VssStore, VssStoreBuildError> {
+        let header_provider = Arc::new(FixedHeaders::new(fixed_headers));
+        self.build_with_header_provider_async(header_provider).await
+    }
+
     /// Builds a [`VssStore`] with [`VssHeaderProvider`].
     ///
     /// Any headers provided by `header_provider` will be attached to every request made to VSS.
@@ -1751,27 +2003,7 @@ impl VssStoreBuilder {
         &self,
         header_provider: Arc<dyn VssHeaderProvider>,
     ) -> Result<VssStore, VssStoreBuildError> {
-        let seed_bytes = self.node_entropy.to_seed_bytes();
-        let vss_xprv = Xpriv::new_master(self.network, &seed_bytes)
-            .map_err(|_| VssStoreBuildError::KeyDerivationFailed)
-            .and_then(|master| {
-                master
-                    .derive_priv(
-                        &Secp256k1::new(),
-                        &[ChildNumber::Hardened {
-                            index: VSS_HARDENED_CHILD_INDEX,
-                        }],
-                    )
-                    .map_err(|_| VssStoreBuildError::KeyDerivationFailed)
-            })?;
-
-        let vss_seed_bytes: [u8; 32] = vss_xprv.private_key.secret_bytes();
-
-        // Setting up the store already issues requests to the VSS server, which requires a
-        // `CryptoProvider` to be available for TLS connections.
-        optionally_install_rustls_cryptoprovider()
-            .ok_or(VssStoreBuildError::TlsCryptoProviderMissing)?;
-
+        let vss_seed_bytes = self.derive_vss_seed_and_crypto()?;
         VssStore::new(
             self.vss_url.clone(),
             self.store_id.clone(),
@@ -1780,6 +2012,24 @@ impl VssStoreBuilder {
             Arc::clone(&self.logger),
             self.options.clone(),
         )
+    }
+
+    /// Async [`Self::build_with_header_provider`], awaiting setup on the store's runtime without
+    /// occupying a blocking thread.
+    pub async fn build_with_header_provider_async(
+        &self,
+        header_provider: Arc<dyn VssHeaderProvider>,
+    ) -> Result<VssStore, VssStoreBuildError> {
+        let vss_seed_bytes = self.derive_vss_seed_and_crypto()?;
+        VssStore::new_async(
+            self.vss_url.clone(),
+            self.store_id.clone(),
+            vss_seed_bytes,
+            header_provider,
+            Arc::clone(&self.logger),
+            self.options.clone(),
+        )
+        .await
     }
 }
 

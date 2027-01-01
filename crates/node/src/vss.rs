@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tender_ldk_engine::io::vss_store::{
     FreshnessCell, FreshnessStartMode, LeasePolicy, VssLeaseLost, VssStartMode, VssStore,
 };
+use tokio::runtime::Handle;
 
 use crate::{Mnemonic, Network, StartError, VssUrl, ldk_network};
 
@@ -24,11 +25,12 @@ pub struct VssConfig {
 }
 
 impl VssConfig {
-    /// Opens the store and takes its lease. Blocks, so not for a runtime's worker.
-    pub(crate) fn open(
+    /// Opens the store and takes its lease on `runtime` without occupying a blocking thread.
+    pub(crate) async fn open_async(
         self,
         network: Network,
         mnemonic: &Mnemonic,
+        runtime: Handle,
         on_lease_lost: Arc<dyn Fn(VssLeaseLost) + Send + Sync>,
     ) -> Result<VssStore, StartError> {
         let store_id = mnemonic
@@ -41,6 +43,7 @@ impl VssConfig {
             ldk_network(network),
         );
         builder
+            .set_runtime(runtime)
             .set_lease_policy(self.lease_policy)
             .set_start_mode(self.start_mode)
             .set_on_lease_lost(on_lease_lost);
@@ -51,7 +54,8 @@ impl VssConfig {
             builder.set_max_response_body_size(limit);
         }
         builder
-            .build_with_sigs_auth(self.headers)
+            .build_with_sigs_auth_async(self.headers)
+            .await
             .map_err(|source| StartError::OpenVssStore {
                 url: self.url,
                 source: Box::new(source),

@@ -280,10 +280,15 @@ the `VssStoreBuildError` named below.
 
 ### Opt-in `FreshnessCell`, write order and write classes
 
-- **Trait**: `FreshnessCell`, with `read` and `write` keyed by
-  `StoreIdentity`. `tender-ldk-engine` owns it and its types
+- **Trait**: `FreshnessCell`, with async `read` and `write` methods returning
+  `Pin<Box<dyn Future<...> + Send + 'a>>` keyed by `StoreIdentity`.
+  `tender-ldk-engine` owns it and its types
   (`tender_ldk_engine::io::vss_store`), and `tender-node` re-exports them
-  (`tender_node::io::vss_store`).
+  (`tender_node::io::vss_store`). Implementations must not block a Tokio worker
+  thread. When used on a caller-supplied runtime that may shut down while a
+  write is in flight, implementations must serialise physical writes in
+  submission order (for example via a dedicated FIFO storage thread) or the
+  host must stop and drain the store before dropping its runtime.
 - **Failure-atomicity and durability contract**: `write` must be both
   **failure-atomic** (crash, reset or power loss during `write` leaves either
   the complete previous or complete new `FreshnessCellState`, never torn or
@@ -317,10 +322,11 @@ the `VssStoreBuildError` named below.
     money-state writes or money-state non-lazy removes, `VssStore` commits
     `[target, vss_freshness_manifest]` (or `transaction_items:
     [vss_freshness_manifest], delete_items: [target]` if `target` exists) with
-    `global_version: None` on `VssStore`'s internal executor. **Only after VSS
+    `global_version: None` on `VssStore`'s runtime. **Only after VSS
     acknowledges success** does `VssStore` update its cached per-key versions
-    and call `cell.write(id, Active(FreshnessMark(E, new_seq, new_lineage)))`,
-    **before returning `Ok(())` to LDK or the caller**.
+    and spawn `cell.write(id, Active(FreshnessMark(E, new_seq, new_lineage)))`
+    outside store-drop cancellation, **before returning `Ok(())` to LDK or the
+    caller**.
   - **In-process monotonic cell guard**: `VssStore` serialises cell writes
     in-process per `StoreIdentity` and reads the cell inside that critical
     section before writing. On normal writes, it refuses with

@@ -449,10 +449,10 @@ across two keyspaces and double the internal runtimes and connections of
     `VssLeaseLost`. Halting on `VssLeaseLost` alone does not cover a frozen
     freshness gate, which it does not report (spec 06, Failure modes).
   - For a host that does not abort on panic, the store first calls the host's
-    `on_lease_lost` callback, once, on one of its own threads.
-    `Wallet::start_with_vss` requires it, and `Wallet::vss_lease_lost` then
-    reports the loss. A loss first found by `ReleaseLease` is only returned
-    from the release.
+    `on_lease_lost` callback, once, on the store's Tokio runtime (the callback
+    must not block a Tokio worker thread). `Wallet::start_with_vss` requires
+    it, and `Wallet::vss_lease_lost` then reports the loss. A loss first found
+    by `ReleaseLease` is only returned from the release.
 - **Quiescence before `ReleaseLease` (clean shutdown and startup-failure
   cleanup)**:
   1. **Before `Node::start`** (setup, schema, or freshness refusal), no LDK
@@ -562,10 +562,16 @@ Hard constraints:
   device immediately on `VssLeaseLost`.
 - Neither `Wallet::start_with_vss` nor `Wallet::start_with_store` requires
   local storage or a data directory.
-- LDK Node's `VssStore` spawns an internal two-worker `StoreRuntime` plus a
-  scoped setup thread (External evidence). A custom `PaginatedKVStore` can
-  avoid `VssStore`'s extra threads, but not LDK Node's requirement for
-  multi-threaded Tokio (spec 04).
+- `VssStoreBuilder::set_runtime` runs `VssStore` directly on a caller-supplied
+  multi-threaded Tokio runtime with no internal `StoreRuntime` and no scoped
+  setup thread (`Wallet::start_with_vss` and `Builder::build_with_vss_store*`
+  supply the node's runtime handle automatically, and `Wallet::start_with_vss`
+  opens the store asynchronously before entering `spawn_blocking`). Hosts with
+  a bounded blocking pool must reserve headroom beyond concurrent synchronous
+  `Node` calls for nested `spawn_blocking` work (VSS hostname DNS lookups, RGS
+  graph updates, and any synchronous `build_with_*` calls on a multi-threaded
+  worker). Standalone `VssStoreBuilder` callers that do not call `set_runtime`
+  keep the internal two-worker `StoreRuntime` fallback.
 
 ## External evidence
 
@@ -591,20 +597,22 @@ Hard constraints:
   `BuildError::KVStoreSetupFailed` (`src/builder.rs:931-933`).
 - **`VssStore` encryption, runtime and retries** (`crates/ldk-engine`, checked
   2027-01-01; `crates/ldk-engine/src/io/vss_store.rs`): the `V1` schema
-  obfuscates `primary#secondary` and `key` (`:637-670`), passes the obfuscated
-  key as AAD (`:824, 839`), and derives encryption and obfuscation keys by
-  HMAC-SHA256 from `vss_seed` (`:1211-1224`). The only schema it accepts is
-  `V1` (`:1298-1320`). `build_with_sigs_auth` (`:1638-1665`) derives the seed
-  at BIP32 `m/877'` (`VSS_HARDENED_CHILD_INDEX`, `:94`) and `SigsAuthProvider`
-  at `m/877'/139'` (`:95`). The store spawns a two-worker `StoreRuntime`
-  (`:100, 126`), paginates at `PAGE_SIZE = 50` (`:89`), and retries up to 100
-  attempts or 180 s of accumulated delay, except on missing-key,
-  invalid-request, conflict, version-mismatch, lease, authentication and
-  oversized-response errors (`:1230-1267`). Its builder warns that an
-  unrecoverable persistence failure may panic LDK (`:1632-1634`).
+  obfuscates `primary#secondary` and `key`, passes the obfuscated key as AAD,
+  and derives encryption and obfuscation keys by HMAC-SHA256 from `vss_seed`.
+  The only schema it accepts is `V1`. `build_with_sigs_auth` derives the seed
+  at BIP32 `m/877'` (`VSS_HARDENED_CHILD_INDEX`) and `SigsAuthProvider` at
+  `m/877'/139'`. With `VssStoreBuilder::set_runtime`, the store runs on the
+  supplied multi-threaded Tokio `Handle` (`UnsupportedRuntime` otherwise) and
+  cleans up periodic renewal and detached lazy removals when the last store
+  clone and returned operation futures drop; without `set_runtime`, it falls
+  back to an internal two-worker `StoreRuntime`. It paginates at
+  `PAGE_SIZE = 50`, and retries up to 100 attempts or 180 s of accumulated
+  delay, except on missing-key, invalid-request, conflict, version-mismatch,
+  lease, authentication and oversized-response errors. Its builder warns that
+  an unrecoverable persistence failure may panic LDK.
 - **`vss_seed_bytes` derivation and `NodeEntropy` visibility**
   (`crates/ldk-engine`, checked 2027-01-01): `build_with_header_provider`
-  (`crates/ldk-engine/src/io/vss_store.rs:1750-1783`) derives `vss_seed_bytes`
+  (`crates/ldk-engine/src/io/vss_store.rs:1977-2008`) derives `vss_seed_bytes`
   via `Xpriv::new_master(network, node_entropy.to_seed_bytes())` at `m/877'`.
   `NodeEntropy::to_seed_bytes` is `pub(crate)`
   (`crates/ldk-engine/src/entropy.rs:55`), so an embedder cannot read the seed
@@ -615,10 +623,10 @@ Hard constraints:
   returns `Error::NotRunning` on an unstarted node (`:960-976`), and the
   runtime aborts tasks that time out without reporting it
   (`src/runtime.rs:197-268`). `tender-ldk-engine`'s `shutdown()` returns
-  whether every task ended (`crates/ldk-engine/src/lib.rs:1056-1058`), and
-  `Node::stop_with_quiescence` reports it (`:1019-1038`).
+  whether every task ended (`crates/ldk-engine/src/lib.rs:1122-1124`), and
+  `Node::stop_with_quiescence` and `Node::stop_async` report it (`:1042-1091`).
 - **Empty store** (`crates/ldk-engine`, checked 2027-01-01): when
-  `ChannelManager` is not found (`crates/ldk-engine/src/builder.rs:1776-1795`),
+  `ChannelManager` is not found (`crates/ldk-engine/src/builder.rs:1794-1804`),
   `tender-ldk-engine` constructs a fresh one with no channels.
 - **`PostgresStore` lease precedent** (fork `6d3123f`, trimmed from
   `crates/ldk-engine`, checked 2026-12-31; `src/io/postgres_store/mod.rs:48-51,
@@ -631,10 +639,10 @@ Hard constraints:
 - **Lazy removals** (`crates/ldk-engine`, checked 2027-01-01;
   `crates/ldk-engine/src/io/vss_store.rs`): a `lazy: true` `remove` waits for a
   store-wide permit, then its key's lock, and goes over a second `VssClient`
-  (`:380-450, 155`), because a client sends everything over one connection, on
-  which a write waits for the answers to earlier requests (`:554-556`). It is
+  (`:516-610, 281`), because a client sends everything over one connection, on
+  which a write waits for the answers to earlier requests (`:697-699`). It is
   tried three times, 0.5 s and 1.5 s apart with up to 100 ms of jitter each
-  (`:1236-1238, 1245-1267`), and a failure is logged (`:450`).
+  (`:1391-1393, 1400-1422`), and a failure is logged (`:596`).
   `tender-ldk-engine` sets `maximum_pending_updates` to 100
   (`crates/ldk-engine/src/builder.rs:109`) and does not call
   `cleanup_stale_updates`.

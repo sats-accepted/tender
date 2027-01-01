@@ -1165,13 +1165,17 @@ impl Wallet {
     }
 
     /// [`Self::start_with_store`] on the `VssStore` that `vss` names, which the wallet builds,
-    /// leases and, at [`Self::stop`], releases (spec 05). The store's id derives from `mnemonic`
-    /// and the network.
+    /// leases and, at [`Self::stop`], releases on `runtime` (spec 05). The store's id derives from
+    /// `mnemonic` and the network.
     ///
-    /// `on_lease_lost` is called once, on one of the store's threads, if another instance takes
-    /// the lease; [`Self::vss_lease_lost`] then reports it. The store panics on that thread, so a
-    /// host that does not build with `panic = "abort"` must halt or reset the device from the
-    /// callback.
+    /// `on_lease_lost` is called once, on `runtime`, if another instance takes the lease;
+    /// [`Self::vss_lease_lost`] then reports it. The callback must not block a Tokio worker
+    /// thread. The store panics on that task, so a host that does not build with `panic = "abort"`
+    /// must halt or reset the device from the callback.
+    ///
+    /// Hosts with a bounded blocking pool must reserve headroom beyond concurrent synchronous
+    /// `Node` calls for nested `spawn_blocking` work (VSS hostname DNS lookups and RGS graph
+    /// updates).
     ///
     /// Without a `FreshnessCell` that has seen the store, only a start that creates the store
     /// lets [`Self::force_close_channel`] through (spec 06).
@@ -1193,9 +1197,17 @@ impl Wallet {
         if matches!(settings.log, LogSink::File { path: None, .. }) {
             return Err(StartError::DefaultLogSinkWithStore);
         }
-        Self::launched(settings, runtime, move |settings, handle| {
-            let store = vss.open(settings.network, &mnemonic, on_lease_lost)?;
-            match build_and_start(
+        let flavor = runtime.runtime_flavor();
+        if flavor != RuntimeFlavor::MultiThread {
+            return Err(StartError::Runtime { flavor });
+        }
+        let store = vss
+            .open_async(settings.network, &mnemonic, runtime.clone(), on_lease_lost)
+            .await?;
+        Self::launched(
+            settings,
+            runtime,
+            move |settings, handle| match build_and_start(
                 settings,
                 None,
                 &mnemonic,
@@ -1210,8 +1222,8 @@ impl Wallet {
                     handle.block_on(vss::release(&store, quiescent));
                     Err(*error)
                 }
-            }
-        })
+            },
+        )
         .await
     }
 

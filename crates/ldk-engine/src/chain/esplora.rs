@@ -32,7 +32,7 @@ use crate::fee_estimator::{
 use crate::fee_tiers::esplora_fee_rate;
 use crate::io::utils::update_and_persist_node_metrics;
 use crate::logger::{log_bytes, log_debug, log_error, log_trace, log_warn, LdkLogger, Logger};
-use crate::splice_watch::SpliceWatch;
+use crate::splice_watch::{DeferredConfirm, SpliceWatch};
 use crate::tx_broadcaster::SortedTransactions;
 use crate::types::{ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
 use crate::wallet::static_remote_sweep::SweepBackend;
@@ -388,23 +388,33 @@ impl EsploraChainSource {
         let sync_cman = Arc::clone(&channel_manager);
         let sync_cmon = Arc::clone(&chain_monitor);
         let sync_sweeper = Arc::clone(&output_sweeper);
-        let confirmables = vec![
-            &*sync_cman as &(dyn Confirm + Sync + Send),
-            &*sync_cmon as &(dyn Confirm + Sync + Send),
-            &*sync_sweeper as &(dyn Confirm + Sync + Send),
-            &*splice_watch as &(dyn Confirm + Sync + Send),
-        ];
+        if let Err(e) = splice_watch.apply_confirm_ops().await {
+            log_error!(self.logger, "Failed to persist the splice watches: {}", e);
+        }
+        let deferred_splice_watch = DeferredConfirm::new(Arc::clone(&splice_watch));
 
-        let timeout_fut = tokio::time::timeout(
-            Duration::from_secs(
-                self.sync_config
-                    .timeouts_config
-                    .lightning_wallet_sync_timeout_secs as u64,
-            ),
-            self.tx_sync.sync(confirmables),
-        );
         let now = Instant::now();
-        match timeout_fut.await {
+        let sync_res = {
+            let confirmables = vec![
+                &*sync_cman as &(dyn Confirm + Sync + Send),
+                &*sync_cmon as &(dyn Confirm + Sync + Send),
+                &*sync_sweeper as &(dyn Confirm + Sync + Send),
+                &deferred_splice_watch as &(dyn Confirm + Sync + Send),
+            ];
+            tokio::time::timeout(
+                Duration::from_secs(
+                    self.sync_config
+                        .timeouts_config
+                        .lightning_wallet_sync_timeout_secs as u64,
+                ),
+                self.tx_sync.sync(confirmables),
+            )
+            .await
+        };
+        if let Err(e) = splice_watch.apply_confirm_ops().await {
+            log_error!(self.logger, "Failed to persist the splice watches: {}", e);
+        }
+        match sync_res {
             Ok(res) => match res {
                 Ok(()) => {
                     log_debug!(

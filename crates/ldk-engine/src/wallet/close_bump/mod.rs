@@ -2585,6 +2585,28 @@ mod tests {
             }
         }
 
+        impl crate::io::BatchKVStore for ToggleFailStore {
+            fn write_batch(
+                &self,
+                ops: Vec<crate::io::BatchOp>,
+            ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+                let inner = Arc::clone(&self.inner);
+                let has_put = ops
+                    .iter()
+                    .any(|op| matches!(op, crate::io::BatchOp::Put { .. }));
+                let fail = has_put && self.fail_writes.load(Ordering::SeqCst);
+                async move {
+                    if fail {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "injected write failure",
+                        ));
+                    }
+                    crate::io::BatchKVStore::write_batch(&*inner, ops).await
+                }
+            }
+        }
+
         struct RecordingBroadcaster {
             calls: Mutex<Vec<Vec<Txid>>>,
         }
@@ -2650,6 +2672,7 @@ mod tests {
         where
             S: lightning::util::persist::KVStore
                 + lightning::util::persist::PaginatedKVStore
+                + crate::io::BatchKVStore
                 + Send
                 + Sync
                 + 'static,
@@ -2672,6 +2695,7 @@ mod tests {
         where
             S: lightning::util::persist::KVStore
                 + lightning::util::persist::PaginatedKVStore
+                + crate::io::BatchKVStore
                 + Send
                 + Sync
                 + 'static,
@@ -7403,6 +7427,16 @@ mod tests {
                 }
             }
 
+            impl crate::io::BatchKVStore for FailOnceNamespaceReadStore {
+                fn write_batch(
+                    &self,
+                    ops: Vec<crate::io::BatchOp>,
+                ) -> impl Future<Output = lightning::io::Result<()>> + 'static + Send
+                {
+                    self.inner.write_batch(ops)
+                }
+            }
+
             for fail_primary in [
                 crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
                 crate::io::CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -7757,6 +7791,35 @@ mod tests {
                        + Send {
                     self.inner
                         .list_paginated(primary_namespace, secondary_namespace, page_token)
+                }
+            }
+
+            impl crate::io::BatchKVStore for TxGraphPersistBarrierStore {
+                fn write_batch(
+                    &self,
+                    ops: Vec<crate::io::BatchOp>,
+                ) -> impl Future<Output = lightning::io::Result<()>> + 'static + Send
+                {
+                    let has_tx_graph = ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            crate::io::BatchOp::Put {
+                                primary_namespace,
+                                ..
+                            } if primary_namespace == crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE
+                        )
+                    });
+                    let should_pause = has_tx_graph && self.armed.swap(false, Ordering::AcqRel);
+                    let entered = Arc::clone(&self.entered);
+                    let release = Arc::clone(&self.release);
+                    let inner = Arc::clone(&self.inner);
+                    async move {
+                        if should_pause {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        crate::io::BatchKVStore::write_batch(&*inner, ops).await
+                    }
                 }
             }
 

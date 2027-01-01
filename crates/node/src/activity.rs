@@ -5799,6 +5799,27 @@ mod tests {
                 self.memory.list_paginated(p, s, tok)
             }
         }
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailActivityWrite {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst)
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            tender_ldk_engine::io::BatchOp::Put {
+                                secondary_namespace,
+                                ..
+                            } if secondary_namespace == ACTIVITY_SECONDARY
+                        )
+                    })
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "activity write failed",
+                    ));
+                }
+                self.memory.write_batch(ops)
+            }
+        }
         let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailActivityWrite {
             memory: Arc::new(Memory::default()),
             fail: AtomicBool::new(true),

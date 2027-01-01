@@ -1451,6 +1451,15 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for FailingStore {
+        fn write_batch(
+            &self,
+            _ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+            async { Err(io::Error::new(io::ErrorKind::Other, "write_batch failed")) }
+        }
+    }
+
     fn new_failing_data_store(objects: Vec<TestObject>) -> DataStore<TestObject, Arc<TestLogger>> {
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(FailingStore));
         let logger = Arc::new(TestLogger::new());
@@ -1535,6 +1544,27 @@ mod tests {
         {
             self.inner
                 .list_paginated(primary_namespace, secondary_namespace, page_token)
+        }
+    }
+
+    impl crate::io::BatchKVStore for GatedStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+            let has_put = ops
+                .iter()
+                .any(|op| matches!(op, crate::io::BatchOp::Put { .. }));
+            let write_parked = Arc::clone(&self.write_parked);
+            let release_write = Arc::clone(&self.release_write);
+            let inner_fut = crate::io::BatchKVStore::write_batch(&self.inner, ops);
+            async move {
+                if has_put {
+                    write_parked.notify_one();
+                    release_write.notified().await;
+                }
+                inner_fut.await
+            }
         }
     }
 
@@ -2030,6 +2060,25 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for CountingStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+            for op in &ops {
+                match op {
+                    crate::io::BatchOp::Put { .. } => {
+                        self.writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    crate::io::BatchOp::Remove { .. } => {
+                        self.removes.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            crate::io::BatchKVStore::write_batch(&self.inner, ops)
+        }
+    }
+
     /// A store whose writes and removals can be made to fail on demand, while reads keep working.
     ///
     /// Note a store that fails *reads* would be useless for testing the write paths of a bounded
@@ -2108,6 +2157,23 @@ mod tests {
         {
             self.inner
                 .list_paginated(primary_namespace, secondary_namespace, page_token)
+        }
+    }
+
+    impl crate::io::BatchKVStore for WriteFailingStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+            let failing = self.fail_writes.load(Ordering::Relaxed);
+            let inner_fut =
+                (!failing).then(|| crate::io::BatchKVStore::write_batch(&self.inner, ops));
+            async move {
+                match inner_fut {
+                    Some(fut) => fut.await,
+                    None => Err(io::Error::new(io::ErrorKind::Other, "write_batch failed")),
+                }
+            }
         }
     }
 
@@ -2671,6 +2737,15 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for PhantomKeyStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+            crate::io::BatchKVStore::write_batch(&self.inner, ops)
+        }
+    }
+
     /// Sweeps every page and returns the objects in the order they were listed.
     async fn list_all_pages<P: CachePolicy>(
         data_store: &DataStore<TestObject, Arc<TestLogger>, P>,
@@ -3004,6 +3079,15 @@ mod tests {
                    + Send {
                 self.inner
                     .list_paginated(primary_namespace, secondary_namespace, page_token)
+            }
+        }
+
+        impl crate::io::BatchKVStore for KindedReadStore {
+            fn write_batch(
+                &self,
+                ops: Vec<crate::io::BatchOp>,
+            ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+                crate::io::BatchKVStore::write_batch(&*self.inner, ops)
             }
         }
 

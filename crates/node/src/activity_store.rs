@@ -3168,6 +3168,18 @@ mod tests {
         }
     }
 
+    impl tender_ldk_engine::io::BatchKVStore for OverlappingReads {
+        fn write_batch(
+            &self,
+            ops: Vec<tender_ldk_engine::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            std::future::ready(tender_ldk_engine::io::BatchKVStoreSync::write_batch(
+                &*self.memory,
+                ops,
+            ))
+        }
+    }
+
     #[test]
     fn a_page_is_read_eight_entries_at_a_time_and_kept_in_the_listed_order() {
         let store = OverlappingReads::default();
@@ -3923,6 +3935,83 @@ mod tests {
                     }
                     inner_fut.await
                 }
+            }
+        }
+
+        impl<S: tender_ldk_engine::io::BatchKVStore> tender_ldk_engine::io::BatchKVStore
+            for FaultingStore<S>
+        {
+            fn write_batch(
+                &self,
+                ops: Vec<tender_ldk_engine::io::BatchOp>,
+            ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+                let (fail_before, fail_after_commit) = {
+                    let mut st = self.state.lock().unwrap();
+                    let mut fail_before = false;
+                    let mut fail_after = false;
+                    for op in &ops {
+                        match op {
+                            tender_ldk_engine::io::BatchOp::Put {
+                                primary_namespace,
+                                secondary_namespace,
+                                key,
+                                ..
+                            } => {
+                                st.trace.push(TraceOp::Write(
+                                    primary_namespace.clone(),
+                                    secondary_namespace.clone(),
+                                    key.clone(),
+                                ));
+                                let target = (
+                                    primary_namespace.clone(),
+                                    secondary_namespace.clone(),
+                                    key.clone(),
+                                );
+                                if st.fail_write_key.as_ref() == Some(&target) {
+                                    fail_before = true;
+                                }
+                                if st.fail_write_after_commit_key.as_ref() == Some(&target) {
+                                    st.fail_write_after_commit_key = None;
+                                    fail_after = true;
+                                }
+                            }
+                            tender_ldk_engine::io::BatchOp::Remove {
+                                primary_namespace,
+                                secondary_namespace,
+                                key,
+                            } => {
+                                st.remove_calls += 1;
+                                st.trace.push(TraceOp::Remove(
+                                    primary_namespace.clone(),
+                                    secondary_namespace.clone(),
+                                    key.clone(),
+                                ));
+                                if st.fail_remove_at == Some(st.remove_calls) {
+                                    fail_before = true;
+                                }
+                            }
+                        }
+                    }
+                    (fail_before, fail_after)
+                };
+                if fail_before {
+                    return Box::pin(std::future::ready(Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "simulated batch write failure",
+                    ))))
+                        as std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+                }
+                let inner_fut = self.inner.write_batch(ops);
+                Box::pin(async move {
+                    inner_fut.await?;
+                    if fail_after_commit {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "simulated error after durable commit",
+                        ));
+                    }
+                    Ok(())
+                })
             }
         }
 

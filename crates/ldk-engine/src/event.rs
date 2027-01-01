@@ -5982,6 +5982,126 @@ pub(crate) mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for SharedBarrierTestStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = lightning::io::Result<()>> + Send + 'static {
+            let mut fail_before = false;
+            let mut fail_after = false;
+            let mut error_kind = lightning::io::ErrorKind::Other;
+            let mut barriers = Vec::new();
+            for op in &ops {
+                match op {
+                    crate::io::BatchOp::Put {
+                        primary_namespace, ..
+                    } => {
+                        let is_index = primary_namespace
+                            == crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE;
+                        let is_payments = primary_namespace
+                            == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
+                        let is_tombstones = primary_namespace
+                            == crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE;
+                        let op_before = (is_index && self.fail_index_writes.load(Ordering::SeqCst))
+                            || (is_payments && self.fail_payment_writes.load(Ordering::SeqCst))
+                            || (is_tombstones && self.fail_tombstone_writes.load(Ordering::SeqCst));
+                        let op_after = (is_index
+                            && self.fail_index_writes_after_commit.load(Ordering::SeqCst))
+                            || (is_payments
+                                && self.fail_payment_writes_after_commit.load(Ordering::SeqCst))
+                            || (is_tombstones
+                                && self
+                                    .fail_tombstone_writes_after_commit
+                                    .load(Ordering::SeqCst));
+                        let (fault, gate) = self.injected(primary_namespace, KvCall::Write);
+                        if op_before || fault == Some(Fault::BeforeCommit) {
+                            fail_before = true;
+                            if is_payments {
+                                error_kind = *self.payment_write_error.lock().expect("lock");
+                            }
+                        }
+                        if op_after || fault == Some(Fault::AfterCommit) {
+                            fail_after = true;
+                            if is_payments {
+                                error_kind = *self.payment_write_error.lock().expect("lock");
+                            }
+                        }
+                        let barrier = if gate.is_some() {
+                            gate
+                        } else if is_tombstones {
+                            self.tombstone_write_barrier.lock().expect("lock").take()
+                        } else if is_index {
+                            self.index_write_barrier.lock().expect("lock").take()
+                        } else if is_payments {
+                            self.payment_write_barrier.lock().expect("lock").take()
+                        } else {
+                            None
+                        };
+                        if let Some(b) = barrier {
+                            barriers.push(b);
+                        }
+                    }
+                    crate::io::BatchOp::Remove {
+                        primary_namespace,
+                        key,
+                        ..
+                    } => {
+                        self.removes
+                            .lock()
+                            .unwrap()
+                            .push((primary_namespace.clone(), key.clone()));
+                        let is_payments = primary_namespace
+                            == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
+                        let op_before =
+                            is_payments && self.fail_payment_removes.load(Ordering::SeqCst);
+                        let op_after = is_payments
+                            && self
+                                .fail_payment_removes_after_commit
+                                .load(Ordering::SeqCst);
+                        let (fault, gate) = self.injected(primary_namespace, KvCall::Remove);
+                        if op_before || fault == Some(Fault::BeforeCommit) {
+                            fail_before = true;
+                        }
+                        if op_after || fault == Some(Fault::AfterCommit) {
+                            fail_after = true;
+                        }
+                        let barrier = if gate.is_some() {
+                            gate
+                        } else if is_payments {
+                            self.payment_remove_barrier.lock().expect("lock").take()
+                        } else {
+                            None
+                        };
+                        if let Some(b) = barrier {
+                            barriers.push(b);
+                        }
+                    }
+                }
+            }
+            let inner = Arc::clone(&self.inner);
+            async move {
+                for (entered, release) in barriers {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                if fail_before {
+                    return Err(lightning::io::Error::new(
+                        error_kind,
+                        "injected batch failure",
+                    ));
+                }
+                inner.write_batch(ops).await?;
+                if fail_after {
+                    return Err(lightning::io::Error::new(
+                        error_kind,
+                        "injected ambiguous post-commit batch failure",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn node_and_event_handler_with_store(
         store: SharedBarrierTestStore,
     ) -> (crate::Node, EventHandler<Arc<Logger>>) {

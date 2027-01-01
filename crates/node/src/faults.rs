@@ -10,6 +10,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tender_ldk_engine::io::{BatchKVStore, BatchOp};
 use tender_ldk_engine::lightning::io;
 use tender_ldk_engine::lightning::util::persist::{
     KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
@@ -252,6 +253,65 @@ impl<S> FaultyStore<S> {
             (armed.matched == armed.rule.nth.get()).then(|| armed.rule.action.clone())
         });
         drop(rules);
+        self.build_fault(action, op, primary, secondary, key)
+    }
+
+    /// Evaluates rules against each op in `ops` in order, stopping at the first op whose rule
+    /// fires. That firing rule governs the entire atomic batch.
+    fn batch_fault(&self, ops: &[BatchOp]) -> Fault {
+        let mut rules = self.rules.lock().unwrap_or_else(PoisonError::into_inner);
+        let hit = ops.iter().find_map(|op| {
+            let (kind, primary, secondary, key) = match op {
+                BatchOp::Put {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                    ..
+                } => (
+                    Op::Write,
+                    primary_namespace.as_str(),
+                    secondary_namespace.as_str(),
+                    key.as_str(),
+                ),
+                BatchOp::Remove {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                } => (
+                    Op::Remove,
+                    primary_namespace.as_str(),
+                    secondary_namespace.as_str(),
+                    key.as_str(),
+                ),
+            };
+            rules
+                .iter_mut()
+                .find_map(|armed| {
+                    if !armed.rule.picks(kind, primary, secondary, Some(key)) {
+                        return None;
+                    }
+                    armed.matched += 1;
+                    (armed.matched == armed.rule.nth.get()).then(|| armed.rule.action.clone())
+                })
+                .map(|action| (kind, primary, secondary, key, action))
+        });
+        drop(rules);
+        match hit {
+            None => Fault::None,
+            Some((kind, primary, secondary, key, action)) => {
+                self.build_fault(Some(action), kind, primary, secondary, Some(key))
+            }
+        }
+    }
+
+    fn build_fault(
+        &self,
+        action: Option<Action>,
+        op: Op,
+        primary: &str,
+        secondary: &str,
+        key: Option<&str>,
+    ) -> Fault {
         let injected = || {
             io::Error::new(
                 io::ErrorKind::Other,
@@ -394,6 +454,17 @@ impl<S: PaginatedKVStore + Send + Sync + 'static> PaginatedKVStore for FaultySto
             })
             .await
         }
+    }
+}
+
+impl<S: BatchKVStore + Send + Sync + 'static> BatchKVStore for FaultyStore<S> {
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+        let fault = self.batch_fault(&ops);
+        let inner = Arc::clone(&self.inner);
+        async move { run(fault, || inner.write_batch(ops)).await }
     }
 }
 
@@ -636,5 +707,123 @@ mod tests {
             std::thread::sleep(POLL);
         }
         assert!(memory.read("payments", "", "k").is_err());
+    }
+
+    #[test]
+    fn write_batch_fail_skips_entire_batch() {
+        let memory = Arc::new(Memory::default());
+        let faulty = store(
+            &memory,
+            vec![rule(Op::Write, Some("b"), 1, Action::Fail)],
+            None,
+        );
+        let res = runtime().block_on(faulty.write_batch(vec![
+            BatchOp::Put {
+                primary_namespace: "payments".to_string(),
+                secondary_namespace: String::new(),
+                key: "a".to_string(),
+                buf: vec![1],
+            },
+            BatchOp::Put {
+                primary_namespace: "payments".to_string(),
+                secondary_namespace: String::new(),
+                key: "b".to_string(),
+                buf: vec![2],
+            },
+        ]));
+        assert!(res.is_err());
+        assert!(memory.read("payments", "", "a").is_err());
+        assert!(memory.read("payments", "", "b").is_err());
+    }
+
+    #[test]
+    fn write_batch_fail_after_commits_entire_batch_and_stops_rule_counting() {
+        let memory = Arc::new(Memory::default());
+        let faulty = store(
+            &memory,
+            vec![
+                rule(Op::Write, Some("a"), 1, Action::FailAfter),
+                rule(Op::Write, Some("b"), 1, Action::Fail),
+            ],
+            None,
+        );
+        runtime().block_on(async {
+            let err = faulty
+                .write_batch(vec![
+                    BatchOp::Put {
+                        primary_namespace: "payments".to_string(),
+                        secondary_namespace: String::new(),
+                        key: "a".to_string(),
+                        buf: vec![1],
+                    },
+                    BatchOp::Put {
+                        primary_namespace: "payments".to_string(),
+                        secondary_namespace: String::new(),
+                        key: "b".to_string(),
+                        buf: vec![2],
+                    },
+                ])
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("write payments//a"), "{err}");
+            assert_eq!(memory.read("payments", "", "a").unwrap(), [1]);
+            assert_eq!(memory.read("payments", "", "b").unwrap(), [2]);
+            // Op "b" in the batch was uncounted after "a" fired, so the next write to "b" fires.
+            let next_err = faulty
+                .write("payments", "", "b", vec![3])
+                .await
+                .unwrap_err();
+            assert!(
+                next_err.to_string().contains("write payments//b"),
+                "{next_err}"
+            );
+        });
+    }
+
+    #[test]
+    fn write_batch_gate_parks_once_for_first_firing_rule() {
+        let dir = TempDataDir::new("faults-batch-gate");
+        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
+        let memory = Arc::new(Memory::default());
+        let faulty = Arc::new(store(
+            &memory,
+            vec![
+                rule(Op::Write, Some("a"), 1, Action::Gate("g1".to_string())),
+                rule(Op::Write, Some("b"), 1, Action::Gate("g2".to_string())),
+            ],
+            Some(dir.0.as_ref().to_path_buf()),
+        ));
+        let runtime = runtime();
+        let held = Arc::clone(&faulty);
+        let call = runtime.spawn(async move {
+            held.write_batch(vec![
+                BatchOp::Put {
+                    primary_namespace: "payments".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "a".to_string(),
+                    buf: vec![1],
+                },
+                BatchOp::Put {
+                    primary_namespace: "payments".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "b".to_string(),
+                    buf: vec![2],
+                },
+            ])
+            .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dir.0.file("g1.parked").exists() {
+            assert!(std::time::Instant::now() < deadline, "g1 never parked");
+            std::thread::sleep(POLL);
+        }
+        assert!(!dir.0.file("g2.parked").exists());
+        assert!(memory.read("payments", "", "a").is_err());
+        assert!(memory.read("payments", "", "b").is_err());
+        std::fs::write(dir.0.file("g1.release"), "call").unwrap();
+        runtime.block_on(call).unwrap().unwrap();
+        assert!(!dir.0.file("g2.parked").exists());
+        assert_eq!(memory.read("payments", "", "a").unwrap(), [1]);
+        assert_eq!(memory.read("payments", "", "b").unwrap(), [2]);
     }
 }

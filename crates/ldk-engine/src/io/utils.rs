@@ -1138,6 +1138,15 @@ mod read_objects_tests {
         }
     }
 
+    impl crate::io::BatchKVStore for StuckTokenStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = lightning::io::Result<()>> + 'static + Send {
+            self.inner.write_batch(ops)
+        }
+    }
+
     #[tokio::test]
     async fn a_page_token_that_does_not_advance_is_an_error() {
         let stuck = StuckTokenStore {

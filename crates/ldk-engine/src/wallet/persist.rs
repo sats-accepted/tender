@@ -573,6 +573,27 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for GatedStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let inner = Arc::clone(&self.inner);
+            let write_gate = Arc::clone(&self.write_gate);
+            let has_put = ops
+                .iter()
+                .any(|op| matches!(op, crate::io::BatchOp::Put { .. }));
+            async move {
+                let _guard = if has_put {
+                    Some(write_gate.read().await)
+                } else {
+                    None
+                };
+                crate::io::BatchKVStore::write_batch(&*inner, ops).await
+            }
+        }
+    }
+
     #[tokio::test]
     async fn retains_pending_changes_when_persist_is_cancelled() {
         let gated_store = GatedStore {

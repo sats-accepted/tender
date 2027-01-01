@@ -70,6 +70,11 @@ impl VersionCache {
             .insert(key.to_string(), version);
     }
 
+    /// Removes `key` from the cache so absent-removal entries do not accumulate.
+    pub(crate) fn evict(&self, key: &str) {
+        self.0.lock().expect("lock").remove(key);
+    }
+
     /// Records how `mutation`, conditional on `expected`, ended.
     pub(crate) fn settle<T>(
         &self,

@@ -17,6 +17,7 @@ use tender_ldk_engine::UserSpliceId;
 use tender_ldk_engine::bitcoin::Txid;
 use tender_ldk_engine::bitcoin::address::ParseError;
 use tender_ldk_engine::bitcoin::hashes::Hash as _;
+use tender_ldk_engine::io::{BatchKVStore, BatchOp};
 use tender_ldk_engine::lightning::io;
 use tender_ldk_engine::lightning::util::persist::{
     KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
@@ -101,7 +102,7 @@ const VSS_SCHEMA_VERSION_KEY: &str = "vss_schema_version";
 /// Moves one owned `PaginatedKVStore` into a shared `Arc` for LDK Node and `tender`.
 pub(crate) struct SharedStore<S>(Arc<S>);
 
-impl<S: PaginatedKVStore + Send + Sync + 'static> SharedStore<S> {
+impl<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static> SharedStore<S> {
     pub(crate) fn pair(store: S) -> (Self, KvStore) {
         let shared = Arc::new(store);
         (
@@ -168,6 +169,15 @@ impl<S: PaginatedKVStore> PaginatedKVStore for SharedStore<S> {
     }
 }
 
+impl<S: BatchKVStore> BatchKVStore for SharedStore<S> {
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+        self.0.write_batch(ops)
+    }
+}
+
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 trait DynKv: Send + Sync {
@@ -206,9 +216,12 @@ trait DynKv: Send + Sync {
         secondary: &str,
         page: Option<PageToken>,
     ) -> BoxFuture<Result<PaginatedListResponse, io::Error>>;
+
+    #[expect(dead_code, reason = "called by multi-key node writers")]
+    fn write_batch_async(&self, ops: Vec<BatchOp>) -> BoxFuture<Result<(), io::Error>>;
 }
 
-impl<S: PaginatedKVStore + Send + Sync + 'static> DynKv for S {
+impl<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static> DynKv for S {
     fn read_async(
         &self,
         primary: &str,
@@ -254,6 +267,10 @@ impl<S: PaginatedKVStore + Send + Sync + 'static> DynKv for S {
     ) -> BoxFuture<Result<PaginatedListResponse, io::Error>> {
         Box::pin(self.list_paginated(primary, secondary, page))
     }
+
+    fn write_batch_async(&self, ops: Vec<BatchOp>) -> BoxFuture<Result<(), io::Error>> {
+        Box::pin(self.write_batch(ops))
+    }
 }
 
 #[derive(Clone)]
@@ -285,6 +302,11 @@ impl KvStore {
         buf: Vec<u8>,
     ) -> Result<(), io::Error> {
         self.store.write_async(primary, secondary, key, buf).await
+    }
+
+    #[expect(dead_code, reason = "called by multi-key node writers")]
+    pub(crate) async fn write_batch(&self, ops: Vec<BatchOp>) -> Result<(), io::Error> {
+        self.store.write_batch_async(ops).await
     }
 
     pub(crate) async fn remove(
@@ -643,7 +665,9 @@ impl KvStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_store<S: PaginatedKVStore + Send + Sync + 'static>(store: S) -> Self {
+    pub(crate) fn from_store<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static>(
+        store: S,
+    ) -> Self {
         let (_, kv) = SharedStore::pair(store);
         kv
     }
@@ -1216,6 +1240,68 @@ impl MigrationMarker {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KvBatchOpKind {
+    Put,
+    Remove,
+}
+
+impl fmt::Display for KvBatchOpKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Put => "put",
+            Self::Remove => "remove",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KvBatchKey {
+    pub key: String,
+    pub kind: KvBatchOpKind,
+    pub primary: String,
+    pub secondary: String,
+}
+
+impl KvBatchKey {
+    #[expect(dead_code, reason = "called by multi-key node writers")]
+    pub(crate) fn from_op(op: &BatchOp) -> Self {
+        match op {
+            BatchOp::Put {
+                primary_namespace,
+                secondary_namespace,
+                key,
+                ..
+            } => Self {
+                key: key.clone(),
+                kind: KvBatchOpKind::Put,
+                primary: primary_namespace.clone(),
+                secondary: secondary_namespace.clone(),
+            },
+            BatchOp::Remove {
+                primary_namespace,
+                secondary_namespace,
+                key,
+            } => Self {
+                key: key.clone(),
+                kind: KvBatchOpKind::Remove,
+                primary: primary_namespace.clone(),
+                secondary: secondary_namespace.clone(),
+            },
+        }
+    }
+}
+
+impl fmt::Display for KvBatchKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {}/{}/{}",
+            self.kind, self.primary, self.secondary, self.key
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KvOperation {
     List {
@@ -1236,6 +1322,9 @@ pub enum KvOperation {
         primary: String,
         secondary: String,
         key: String,
+    },
+    WriteBatch {
+        ops: Vec<KvBatchKey>,
     },
 }
 
@@ -1258,6 +1347,16 @@ impl fmt::Display for KvOperation {
                 secondary,
                 key,
             } => write!(f, "writing {primary}/{secondary}/{key}"),
+            Self::WriteBatch { ops } => {
+                f.write_str("writing batch [")?;
+                for (idx, op) in ops.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{op}")?;
+                }
+                f.write_str("]")
+            }
         }
     }
 }
@@ -1530,10 +1629,30 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use tender_ldk_engine::io::{BatchKVStoreSync, MAX_BATCH_OPS};
     use tender_ldk_engine::lightning::util::persist::{
         KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
         PaginatedListResponse,
     };
+
+    fn validate_test_batch(ops: &[BatchOp]) -> io::Result<()> {
+        if ops.len() > MAX_BATCH_OPS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "batch exceeds MAX_BATCH_OPS",
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ops.len());
+        for op in ops {
+            if !seen.insert(op.key_parts()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate key in write_batch",
+                ));
+            }
+        }
+        Ok(())
+    }
 
     use super::*;
 
@@ -1663,6 +1782,43 @@ mod tests {
         }
     }
 
+    impl BatchKVStoreSync for Memory {
+        fn write_batch(&self, ops: Vec<BatchOp>) -> io::Result<()> {
+            validate_test_batch(&ops)?;
+            if ops.is_empty() {
+                return Ok(());
+            }
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let mut store = self.0.lock().unwrap();
+            let (created, entries, lazy_flags) = &mut *store;
+            for op in ops {
+                match op {
+                    BatchOp::Put {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                        buf,
+                    } => match entries.entry([primary_namespace, secondary_namespace, key]) {
+                        Entry::Occupied(mut entry) => entry.get_mut().1 = buf,
+                        Entry::Vacant(entry) => {
+                            *created += 1;
+                            entry.insert((*created, buf));
+                        }
+                    },
+                    BatchOp::Remove {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                    } => {
+                        lazy_flags.push(false);
+                        entries.remove(&[primary_namespace, secondary_namespace, key]);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// `memory`, but failing every read under `tender / secondary` with `kind`.
     pub(crate) fn kv_failing_reads(
         memory: Arc<Memory>,
@@ -1710,6 +1866,11 @@ mod tests {
                 token: Option<PageToken>,
             ) -> io::Result<PaginatedListResponse> {
                 self.memory.list_paginated(p, s, token)
+            }
+        }
+        impl BatchKVStoreSync for FailReads {
+            fn write_batch(&self, ops: Vec<BatchOp>) -> io::Result<()> {
+                self.memory.write_batch(ops)
             }
         }
         KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailReads {

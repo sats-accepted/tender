@@ -2119,6 +2119,15 @@ mod bounded_cache_tests {
             }
         }
 
+        impl crate::io::BatchKVStore for CountingStore {
+            fn write_batch(
+                &self,
+                ops: Vec<crate::io::BatchOp>,
+            ) -> impl Future<Output = lightning::io::Result<()>> + Send + 'static {
+                self.inner.write_batch(ops)
+            }
+        }
+
         let mut pending_inbound = bolt11_payment(5);
         pending_inbound.direction = PaymentDirection::Inbound;
         pending_inbound.status = PaymentStatus::Pending;

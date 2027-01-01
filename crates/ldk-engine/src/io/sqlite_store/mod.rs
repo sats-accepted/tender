@@ -25,10 +25,11 @@ use lightning::util::persist::{
     KVStore, MigratableKVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
 };
 use lightning_types::string::PrintableString;
-use sqlite_thin::{named_params, Connection, DatabaseName};
+use sqlite_thin::{named_params, Connection, DatabaseName, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::io::utils::{check_namespace_key_validity, create_dir_all_private};
+use crate::io::{validate_batch_ops, BatchKVStore, BatchOp};
 use crate::logger::{log_debug, log_error, LdkLogger, Logger};
 
 mod migrations;
@@ -525,6 +526,48 @@ impl MigratableKVStore for SqliteStore {
     }
 }
 
+impl BatchKVStore for SqliteStore {
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+        enum BatchSubmit {
+            Immediate(io::Result<()>),
+            Pending(oneshot::Receiver<io::Result<()>>),
+        }
+
+        let submitted = if ops.is_empty() {
+            BatchSubmit::Immediate(Ok(()))
+        } else {
+            match validate_batch_ops(&ops) {
+                Err(e) => BatchSubmit::Immediate(Err(e)),
+                Ok(()) => {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if self.sender.as_ref().is_some_and(|sender| {
+                        sender
+                            .send(Command::WriteBatch {
+                                ops,
+                                reply: reply_tx,
+                            })
+                            .is_ok()
+                    }) {
+                        BatchSubmit::Pending(reply_rx)
+                    } else {
+                        BatchSubmit::Immediate(Err(worker_closed_error()))
+                    }
+                }
+            }
+        };
+
+        async move {
+            match submitted {
+                BatchSubmit::Immediate(res) => res,
+                BatchSubmit::Pending(rx) => rx.await.unwrap_or_else(|_| Err(worker_closed_error())),
+            }
+        }
+    }
+}
+
 fn worker_closed_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
@@ -576,6 +619,10 @@ enum Command {
         secondary_namespace: String,
         key: String,
         buf: Vec<u8>,
+        reply: oneshot::Sender<io::Result<()>>,
+    },
+    WriteBatch {
+        ops: Vec<BatchOp>,
         reply: oneshot::Sender<io::Result<()>>,
     },
 }
@@ -816,6 +863,25 @@ impl SqliteWorker {
                         buf,
                     ));
                 }
+                Command::WriteBatch { ops, reply } => {
+                    let res = self.write_batch_internal(ops);
+                    if !self.connection.is_autocommit() {
+                        let logger = self.current_logger();
+                        log_error!(
+                            logger,
+                            "A batch write left a transaction open after {:?}",
+                            res
+                        );
+                    }
+                    // Assert before replying so a failed rollback drops `reply` (BrokenPipe) and
+                    // terminates the worker rather than letting future ops join an open tx.
+                    assert!(
+                        self.connection.is_autocommit(),
+                        "Transaction left open after {:?}",
+                        res
+                    );
+                    let _ = reply.send(res);
+                }
             }
         }
     }
@@ -907,6 +973,100 @@ impl SqliteWorker {
                 PrintableString(key),
                 e
             );
+            io::Error::new(io::ErrorKind::Other, msg)
+        })
+    }
+
+    fn write_batch_internal(&mut self, ops: Vec<BatchOp>) -> io::Result<()> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                let msg = format!("Failed to start batch transaction: {}", e);
+                io::Error::new(io::ErrorKind::Other, msg)
+            })?;
+
+        let insert_sql = format!(
+            "INSERT INTO {} (primary_namespace, secondary_namespace, key, value, sort_order) \
+			 VALUES (:primary_namespace, :secondary_namespace, :key, :value, :sort_order) \
+			 ON CONFLICT(primary_namespace, secondary_namespace, key) DO UPDATE SET value = excluded.value;",
+            self.kv_table_name
+        );
+        let delete_sql = format!(
+            "DELETE FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace AND key=:key;",
+            self.kv_table_name
+        );
+
+        {
+            let mut insert_stmt = transaction.prepare_cached(&insert_sql).map_err(|e| {
+                let msg = format!("Failed to prepare batch insert statement: {}", e);
+                io::Error::new(io::ErrorKind::Other, msg)
+            })?;
+            let mut delete_stmt = transaction.prepare_cached(&delete_sql).map_err(|e| {
+                let msg = format!("Failed to prepare batch delete statement: {}", e);
+                io::Error::new(io::ErrorKind::Other, msg)
+            })?;
+
+            for op in ops {
+                match op {
+                    BatchOp::Put {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                        buf,
+                    } => {
+                        let sort_order = self.next_sort_order;
+                        self.next_sort_order =
+                            self.next_sort_order.checked_add(1).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::Other, "SQLite sort_order overflowed")
+                            })?;
+                        insert_stmt
+                            .execute(named_params! {
+                                ":primary_namespace": primary_namespace,
+                                ":secondary_namespace": secondary_namespace,
+                                ":key": key,
+                                ":value": buf,
+                                ":sort_order": sort_order,
+                            })
+                            .map_err(|e| {
+                                let msg = format!(
+                                    "Failed to write to key {}/{}/{} in batch: {}",
+                                    PrintableString(&primary_namespace),
+                                    PrintableString(&secondary_namespace),
+                                    PrintableString(&key),
+                                    e
+                                );
+                                io::Error::new(io::ErrorKind::Other, msg)
+                            })?;
+                    }
+                    BatchOp::Remove {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                    } => {
+                        delete_stmt
+                            .execute(named_params! {
+                                ":primary_namespace": primary_namespace,
+                                ":secondary_namespace": secondary_namespace,
+                                ":key": key,
+                            })
+                            .map_err(|e| {
+                                let msg = format!(
+                                    "Failed to delete key {}/{}/{} in batch: {}",
+                                    PrintableString(&primary_namespace),
+                                    PrintableString(&secondary_namespace),
+                                    PrintableString(&key),
+                                    e
+                                );
+                                io::Error::new(io::ErrorKind::Other, msg)
+                            })?;
+                    }
+                }
+            }
+        }
+
+        transaction.commit().map_err(|e| {
+            let msg = format!("Failed to commit batch transaction: {}", e);
             io::Error::new(io::ErrorKind::Other, msg)
         })
     }
@@ -2910,6 +3070,213 @@ mod lazy_removal_tests {
             "{found:?}"
         );
         assert_eq!(found.last(), Some(&(UPDATES, 0)), "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn write_batch_validates_empty_oversized_and_duplicates() {
+        let store = SqliteStore::new(random_storage_path(), None, None).unwrap();
+        BatchKVStore::write_batch(&store, Vec::new()).await.unwrap();
+
+        let oversized: Vec<BatchOp> = (0..=crate::io::MAX_BATCH_OPS)
+            .map(|i| BatchOp::Put {
+                primary_namespace: "ns".to_string(),
+                secondary_namespace: String::new(),
+                key: format!("k{i}"),
+                buf: vec![1],
+            })
+            .collect();
+        let err = BatchKVStore::write_batch(&store, oversized)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let dup = vec![
+            BatchOp::Put {
+                primary_namespace: "ns".to_string(),
+                secondary_namespace: String::new(),
+                key: "same".to_string(),
+                buf: vec![1],
+            },
+            BatchOp::Remove {
+                primary_namespace: "ns".to_string(),
+                secondary_namespace: String::new(),
+                key: "same".to_string(),
+            },
+        ];
+        let err = BatchKVStore::write_batch(&store, dup).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(KVStore::list(&store, "ns", "").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_batch_rolls_back_atomically_on_sql_error() {
+        let store = SqliteStore::new(random_storage_path(), None, None).unwrap();
+        KVStore::write(&store, "ns", "", "existing", vec![9])
+            .await
+            .unwrap();
+        store.run_on_connection(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_boom BEFORE INSERT ON {DEFAULT_KV_TABLE_NAME} \
+                 WHEN NEW.key = 'boom' \
+                 BEGIN SELECT RAISE(ABORT, 'injected boom'); END;"
+            ))
+            .unwrap();
+        });
+
+        let err = BatchKVStore::write_batch(
+            &store,
+            vec![
+                BatchOp::Put {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "first".to_string(),
+                    buf: vec![1],
+                },
+                BatchOp::Remove {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "existing".to_string(),
+                },
+                BatchOp::Put {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "boom".to_string(),
+                    buf: vec![2],
+                },
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            KVStore::read(&store, "ns", "", "first")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            KVStore::read(&store, "ns", "", "existing").await.unwrap(),
+            vec![9]
+        );
+        assert!(store.run_on_connection(|conn| conn.is_autocommit()));
+
+        // Subsequent writes still commit cleanly.
+        KVStore::write(&store, "ns", "", "after", vec![7])
+            .await
+            .unwrap();
+        assert_eq!(
+            KVStore::read(&store, "ns", "", "after").await.unwrap(),
+            vec![7]
+        );
+    }
+
+    #[tokio::test]
+    async fn write_batch_preserves_caller_order_and_handles_absent_remove() {
+        let store = SqliteStore::new(random_storage_path(), None, None).unwrap();
+        BatchKVStore::write_batch(
+            &store,
+            vec![
+                BatchOp::Put {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "z_first".to_string(),
+                    buf: vec![1],
+                },
+                BatchOp::Remove {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "never_existed".to_string(),
+                },
+                BatchOp::Put {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "a_second".to_string(),
+                    buf: vec![2],
+                },
+                BatchOp::Put {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "m_third".to_string(),
+                    buf: vec![3],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let page = PaginatedKVStore::list_paginated(&store, "ns", "", None)
+            .await
+            .unwrap();
+        assert_eq!(page.keys, vec!["m_third", "a_second", "z_first"]);
+
+        // Updating `z_first` keeps its original creation sort_order.
+        BatchKVStore::write_batch(
+            &store,
+            vec![BatchOp::Put {
+                primary_namespace: "ns".to_string(),
+                secondary_namespace: String::new(),
+                key: "z_first".to_string(),
+                buf: vec![10],
+            }],
+        )
+        .await
+        .unwrap();
+        let page = PaginatedKVStore::list_paginated(&store, "ns", "", None)
+            .await
+            .unwrap();
+        assert_eq!(page.keys, vec!["m_third", "a_second", "z_first"]);
+        assert_eq!(
+            KVStore::read(&store, "ns", "", "z_first").await.unwrap(),
+            vec![10]
+        );
+    }
+
+    #[tokio::test]
+    async fn write_batch_stops_lazy_coalescing_and_drains_on_drop() {
+        let store = SqliteStore::new(random_storage_path(), None, None).unwrap();
+        store.keep_data_dir_on_drop();
+        let data_dir = store.get_data_dir();
+        let _cleanup = TempDirGuard(data_dir.clone());
+
+        KVStore::write(&store, "ns", "", "k", vec![1])
+            .await
+            .unwrap();
+        let blocker = BlockWorker::new(&store);
+        KVStore::remove(&store, "ns", "", "k", true).await.unwrap();
+        let batch_fut = BatchKVStore::write_batch(
+            &store,
+            vec![
+                BatchOp::Put {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "k".to_string(),
+                    buf: vec![2],
+                },
+                BatchOp::Put {
+                    primary_namespace: "ns".to_string(),
+                    secondary_namespace: String::new(),
+                    key: "k2".to_string(),
+                    buf: vec![3],
+                },
+            ],
+        );
+        let drop_thread = std::thread::spawn(move || drop(store));
+        std::thread::sleep(Duration::from_millis(30));
+        drop(blocker);
+        drop_thread.join().unwrap();
+        batch_fut.await.unwrap();
+
+        let reopened = SqliteStore::new(data_dir, None, None).unwrap();
+        reopened.keep_data_dir_on_drop();
+        assert_eq!(
+            KVStore::read(&reopened, "ns", "", "k").await.unwrap(),
+            vec![2]
+        );
+        assert_eq!(
+            KVStore::read(&reopened, "ns", "", "k2").await.unwrap(),
+            vec![3]
+        );
     }
 }
 

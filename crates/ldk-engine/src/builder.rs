@@ -69,7 +69,7 @@ use crate::io::utils::{
 #[cfg(feature = "storage-vss")]
 use crate::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
 use crate::io::{
-    CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
+    BatchKVStore, CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
     CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE,
     ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE,
     ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE,
@@ -1032,7 +1032,7 @@ impl NodeBuilder {
     /// Builds a [`Node`] instance according to the options previously configured.
     ///
     /// The store must have this node as its only writer; see [One writer](#one-writer).
-    pub fn build_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
+    pub fn build_with_store<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static>(
         &self,
         node_entropy: NodeEntropy,
         kv_store: S,
@@ -1063,7 +1063,7 @@ impl NodeBuilder {
         Ok(runtime)
     }
 
-    fn build_with_store_and_logger<S: PaginatedKVStore + Send + Sync + 'static>(
+    fn build_with_store_and_logger<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static>(
         &self,
         node_entropy: NodeEntropy,
         kv_store: S,
@@ -1073,7 +1073,9 @@ impl NodeBuilder {
         self.build_with_store_runtime_and_logger(node_entropy, kv_store, runtime, logger)
     }
 
-    fn build_with_store_runtime_and_logger<S: PaginatedKVStore + Send + Sync + 'static>(
+    fn build_with_store_runtime_and_logger<
+        S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static,
+    >(
         &self,
         node_entropy: NodeEntropy,
         kv_store: S,
@@ -2410,6 +2412,15 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for ReadFailingStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            crate::io::BatchKVStore::write_batch(&self.inner, ops)
+        }
+    }
+
     #[test]
     fn channel_manager_read_failure_fails_build() {
         let builder = NodeBuilder::new();
@@ -2862,6 +2873,29 @@ mod tests {
                 secondary_namespace,
                 page_token,
             )
+        }
+    }
+
+    impl crate::io::BatchKVStore for SpyNetworkGraphStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            for op in &ops {
+                if let crate::io::BatchOp::Put {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                    ..
+                } = op
+                {
+                    if Self::is_network_graph_key(primary_namespace, secondary_namespace, key) {
+                        self.graph_writes
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+            }
+            crate::io::BatchKVStore::write_batch(&*self.inner, ops)
         }
     }
 

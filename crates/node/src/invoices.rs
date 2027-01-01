@@ -1246,6 +1246,52 @@ mod tests {
         }
     }
 
+    impl tender_ldk_engine::io::BatchKVStoreSync for TracingStore {
+        fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+            let fail_remove = self.fail_remove.lock().unwrap().clone();
+            for op in &ops {
+                if let tender_ldk_engine::io::BatchOp::Remove {
+                    secondary_namespace,
+                    key,
+                    ..
+                } = op
+                    && fail_remove
+                        .as_ref()
+                        .is_some_and(|(s, k)| s == secondary_namespace && k == key)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected remove error",
+                    ));
+                }
+            }
+            let mut entries = self.entries.lock().unwrap();
+            let mut logged = self.ops.lock().unwrap();
+            for op in ops {
+                match op {
+                    tender_ldk_engine::io::BatchOp::Put {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                        buf,
+                    } => {
+                        logged.push(Op::Write(secondary_namespace.clone(), key.clone()));
+                        entries.insert([primary_namespace, secondary_namespace, key], buf);
+                    }
+                    tender_ldk_engine::io::BatchOp::Remove {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                    } => {
+                        logged.push(Op::Remove(secondary_namespace.clone(), key.clone()));
+                        entries.remove(&[primary_namespace, secondary_namespace, key]);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
     fn kv_with(store: Arc<TracingStore>) -> KvStore {
         KvStore::from_store(PaginatedKVStoreSyncWrapper(store))
     }
@@ -2347,6 +2393,51 @@ mod tests {
                 keys,
                 next_page_token,
             })
+        }
+    }
+
+    impl tender_ldk_engine::io::BatchKVStoreSync for PagedTestStore {
+        fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+            let mut entries = self.entries.lock().unwrap();
+            let mut seq = self.next_seq.lock().unwrap();
+            let mut order = self.order.lock().unwrap();
+            for op in ops {
+                match op {
+                    tender_ldk_engine::io::BatchOp::Put {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                        buf,
+                    } => {
+                        let full = [
+                            primary_namespace.clone(),
+                            secondary_namespace.clone(),
+                            key.clone(),
+                        ];
+                        let exists = entries.contains_key(&full);
+                        entries.insert(full, buf);
+                        if !exists {
+                            *seq += 1;
+                            order.push((*seq, primary_namespace, secondary_namespace, key));
+                        }
+                    }
+                    tender_ldk_engine::io::BatchOp::Remove {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                    } => {
+                        entries.remove(&[
+                            primary_namespace.clone(),
+                            secondary_namespace.clone(),
+                            key.clone(),
+                        ]);
+                        order.retain(|(_, p, s, k)| {
+                            !(p == &primary_namespace && s == &secondary_namespace && k == &key)
+                        });
+                    }
+                }
+            }
+            Ok(())
         }
     }
 

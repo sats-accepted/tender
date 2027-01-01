@@ -54,12 +54,13 @@ pub use crate::io::freshness::{
     FreshnessMismatch, FreshnessStartMode, KeyMismatch, StoreIdentity,
 };
 use crate::io::utils::check_namespace_key_validity;
-use crate::io::vss_lease::{setup_error, AcquiredLease, LeaseOptions, LeaseSession};
+use crate::io::vss_lease::{setup_error, AcquiredLease, InFlight, LeaseOptions, LeaseSession};
 pub use crate::io::vss_lease::{
     LeasePolicy, PersistentDeviceId, VssLeaseLost, VssReleaseError, VssStartMode,
 };
 use crate::io::vss_manifest::{Freshness, SendState, Slot, MANIFEST_KEY};
 use crate::io::vss_versions::{check_sealed, Mutation, VersionCache, VersionMismatch};
+use crate::io::{validate_batch_ops, BatchKVStore, BatchOp};
 const LNURL_AUTH_HARDENED_CHILD_INDEX: u32 = 138;
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::runtime::StoreRuntime;
@@ -694,6 +695,238 @@ impl MigratableKVStore for VssStore {
     }
 }
 
+pub(super) struct LocksCleanup {
+    inner: Arc<VssStoreInner>,
+    // Stored in strict canonical sorted `locking_key` order.
+    locks: Vec<(String, Arc<tokio::sync::Mutex<u64>>)>,
+}
+
+impl LocksCleanup {
+    fn new(
+        inner: Arc<VssStoreInner>,
+        sorted_locking_keys: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let locks = sorted_locking_keys
+            .into_iter()
+            .map(|locking_key| {
+                let lock_ref = inner.get_inner_lock_ref(locking_key.clone());
+                (locking_key, lock_ref)
+            })
+            .collect();
+        Self { inner, locks }
+    }
+
+    pub(super) fn lock_at(&self, sorted_idx: usize) -> &tokio::sync::Mutex<u64> {
+        &self.locks[sorted_idx].1
+    }
+
+    pub(super) async fn lock_all(&self) -> Vec<tokio::sync::MutexGuard<'_, u64>> {
+        let mut guards = Vec::with_capacity(self.locks.len());
+        for (_, lock_ref) in &self.locks {
+            guards.push(lock_ref.lock().await);
+        }
+        guards
+    }
+}
+
+impl Drop for LocksCleanup {
+    fn drop(&mut self) {
+        for (locking_key, lock_ref) in self.locks.drain(..) {
+            self.inner.clean_locks(lock_ref, locking_key);
+        }
+    }
+}
+
+pub(super) struct BatchPlan {
+    pub(super) batch_version: u64,
+    pub(super) has_money_state: bool,
+    pub(super) routed: Vec<RoutedBatchOp>,
+}
+
+pub(super) struct RoutedBatchOp {
+    pub(super) op: BatchOp,
+    pub(super) slot: Option<Slot>,
+    pub(super) store_key: String,
+    pub(super) sorted_idx: usize,
+}
+
+fn is_reserved_vss_key(primary_namespace: &str, secondary_namespace: &str, key: &str) -> bool {
+    is_manifest_key(primary_namespace, secondary_namespace, key)
+        || (primary_namespace.is_empty()
+            && secondary_namespace.is_empty()
+            && key == VSS_SCHEMA_VERSION_KEY)
+}
+
+impl BatchKVStore for VssStore {
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+        enum PreparedBatch {
+            Immediate(io::Result<()>),
+            Multi {
+                batch_version: u64,
+                drop_guard: Arc<VssStoreDropGuard>,
+                has_money_state: bool,
+                in_flight: InFlight,
+                inner: Arc<VssStoreInner>,
+                locks_cleanup: LocksCleanup,
+                routed: Vec<RoutedBatchOp>,
+            },
+            Single(std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + 'static + Send>>),
+        }
+
+        let prepared = if ops.is_empty() {
+            PreparedBatch::Immediate(Ok(()))
+        } else if let Err(e) = validate_batch_ops(&ops) {
+            PreparedBatch::Immediate(Err(e))
+        } else if let Some((p, s, k)) = ops
+            .iter()
+            .map(BatchOp::key_parts)
+            .find(|(p, s, k)| is_reserved_vss_key(p, s, k))
+        {
+            PreparedBatch::Immediate(Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("Reserved VSS key cannot be written in a batch: {p}/{s}/{k}"),
+            )))
+        } else if ops.len() == 1 {
+            match ops.into_iter().next().expect("checked len == 1") {
+                BatchOp::Put {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                    buf,
+                } => PreparedBatch::Single(Box::pin(KVStore::write(
+                    self,
+                    &primary_namespace,
+                    &secondary_namespace,
+                    &key,
+                    buf,
+                ))),
+                BatchOp::Remove {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                } => PreparedBatch::Single(Box::pin(KVStore::remove(
+                    self,
+                    &primary_namespace,
+                    &secondary_namespace,
+                    &key,
+                    false,
+                ))),
+            }
+        } else {
+            let routed_res: io::Result<Vec<(BatchOp, Option<Slot>, String, String)>> = ops
+                .into_iter()
+                .map(|op| {
+                    let (p, s, k) = op.key_parts();
+                    let slot = Slot::route(p, s, k)?;
+                    let locking_key = self.build_locking_key(p, s, k);
+                    let store_key = self.inner.build_obfuscated_key(p, s, k);
+                    Ok((op, slot, locking_key, store_key))
+                })
+                .collect();
+            match routed_res {
+                Err(e) => PreparedBatch::Immediate(Err(e)),
+                Ok(raw) => match self.inner.lease.admit() {
+                    Err(e) => PreparedBatch::Immediate(Err(e)),
+                    Ok(in_flight) => {
+                        for (op, _, _, _) in &raw {
+                            let (p, s, k) = op.key_parts();
+                            self.inner.freshness.unpin(p, s, k);
+                        }
+                        let has_money_state = raw.iter().any(|(_, slot, _, _)| slot.is_some());
+                        let mut sorted_order: Vec<usize> = (0..raw.len()).collect();
+                        sorted_order.sort_by(|&a, &b| raw[a].2.cmp(&raw[b].2));
+                        let mut sorted_pos = vec![0usize; raw.len()];
+                        let mut sorted_keys = Vec::with_capacity(raw.len());
+                        for (pos, &caller_idx) in sorted_order.iter().enumerate() {
+                            sorted_pos[caller_idx] = pos;
+                            sorted_keys.push(raw[caller_idx].2.clone());
+                        }
+                        let batch_version = self.inner.next_version();
+                        let locks_cleanup = LocksCleanup::new(Arc::clone(&self.inner), sorted_keys);
+                        let routed = raw
+                            .into_iter()
+                            .enumerate()
+                            .map(|(caller_idx, (op, slot, _locking_key, store_key))| {
+                                RoutedBatchOp {
+                                    op,
+                                    slot,
+                                    store_key,
+                                    sorted_idx: sorted_pos[caller_idx],
+                                }
+                            })
+                            .collect();
+                        PreparedBatch::Multi {
+                            batch_version,
+                            drop_guard: Arc::clone(&self.drop_guard),
+                            has_money_state,
+                            in_flight,
+                            inner: Arc::clone(&self.inner),
+                            locks_cleanup,
+                            routed,
+                        }
+                    }
+                },
+            }
+        };
+
+        async move {
+            match prepared {
+                PreparedBatch::Immediate(res) => res,
+                PreparedBatch::Multi {
+                    batch_version,
+                    drop_guard,
+                    has_money_state,
+                    in_flight,
+                    inner,
+                    locks_cleanup,
+                    routed,
+                } => {
+                    let lease = Arc::clone(&inner.lease);
+                    let pending = inner.freshness.pending_ack();
+                    let send = pending.state();
+                    let runtime = drop_guard.runtime.clone();
+                    let handle = runtime.handle().clone();
+                    let shutdown = drop_guard.shutdown.clone();
+                    let task = handle.spawn(async move {
+                        let _in_flight = in_flight;
+                        let locks_cleanup = locks_cleanup;
+                        let work = inner.write_batch_internal(
+                            &inner.data_client,
+                            &runtime,
+                            &shutdown,
+                            &locks_cleanup,
+                            BatchPlan {
+                                batch_version,
+                                has_money_state,
+                                routed,
+                            },
+                            &send,
+                        );
+                        let res = if has_money_state {
+                            work.await
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.cancelled() => Ok(()),
+                                res = work => res,
+                            }
+                        };
+                        drop(locks_cleanup);
+                        res
+                    });
+                    let result = task.await;
+                    pending.acknowledge();
+                    result.map_err(|e| lease.task_error(e))?
+                }
+                PreparedBatch::Single(fut) => fut.await,
+            }
+        }
+    }
+}
+
 pub(super) struct VssStoreInner {
     schema_version: VssSchemaVersion,
     release_client: VssClient<CustomRetryPolicy>,
@@ -708,7 +941,7 @@ pub(super) struct VssStoreInner {
     entropy_source: RandomBytes,
     // Per-key locks that ensures that we don't have concurrent writes to the same namespace/key.
     // The lock also encapsulates the latest written version per key.
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>,
+    pub(super) locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>,
     pub(super) versions: VersionCache,
     pub(super) freshness: Freshness,
     // Version counter to ensure that writes are applied in the correct order. It is assumed that
@@ -1403,7 +1636,7 @@ pub(super) fn derive_data_encryption_and_obfuscation_keys(
     (k1, k2)
 }
 
-fn key_seq(version: u64) -> i64 {
+pub(super) fn key_seq(version: u64) -> i64 {
     i64::try_from(version).expect("VssStore version counter overflowed")
 }
 

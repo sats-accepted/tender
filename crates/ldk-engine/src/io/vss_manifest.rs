@@ -22,6 +22,7 @@ use lightning::util::persist::{
     MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL,
 };
 use lightning::util::ser::{Readable, Writeable};
+use tokio_util::sync::CancellationToken;
 use vss_client::client::VssClient;
 use vss_client::error::VssError;
 use vss_client::types::{KeyValue, LeaseState, PutObjectRequest};
@@ -33,11 +34,13 @@ use crate::io::freshness::{
 use crate::io::utils::check_namespace_key_validity;
 use crate::io::vss_lease::setup_error;
 use crate::io::vss_store::{
-    CustomRetryPolicy, FetchError, StoredSchema, VssRuntime, VssStoreBuildError, VssStoreInner,
+    key_seq, BatchPlan, CustomRetryPolicy, FetchError, LocksCleanup, StoredSchema, VssRuntime,
+    VssStoreBuildError, VssStoreInner,
 };
 use crate::io::vss_versions::Mutation;
 use crate::io::{
-    INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE, PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+    format_batch_summary, BatchOp, INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
+    PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
 };
 use crate::payment::reservation::OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE;
 use crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE;
@@ -606,6 +609,11 @@ impl SendState {
     /// Returns whether a request had been sent.
     fn abandon(&self) -> bool {
         self.0.swap(DROPPED, Ordering::SeqCst) == SENT
+    }
+
+    /// Returns whether the caller already stopped waiting without transitioning state.
+    pub(super) fn is_abandoned(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == DROPPED
     }
 }
 
@@ -1339,6 +1347,310 @@ impl VssStoreInner {
             .map_err(|error| io::Error::new(ErrorKind::Other, CellWriteFailed { mark, error }))?;
         freeze.disarm();
         Ok(())
+    }
+
+    /// Executes a multi-key batch (`plan.routed.len() >= 2`) atomically against VSS and the manifest.
+    pub(super) async fn write_batch_internal(
+        &self,
+        client: &VssClient<CustomRetryPolicy>,
+        runtime: &VssRuntime,
+        shutdown: &CancellationToken,
+        locks_cleanup: &LocksCleanup,
+        plan: BatchPlan,
+        send: &SendState,
+    ) -> io::Result<()> {
+        let BatchPlan {
+            batch_version,
+            has_money_state,
+            routed,
+        } = plan;
+        let batch_summary = format_batch_summary(routed.iter().map(|item| item.op.key_parts()));
+        // Pre-resolve cold versions outside `money_state_lock` before taking the final lock order.
+        for item in &routed {
+            if self.versions.get(&item.store_key).is_none() {
+                if has_money_state && send.is_abandoned() {
+                    return Err(io::Error::new(
+                        ErrorKind::Interrupted,
+                        format!(
+                            "Not committing batch ({}): its caller stopped waiting",
+                            batch_summary
+                        ),
+                    ));
+                }
+                let guard = locks_cleanup.lock_at(item.sorted_idx).lock().await;
+                if *guard >= batch_version {
+                    continue;
+                }
+                self.lease.check_held()?;
+                let version = self.expected_version(client, &item.store_key).await?;
+                self.versions.seed(&item.store_key, version);
+            }
+        }
+
+        // Acquire `money_state_lock` before sorted key locks to keep lock acquisition acyclic.
+        let _money_lock = if has_money_state {
+            Some(self.freshness.money_state_lock.lock().await)
+        } else {
+            None
+        };
+        let mut guards = locks_cleanup.lock_all().await;
+
+        self.lease.check_held()?;
+        if has_money_state && self.freshness.frozen.load(Ordering::SeqCst) {
+            return Err(io::Error::new(ErrorKind::Other, GateFrozen));
+        }
+
+        let current = if has_money_state {
+            Some(self.freshness.manifest.lock().expect("lock").clone())
+        } else {
+            None
+        };
+
+        struct PlannedOp {
+            op: BatchOp,
+            slot: Option<Slot>,
+            store_key: String,
+            sorted_idx: usize,
+            expected: Option<i64>,
+        }
+
+        let mut surviving = Vec::with_capacity(routed.len());
+        let mut manifest_changed = false;
+        for item in routed {
+            if *guards[item.sorted_idx] >= batch_version {
+                continue;
+            }
+            let expected = self.expected_version(client, &item.store_key).await?;
+            if let Some(ref slot) = item.slot {
+                let body = &current
+                    .as_ref()
+                    .expect("has_money_state implies current manifest")
+                    .body;
+                let op_changes_manifest = match &item.op {
+                    BatchOp::Put { .. } => !body.is_superseded(slot, false),
+                    BatchOp::Remove { .. } => {
+                        body.tracks(slot)
+                            || body.is_staged(slot)
+                            || (!body.is_superseded(slot, true) && expected.is_some())
+                    }
+                };
+                if op_changes_manifest {
+                    manifest_changed = true;
+                }
+            }
+            surviving.push(PlannedOp {
+                op: item.op,
+                slot: item.slot,
+                store_key: item.store_key,
+                sorted_idx: item.sorted_idx,
+                expected,
+            });
+        }
+
+        let surviving_summary =
+            format_batch_summary(surviving.iter().map(|planned| planned.op.key_parts()));
+        if manifest_changed && send.is_abandoned() {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                format!(
+                    "Not committing batch ({}): its caller stopped waiting",
+                    surviving_summary
+                ),
+            ));
+        }
+
+        let commit_batch = async {
+            let batch_key_seq = key_seq(batch_version);
+
+            // Advance each absent non-money remove's watermark immediately so earlier queued writes skip it.
+            for planned in &surviving {
+                if matches!(planned.op, BatchOp::Remove { .. })
+                    && planned.slot.is_none()
+                    && planned.expected.is_none()
+                {
+                    let (p, s, k) = planned.op.key_parts();
+                    let name = format!("{}/{}/{}", p, s, k);
+                    self.delete_target(
+                        client,
+                        planned.store_key.clone(),
+                        name,
+                        None,
+                        batch_key_seq,
+                    )
+                    .await?;
+                    let guard = &mut guards[planned.sorted_idx];
+                    **guard = (**guard).max(batch_version);
+                }
+            }
+
+            let mut next_body = current.as_ref().map(|m| m.body.clone());
+            let mut transaction_items =
+                Vec::with_capacity(surviving.len() + usize::from(manifest_changed));
+            let mut delete_items = Vec::new();
+            let mut settled_ops = Vec::with_capacity(surviving.len());
+            let mut omitted_absent_removals = Vec::new();
+
+            for planned in surviving {
+                let PlannedOp {
+                    op,
+                    slot,
+                    store_key,
+                    sorted_idx: _,
+                    expected,
+                } = planned;
+                match op {
+                    BatchOp::Put {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                        buf,
+                    } => {
+                        let sealed = expected.unwrap_or(0).checked_add(1).ok_or_else(|| {
+                            let msg = format!(
+                                "The version of key {}/{}/{} is exhausted",
+                                primary_namespace, secondary_namespace, key
+                            );
+                            io::Error::new(ErrorKind::InvalidData, msg)
+                        })?;
+                        if let Some(ref slot) = slot {
+                            if manifest_changed
+                                && !current
+                                    .as_ref()
+                                    .expect("manifest_changed implies current manifest")
+                                    .body
+                                    .is_superseded(slot, false)
+                            {
+                                next_body
+                                    .as_mut()
+                                    .expect("manifest_changed implies next_body")
+                                    .put(slot, sealed, &buf)?;
+                            }
+                        }
+                        let value = self.seal(&store_key, sealed, buf);
+                        transaction_items.push(KeyValue {
+                            key: store_key.clone(),
+                            version: expected.unwrap_or(0),
+                            value,
+                            key_seq: Some(batch_key_seq),
+                        });
+                        settled_ops.push((store_key, expected, Mutation::Put));
+                    }
+                    BatchOp::Remove { .. } => match (slot, expected) {
+                        (None, None) => {}
+                        (Some(slot), None) => {
+                            if manifest_changed {
+                                next_body
+                                    .as_mut()
+                                    .expect("manifest_changed implies next_body")
+                                    .remove(&slot);
+                            }
+                            omitted_absent_removals.push(store_key);
+                        }
+                        (slot, Some(version)) => {
+                            if let Some(ref slot) = slot {
+                                if manifest_changed {
+                                    next_body
+                                        .as_mut()
+                                        .expect("manifest_changed implies next_body")
+                                        .remove(slot);
+                                }
+                            }
+                            delete_items.push(KeyValue {
+                                key: store_key.clone(),
+                                version,
+                                value: vec![],
+                                key_seq: Some(batch_key_seq),
+                            });
+                            settled_ops.push((store_key, Some(version), Mutation::Delete));
+                        }
+                    },
+                }
+            }
+
+            let next_manifest = if manifest_changed {
+                let current = current.expect("manifest_changed implies current manifest");
+                let body = next_body.expect("manifest_changed implies next_body");
+                let next = current.next(self.lease.epoch().unsigned_abs(), body);
+                // Allocated under `money_state_lock` so manifest `key_seq`s match commit order.
+                transaction_items.push(self.manifest_item(&next, self.next_key_seq()));
+                Some(next)
+            } else {
+                None
+            };
+
+            if transaction_items.is_empty() && delete_items.is_empty() {
+                for guard in &mut guards {
+                    **guard = (**guard).max(batch_version);
+                }
+                for store_key in omitted_absent_removals {
+                    self.versions.evict(&store_key);
+                }
+                return Ok(());
+            }
+
+            let request = PutObjectRequest {
+                store_id: self.store_id.clone(),
+                global_version: None,
+                transaction_items,
+                delete_items,
+                lease_epoch: Some(self.lease.epoch()),
+            };
+            self.lease.check_held()?;
+            let freeze = if manifest_changed {
+                if !send.try_send() {
+                    return Err(io::Error::new(
+                        ErrorKind::Interrupted,
+                        format!(
+                            "Not committing batch ({}): its caller stopped waiting",
+                            surviving_summary
+                        ),
+                    ));
+                }
+                Some(FreezeOnDrop(Some(&self.freshness.frozen)))
+            } else {
+                None
+            };
+            let result = client.put_object(&request).await;
+            for (store_key, expected, mutation) in &settled_ops {
+                self.versions
+                    .settle(store_key, *expected, *mutation, &result);
+            }
+            result.map_err(|e| {
+                self.lease
+                    .mutation_error(e, format!("Failed to commit batch ({})", surviving_summary))
+            })?;
+
+            for guard in &mut guards {
+                **guard = (**guard).max(batch_version);
+            }
+            for store_key in omitted_absent_removals {
+                self.versions.evict(&store_key);
+            }
+            if let Some(next) = next_manifest {
+                let mark = next.mark();
+                *self.freshness.manifest.lock().expect("lock") = next;
+                self.freshness
+                    .record(runtime, mark, CellWritePolicy::Monotonic)
+                    .await
+                    .map_err(|error| {
+                        io::Error::new(ErrorKind::Other, CellWriteFailed { mark, error })
+                    })?;
+                if let Some(freeze) = freeze {
+                    freeze.disarm();
+                }
+            }
+            Ok(())
+        };
+
+        if has_money_state && !manifest_changed {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Ok(()),
+                res = commit_batch => res,
+            }
+        } else {
+            commit_batch.await
+        }
     }
 
     /// Serves a read from the startup snapshot, or from the server, checked against the manifest.

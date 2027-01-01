@@ -63,7 +63,10 @@ pub use invoices::{
     InvalidCursorCause, Invoice, InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage,
     InvoiceState, InvoicesError, PageNext, RecordError, RepairError,
 };
-pub use kv::{KvError, KvOperation, NamedRateTooLow, RecordDecodeError, WipeEvidence};
+pub use kv::{
+    KvBatchKey, KvBatchOpKind, KvError, KvOperation, NamedRateTooLow, RecordDecodeError,
+    WipeEvidence,
+};
 use kv::{KvStore, SharedStore};
 pub use lnurl::{LnurlError, LnurlSendError, LnurlTransportError, NameHint, PreparedLightningSend};
 pub use lock::LockError;
@@ -157,6 +160,7 @@ pub use tender_ldk_engine::io::vss_store::{
     FreshnessMismatch, FreshnessStartMode, KeyMismatch, LeasePolicy, PersistentDeviceId,
     StoreIdentity, VssLeaseLost, VssStartMode, VssStoreBuildError,
 };
+pub use tender_ldk_engine::io::{BatchKVStore, BatchKVStoreSync, BatchOp, MAX_BATCH_OPS};
 pub use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
 pub use tender_ldk_engine::lightning::ln::msgs::{
     DecodeError, SocketAddress, SocketAddressParseError,
@@ -846,7 +850,7 @@ enum StartFailureQuiescence {
     clippy::too_many_arguments,
     reason = "each start passes its own store and store-mode hook"
 )]
-fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
+fn build_and_start<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static>(
     settings: &Settings,
     storage_dir_path: Option<&NetworkDir>,
     mnemonic: &Mnemonic,
@@ -909,7 +913,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     clippy::too_many_arguments,
     reason = "the arguments of `build_and_start`"
 )]
-fn build_node<S: PaginatedKVStore + Send + Sync + 'static>(
+fn build_node<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static>(
     settings: &Settings,
     storage_dir_path: Option<&NetworkDir>,
     mnemonic: &Mnemonic,
@@ -1201,6 +1205,16 @@ impl<S: PaginatedKVStore> PaginatedKVStore for LockedStore<S> {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
+impl<S: BatchKVStore> BatchKVStore for LockedStore<S> {
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = tender_ldk_engine::lightning::io::Result<()>> + 'static + Send {
+        self.store.write_batch(ops)
+    }
+}
+
 /// Run by a start between its pre-lock mnemonic check and its lock, so a test can move a path.
 #[cfg(test)]
 static BEFORE_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
@@ -1371,7 +1385,7 @@ impl Wallet {
     /// `settings.log` is `LogSink::File` with no path, the runtime is not multi-threaded or
     /// shuts down, the `tender` namespace schema check or startup repair fails, or LDK Node
     /// fails to build or start.
-    pub async fn start_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
+    pub async fn start_with_store<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static>(
         settings: &Settings,
         mnemonic: Mnemonic,
         store: S,
@@ -3113,6 +3127,82 @@ mod tests {
         }
     }
 
+    impl BatchKVStoreSync for Memory {
+        fn write_batch(&self, ops: Vec<BatchOp>) -> io::Result<()> {
+            if ops.len() > MAX_BATCH_OPS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "batch exceeds MAX_BATCH_OPS",
+                ));
+            }
+            let mut seen = std::collections::HashSet::with_capacity(ops.len());
+            for op in &ops {
+                if !seen.insert(op.key_parts()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "duplicate key in write_batch",
+                    ));
+                }
+            }
+            if ops.is_empty() {
+                return Ok(());
+            }
+            {
+                let mut limit = self.1.lock().unwrap();
+                if let Some((failing, left)) = limit.as_mut() {
+                    let matching = ops
+                        .iter()
+                        .filter(|op| {
+                            matches!(
+                                op,
+                                BatchOp::Put {
+                                    primary_namespace,
+                                    ..
+                                } if primary_namespace == failing
+                            )
+                        })
+                        .count();
+                    if matching > 0 {
+                        if *left < matching {
+                            *left = 0;
+                            return Err(io::Error::new(
+                                io::ErrorKind::Other,
+                                "a write this test fails",
+                            ));
+                        }
+                        *left -= matching;
+                    }
+                }
+            }
+            let mut store = self.0.lock().unwrap();
+            let (created, entries) = &mut *store;
+            for op in ops {
+                match op {
+                    BatchOp::Put {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                        buf,
+                    } => match entries.entry([primary_namespace, secondary_namespace, key]) {
+                        Entry::Occupied(mut entry) => entry.get_mut().1 = buf,
+                        Entry::Vacant(entry) => {
+                            *created += 1;
+                            entry.insert((*created, buf));
+                        }
+                    },
+                    BatchOp::Remove {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                    } => {
+                        entries.remove(&[primary_namespace, secondary_namespace, key]);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_start_with_a_hosts_store_refuses_default_file_log_sink_without_touching_store() {
         let settings = Settings {
@@ -4149,6 +4239,12 @@ mod tests {
         }
     }
 
+    impl BatchKVStoreSync for HeldCorruptPaymentRead {
+        fn write_batch(&self, ops: Vec<BatchOp>) -> io::Result<()> {
+            self.memory.write_batch(ops)
+        }
+    }
+
     #[test]
     fn a_loop_that_fails_mid_event_once_told_to_stop_fails_the_stop_with_its_error() {
         use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
@@ -4817,6 +4913,12 @@ mod tests {
             }
         }
 
+        impl BatchKVStoreSync for FailOpenInvoicesList {
+            fn write_batch(&self, ops: Vec<BatchOp>) -> io::Result<()> {
+                self.0.write_batch(ops)
+            }
+        }
+
         let settings = Settings {
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             log: LogSink::Facade,
@@ -5299,6 +5401,15 @@ mod tests {
                 scan_started.notify_one();
                 std::future::pending().await
             }
+        }
+    }
+
+    impl BatchKVStore for BlockingActivityScanStore {
+        fn write_batch(
+            &self,
+            ops: Vec<BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            self.inner.write_batch(ops)
         }
     }
 

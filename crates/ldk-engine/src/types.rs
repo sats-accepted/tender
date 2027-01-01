@@ -43,6 +43,7 @@ use crate::config::{AnchorChannelsConfig, ChannelConfig};
 use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::event::SpliceParameters;
 use crate::fee_estimator::OnchainFeeEstimator;
+use crate::io::{BatchKVStore, BatchOp};
 use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::logger::Logger;
 use crate::message_handler::NodeCustomMessageHandler;
@@ -88,6 +89,10 @@ pub(crate) trait DynStoreTrait: Send + Sync {
             dyn Future<Output = Result<PaginatedListResponse, bitcoin::io::Error>> + Send + 'static,
         >,
     >;
+    fn write_batch_async(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), bitcoin::io::Error>> + Send + 'static>>;
 }
 
 impl<'a> KVStore for dyn DynStoreTrait + 'a {
@@ -143,6 +148,15 @@ impl<'a> PaginatedKVStore for dyn DynStoreTrait + 'a {
             secondary_namespace,
             page_token,
         )
+    }
+}
+
+impl<'a> BatchKVStore for dyn DynStoreTrait + 'a {
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = Result<(), bitcoin::io::Error>> + Send + 'static {
+        DynStoreTrait::write_batch_async(self, ops)
     }
 }
 
@@ -211,9 +225,18 @@ impl PaginatedKVStore for DynStoreRef {
     }
 }
 
-pub(crate) struct DynStoreWrapper<T: PaginatedKVStore + Send + Sync>(pub(crate) T);
+impl BatchKVStore for DynStoreRef {
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = Result<(), bitcoin::io::Error>> + Send + 'static {
+        DynStoreTrait::write_batch_async(&*self.0, ops)
+    }
+}
 
-impl<T: PaginatedKVStore + Send + Sync> DynStoreTrait for DynStoreWrapper<T> {
+pub(crate) struct DynStoreWrapper<T: PaginatedKVStore + BatchKVStore + Send + Sync>(pub(crate) T);
+
+impl<T: PaginatedKVStore + BatchKVStore + Send + Sync> DynStoreTrait for DynStoreWrapper<T> {
     fn read_async(
         &self,
         primary_namespace: &str,
@@ -289,6 +312,13 @@ impl<T: PaginatedKVStore + Send + Sync> DynStoreTrait for DynStoreWrapper<T> {
             secondary_namespace,
             page_token,
         ))
+    }
+
+    fn write_batch_async(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), bitcoin::io::Error>> + Send + 'static>> {
+        Box::pin(BatchKVStore::write_batch(&self.0, ops))
     }
 }
 

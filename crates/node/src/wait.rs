@@ -3321,6 +3321,19 @@ mod tests {
         }
     }
 
+    impl tender_ldk_engine::io::BatchKVStoreSync for Refusing {
+        fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+            if self.is_refusing.load(Ordering::SeqCst)
+                && ops
+                    .iter()
+                    .any(|op| matches!(op, tender_ldk_engine::io::BatchOp::Put { .. }))
+            {
+                return Err(io::Error::new(io::ErrorKind::Other, "refused"));
+            }
+            self.memory.write_batch(ops)
+        }
+    }
+
     /// A built node whose chain source is unreachable.
     fn offline_node() -> Arc<Node> {
         let mut builder =
@@ -3560,6 +3573,12 @@ mod tests {
                     keys: Vec::new(),
                     next_page_token: None,
                 })
+            }
+        }
+
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailRead {
+            fn write_batch(&self, _ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                Ok(())
             }
         }
 
@@ -4050,6 +4069,28 @@ mod tests {
             }
         }
 
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailActivityOnly {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst)
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            tender_ldk_engine::io::BatchOp::Put {
+                                secondary_namespace,
+                                ..
+                            } if secondary_namespace == kv::ACTIVITY_SECONDARY
+                        )
+                    })
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "activity write failed",
+                    ));
+                }
+                self.memory.write_batch(ops)
+            }
+        }
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -4316,6 +4357,25 @@ mod tests {
                 token: Option<PageToken>,
             ) -> io::Result<PaginatedListResponse> {
                 self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailActivity {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst)
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            tender_ldk_engine::io::BatchOp::Put {
+                                secondary_namespace,
+                                ..
+                            } if secondary_namespace == kv::ACTIVITY_SECONDARY
+                        )
+                    })
+                {
+                    return Err(io::Error::new(io::ErrorKind::Other, "injected activity io"));
+                }
+                self.memory.write_batch(ops)
             }
         }
 
@@ -4664,6 +4724,39 @@ mod tests {
             }
         }
 
+        impl tender_ldk_engine::io::BatchKVStoreSync for TrackingStore {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                if ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        tender_ldk_engine::io::BatchOp::Put {
+                            secondary_namespace,
+                            ..
+                        } if secondary_namespace == kv::ACTIVITY_SECONDARY
+                    )
+                }) && self.fail_activity_once.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::new(io::ErrorKind::Other, "mid-replay io error"));
+                }
+                for op in &ops {
+                    if let tender_ldk_engine::io::BatchOp::Remove {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                    } = op
+                    {
+                        self.removed_lazy.lock().unwrap().push((
+                            primary_namespace.clone(),
+                            secondary_namespace.clone(),
+                            key.clone(),
+                            false,
+                        ));
+                    }
+                }
+                self.memory.write_batch(ops)
+            }
+        }
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -4783,6 +4876,12 @@ mod tests {
                 token: Option<PageToken>,
             ) -> io::Result<PaginatedListResponse> {
                 self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        impl tender_ldk_engine::io::BatchKVStoreSync for StallOnce {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                self.memory.write_batch(ops)
             }
         }
 
@@ -5071,6 +5170,35 @@ mod tests {
             }
         }
 
+        impl tender_ldk_engine::io::BatchKVStoreSync for CountingFaultStore {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                if let Some((ref fs, ref fk)) = self.fail_remove_key
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            tender_ldk_engine::io::BatchOp::Remove {
+                                secondary_namespace,
+                                key,
+                                ..
+                            } if secondary_namespace == fs && key == fk
+                        )
+                    })
+                {
+                    let n = self.target_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        self.first_attempt.notify_one();
+                    }
+                    if self.fail_once.swap(false, Ordering::SeqCst) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "transient open_invoice remove failure",
+                        ));
+                    }
+                }
+                self.memory.write_batch(ops)
+            }
+        }
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -5278,6 +5406,12 @@ mod tests {
                 token: Option<PageToken>,
             ) -> io::Result<PaginatedListResponse> {
                 self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailSpliceList {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                self.memory.write_batch(ops)
             }
         }
 
@@ -5734,7 +5868,39 @@ mod tests {
             }
         }
 
-        fn build_node<S: PaginatedKVStoreSync + Send + Sync + 'static>(
+        impl tender_ldk_engine::io::BatchKVStoreSync for SnapshotOnReservation {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                let writes_payment = ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        tender_ldk_engine::io::BatchOp::Put {
+                            primary_namespace,
+                            ..
+                        } if primary_namespace == "payments"
+                    )
+                });
+                if !self.sealed.load(Ordering::SeqCst) {
+                    self.snapshot.write_batch(ops.clone())?;
+                }
+                let res = self.live.write_batch(ops);
+                if res.is_ok()
+                    && writes_payment
+                    && !self.sealed.load(Ordering::SeqCst)
+                    && !self
+                        .live
+                        .list("outbound_reservations", "")
+                        .unwrap_or_default()
+                        .is_empty()
+                {
+                    self.sealed.store(true, Ordering::SeqCst);
+                }
+                res
+            }
+        }
+
+        fn build_node<
+            S: PaginatedKVStoreSync + tender_ldk_engine::io::BatchKVStoreSync + Send + Sync + 'static,
+        >(
             handle: &Handle,
             esplora_url: &str,
             store: Arc<S>,
@@ -6015,6 +6181,37 @@ mod tests {
                 token: Option<PageToken>,
             ) -> io::Result<PaginatedListResponse> {
                 self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailRemoveStore {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                let removes_splice_in = ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        tender_ldk_engine::io::BatchOp::Remove {
+                            secondary_namespace,
+                            ..
+                        } if secondary_namespace == kv::SPLICE_INS_SECONDARY
+                    )
+                });
+                if removes_splice_in && self.fail_before_once.swap(false, Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected failure before splice-in delete",
+                    ));
+                }
+                let res = self.memory.write_batch(ops);
+                if res.is_ok()
+                    && removes_splice_in
+                    && self.fail_after_once.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected ambiguous failure after splice-in delete",
+                    ));
+                }
+                res
             }
         }
 

@@ -41,6 +41,8 @@ mod in_memory_store {
         KVStore, MigratableKVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
     };
 
+    use crate::io::{validate_batch_ops, BatchKVStore, BatchOp};
+
     pub(crate) const IN_MEMORY_PAGE_SIZE: usize = 50;
 
     pub struct InMemoryStore {
@@ -130,6 +132,52 @@ mod in_memory_store {
                 ct_ns.remove(key);
             }
 
+            Ok(())
+        }
+
+        fn write_batch_internal(&self, ops: Vec<BatchOp>) -> io::Result<()> {
+            validate_batch_ops(&ops)?;
+            if ops.is_empty() {
+                return Ok(());
+            }
+            let mut persisted_lock = self.persisted_bytes.lock().unwrap();
+            let mut ct_lock = self.creation_times.lock().unwrap();
+            for op in ops {
+                match op {
+                    BatchOp::Put {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                        buf,
+                    } => {
+                        let prefixed = format!("{primary_namespace}/{secondary_namespace}");
+                        persisted_lock
+                            .entry(prefixed.clone())
+                            .or_default()
+                            .insert(key.clone(), buf);
+                        ct_lock
+                            .entry(prefixed)
+                            .or_default()
+                            .entry(key)
+                            .or_insert_with(|| {
+                                self.creation_counter.fetch_add(1, Ordering::Relaxed)
+                            });
+                    }
+                    BatchOp::Remove {
+                        primary_namespace,
+                        secondary_namespace,
+                        key,
+                    } => {
+                        let prefixed = format!("{primary_namespace}/{secondary_namespace}");
+                        if let Some(outer_ref) = persisted_lock.get_mut(&prefixed) {
+                            outer_ref.remove(&key);
+                        }
+                        if let Some(ct_ns) = ct_lock.get_mut(&prefixed) {
+                            ct_ns.remove(&key);
+                        }
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -292,6 +340,16 @@ mod in_memory_store {
         ) -> impl Future<Output = Result<Vec<(String, String, String)>, io::Error>> + 'static + Send
         {
             let res = self.list_all_keys_internal();
+            async move { res }
+        }
+    }
+
+    impl BatchKVStore for InMemoryStore {
+        fn write_batch(
+            &self,
+            ops: Vec<BatchOp>,
+        ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+            let res = self.write_batch_internal(ops);
             async move { res }
         }
     }

@@ -4573,6 +4573,12 @@ pub(crate) mod tests {
             }
         }
 
+        impl tender_ldk_engine::io::BatchKVStoreSync for CleanupFaultStore {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                self.memory.write_batch(ops)
+            }
+        }
+
         block_on(async {
             // Case 1: SpliceContributionMismatch + transient read failure -> transient remove
             // failure -> retry clears Negotiating and emits ContributionMismatch without stranding.

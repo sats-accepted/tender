@@ -1835,3 +1835,542 @@ mod node_stop {
         });
     }
 }
+
+mod batch_tests {
+    use super::*;
+    use crate::io::{BatchKVStore, BatchOp, MAX_BATCH_OPS};
+
+    fn batch_put((p, s, k): Path, value: &[u8]) -> BatchOp {
+        BatchOp::Put {
+            primary_namespace: p.to_string(),
+            secondary_namespace: s.to_string(),
+            key: k.to_string(),
+            buf: value.to_vec(),
+        }
+    }
+
+    fn batch_remove((p, s, k): Path) -> BatchOp {
+        BatchOp::Remove {
+            primary_namespace: p.to_string(),
+            secondary_namespace: s.to_string(),
+            key: k.to_string(),
+        }
+    }
+
+    #[test]
+    fn batch_op_debug_redacts_buf_bytes() {
+        let secret = b"top-secret-seed-or-record-payload";
+        let op = batch_put(("tender", "invoices", "k"), secret);
+        let formatted = format!("{op:?}");
+        assert!(
+            formatted.contains(&format!("buf_len: {}", secret.len())),
+            "{formatted}"
+        );
+        assert!(!formatted.contains("top-secret"), "{formatted}");
+        assert!(
+            !formatted.contains(&format!("{:?}", &secret[..4])),
+            "{formatted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_op_fast_path_and_reserved_key_rejection() {
+        let server = MockVss::start();
+        let cell = MemoryCell::new(&server);
+        let store = start(&server, Some(&cell));
+
+        // Reserved internal keys are rejected in both 1-op and multi-op batches.
+        for reserved in [("", "", MANIFEST_KEY), ("", "", "vss_schema_version")] {
+            for ops in [
+                vec![batch_put(reserved, b"x")],
+                vec![batch_remove(reserved)],
+                vec![batch_put(METRICS, b"m"), batch_put(reserved, b"x")],
+            ] {
+                let err = BatchKVStore::write_batch(&store, ops).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput, "{reserved:?}");
+            }
+        }
+
+        // Empty batch is a no-op; oversized and duplicate batches return InvalidInput.
+        BatchKVStore::write_batch(&store, Vec::new()).await.unwrap();
+        let oversized: Vec<BatchOp> = (0..=MAX_BATCH_OPS)
+            .map(|i| BatchOp::Put {
+                primary_namespace: "ns".to_string(),
+                secondary_namespace: String::new(),
+                key: format!("k{i}"),
+                buf: vec![1],
+            })
+            .collect();
+        assert_eq!(
+            BatchKVStore::write_batch(&store, oversized)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            BatchKVStore::write_batch(
+                &store,
+                vec![batch_put(METRICS, b"a"), batch_remove(METRICS)],
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // 1-op fast-path: absent money remove sends delete_target tombstone without advancing seq.
+        let seq_before = cell.seq();
+        let deletes_before = server.count("/deleteObject");
+        BatchKVStore::write_batch(&store, vec![batch_remove(MANAGER)])
+            .await
+            .unwrap();
+        assert_eq!(cell.seq(), seq_before);
+        assert_eq!(server.count("/deleteObject"), deletes_before + 1);
+
+        // 1-op fast-path & multi-key batch of superseded Slot::Update bypass manifest advancement.
+        put(&store, MONITOR, &monitor(3)).await.unwrap();
+        let seq_after_mon = cell.seq();
+        let puts_before = server.count("/putObjects");
+        BatchKVStore::write_batch(&store, vec![batch_put(update_path("2"), b"late")])
+            .await
+            .unwrap();
+        assert_eq!(cell.seq(), seq_after_mon);
+        BatchKVStore::write_batch(
+            &store,
+            vec![
+                batch_put(update_path("1"), b"late1"),
+                batch_put(update_path("2"), b"late2"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(cell.seq(), seq_after_mon);
+        assert_eq!(shapes(&server, puts_before), [(1, 0), (2, 0)]);
+    }
+
+    #[tokio::test]
+    async fn transaction_items_preserve_caller_op_order_with_manifest_last() {
+        let server = MockVss::start();
+        let cell = MemoryCell::new(&server);
+        let store = start(&server, Some(&cell));
+
+        // Caller order intentionally differs from canonical locking_key alphabetical order.
+        let ops = vec![
+            batch_put(("tender", "z_sub", "k3"), b"v3"),
+            batch_put(("tender", "a_sub", "k1"), b"v1"),
+            batch_put(("tender", "m_sub", "k2"), b"v2"),
+        ];
+        let puts_before = server.count("/putObjects");
+        BatchKVStore::write_batch(&store, ops).await.unwrap();
+
+        let all_puts = puts(&server);
+        assert_eq!(all_puts.len(), puts_before + 1);
+        let items: Vec<&str> = all_puts[puts_before]
+            .transaction_items
+            .iter()
+            .map(|kv| kv.key.as_str())
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                name(&store, ("tender", "z_sub", "k3")),
+                name(&store, ("tender", "a_sub", "k1")),
+                name(&store, ("tender", "m_sub", "k2")),
+                name(&store, ("", "", MANIFEST_KEY)),
+            ]
+        );
+        assert_eq!(cell.seq(), 2);
+    }
+
+    #[tokio::test]
+    async fn call_order_post_race_write_cold_race_abandon_and_cache_eviction() {
+        // Part A: batch(k=1, other=1) created before write(k=2), polled in BOTH orders;
+        // value 2 always survives and subsequent write(k=3) succeeds without Conflict/freeze.
+        for poll_single_first in [true, false] {
+            let server = MockVss::start();
+            let cell = MemoryCell::new(&server);
+            let store = start(&server, Some(&cell));
+            let k: Path = ("tender", "s", "k");
+            let other: Path = ("tender", "s", "other");
+
+            let batch_fut =
+                BatchKVStore::write_batch(&store, vec![batch_put(k, b"1"), batch_put(other, b"1")]);
+            let single_fut = KVStore::write(&store, k.0, k.1, k.2, b"2".to_vec());
+
+            if poll_single_first {
+                single_fut.await.unwrap();
+                batch_fut.await.unwrap();
+            } else {
+                batch_fut.await.unwrap();
+                single_fut.await.unwrap();
+            }
+            assert_eq!(get(&store, k).await.unwrap(), b"2");
+            assert_eq!(get(&store, other).await.unwrap(), b"1");
+
+            put(&store, k, b"3").await.unwrap();
+            assert_eq!(get(&store, k).await.unwrap(), b"3");
+        }
+
+        // Part B: cold pre-resolution racing a concurrent write(k=2) on uncached keys.
+        {
+            let server = MockVss::start();
+            let cell = MemoryCell::new(&server);
+            let store = start(&server, Some(&cell));
+            let k: Path = ("tender", "cold", "k");
+            let other: Path = ("tender", "cold", "other");
+            server.delay("/listKeyVersions", Duration::from_millis(30));
+
+            let batch_fut =
+                BatchKVStore::write_batch(&store, vec![batch_put(k, b"1"), batch_put(other, b"1")]);
+            let single_fut = KVStore::write(&store, k.0, k.1, k.2, b"2".to_vec());
+            let (b_res, s_res) = tokio::join!(batch_fut, single_fut);
+            b_res.unwrap();
+            s_res.unwrap();
+            assert_eq!(get(&store, k).await.unwrap(), b"2");
+            put(&store, k, b"3").await.unwrap();
+            assert_eq!(get(&store, k).await.unwrap(), b"3");
+        }
+
+        // Part C: abandoning an older batch waiting on a lock while a newer batch commits.
+        {
+            let server = MockVss::start();
+            let cell = MemoryCell::new(&server);
+            let store = start(&server, Some(&cell));
+            let a: Path = ("tender", "ab", "a");
+            let b: Path = ("tender", "ab", "b");
+
+            let lock_key = format!("{}#{}#{}", a.0, a.1, a.2);
+            let held = store.inner.get_inner_lock_ref(lock_key.clone());
+            let guard = held.lock().await;
+
+            let older = tokio::spawn({
+                let store = store.clone();
+                async move {
+                    BatchKVStore::write_batch(
+                        &store,
+                        vec![batch_put(a, b"old"), batch_put(b, b"old")],
+                    )
+                    .await
+                }
+            });
+            // Let the older batch register and park on the held lock.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            older.abort();
+            let _ = older.await;
+
+            let newer = tokio::spawn({
+                let store = store.clone();
+                async move {
+                    BatchKVStore::write_batch(
+                        &store,
+                        vec![batch_put(a, b"new"), batch_put(b, b"new")],
+                    )
+                    .await
+                }
+            });
+            drop(guard);
+            store.inner.clean_locks(held, lock_key);
+            newer.await.unwrap().unwrap();
+            assert_eq!(get(&store, a).await.unwrap(), b"new");
+            assert_eq!(get(&store, b).await.unwrap(), b"new");
+        }
+
+        // Part D: evicting omitted absent money removals from VersionCache (both mixed and all-absent).
+        {
+            let server = MockVss::start();
+            let cell = MemoryCell::new(&server);
+            let store = start(&server, Some(&cell));
+            let absent1: Path = ("tender", "ev", "absent1");
+            let absent2: Path = ("tender", "ev", "absent2");
+            let present: Path = ("tender", "ev", "present");
+
+            BatchKVStore::write_batch(
+                &store,
+                vec![batch_remove(absent1), batch_put(present, b"v")],
+            )
+            .await
+            .unwrap();
+            assert_eq!(store.inner.versions.get(&name(&store, absent1)), None);
+
+            let puts_before = server.count("/putObjects");
+            let seq_before = cell.seq();
+            BatchKVStore::write_batch(&store, vec![batch_remove(absent1), batch_remove(absent2)])
+                .await
+                .unwrap();
+            assert_eq!(server.count("/putObjects"), puts_before);
+            assert_eq!(cell.seq(), seq_before);
+            assert_eq!(store.inner.versions.get(&name(&store, absent1)), None);
+            assert_eq!(store.inner.versions.get(&name(&store, absent2)), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn lock_map_zero_leak_and_shutdown_cancellation() {
+        // 1. Rejected lease.admit() after lease release leaks zero locks.
+        {
+            let server = MockVss::start();
+            let store = start(&server, None);
+            store.release_if_quiescent(true).await.unwrap();
+            let err = BatchKVStore::write_batch(
+                &store,
+                vec![
+                    batch_put(("ns", "", "a"), b"1"),
+                    batch_put(("ns", "", "b"), b"2"),
+                ],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+            assert!(store.inner.locks.lock().unwrap().is_empty());
+        }
+
+        // 2. Failed cold lookup (invalid version < 1) leaks zero locks.
+        {
+            let server = MockVss::start();
+            let store = start(&server, None);
+            let bad_key = name(&store, ("ns", "", "bad"));
+            serve_object(
+                &server,
+                KeyValue {
+                    key: bad_key,
+                    version: 0,
+                    ..Default::default()
+                },
+            );
+            let err = BatchKVStore::write_batch(
+                &store,
+                vec![
+                    batch_put(("ns", "", "bad"), b"1"),
+                    batch_put(("ns", "", "ok"), b"2"),
+                ],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(store.inner.locks.lock().unwrap().is_empty());
+        }
+
+        // 3. Abandoned cold-lookup PendingAck leaks zero locks and does not freeze the money gate.
+        {
+            let server = MockVss::start();
+            let cell = MemoryCell::new(&server);
+            let store = start(&server, Some(&cell));
+            server.delay("/listKeyVersions", Duration::from_millis(80));
+            let task = tokio::spawn({
+                let store = store.clone();
+                async move {
+                    BatchKVStore::write_batch(
+                        &store,
+                        vec![
+                            batch_put(("tender", "s", "k1"), b"1"),
+                            batch_put(("tender", "s", "k2"), b"2"),
+                        ],
+                    )
+                    .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            task.abort();
+            let _ = task.await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !store.inner.locks.lock().unwrap().is_empty() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "locks leaked after cold-lookup abandonment"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            server.script.lock().unwrap().clear_faults();
+            put(&store, MANAGER, b"still-open").await.unwrap();
+        }
+
+        // 4. Dropping VssStore cancels detached non-money and bypassed-update batches cleanly
+        // without firing on_lease_lost after lease takeover.
+        for bypassed_update in [false, true] {
+            let server = MockVss::start();
+            let (mut opts, lost_rx) = no_renewal();
+            opts.lease.start_mode = VssStartMode::InitializeEmpty;
+            let store = open(&server, opts).unwrap();
+            if bypassed_update {
+                put(&store, MONITOR, &monitor(5)).await.unwrap();
+            }
+            server.delay("/putObjects", Duration::from_millis(200));
+            let ops = if bypassed_update {
+                vec![
+                    batch_put(update_path("1"), b"u1"),
+                    batch_put(update_path("2"), b"u2"),
+                ]
+            } else {
+                vec![
+                    batch_put(("bdk_wallet", "", "a"), b"1"),
+                    batch_put(("bdk_wallet", "", "b"), b"2"),
+                ]
+            };
+            let task = tokio::spawn({
+                let store = store.clone();
+                async move { BatchKVStore::write_batch(&store, ops).await }
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            task.abort();
+            let _ = task.await;
+            server.fault(
+                "/putObjects",
+                Fault::Refuse(ErrorCode::LeaseEpochMismatchException),
+            );
+            drop(store);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(lost_rx.try_recv().is_err(), "unexpected on_lease_lost");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_money_abort_keeps_gate_open_and_lease_loss_propagates() {
+        // Part A: Aborting a non-money batch after send never freezes the money gate.
+        {
+            let server = MockVss::start();
+            let cell = MemoryCell::new(&server);
+            let store = start(&server, Some(&cell));
+            server.delay("/putObjects", Duration::from_millis(120));
+            let sent = server.count("/putObjects");
+            let task = tokio::spawn({
+                let store = store.clone();
+                async move {
+                    BatchKVStore::write_batch(
+                        &store,
+                        vec![
+                            batch_put(("bdk_wallet", "", "x"), b"1"),
+                            batch_put(("bdk_wallet", "", "y"), b"2"),
+                        ],
+                    )
+                    .await
+                }
+            });
+            server.wait_for("/putObjects", sent + 1).await;
+            task.abort();
+            let _ = task.await;
+            // Gate must remain open for subsequent ChannelManager writes.
+            put(&store, MANAGER, b"ok").await.unwrap();
+        }
+
+        // Part B: LeaseEpochMismatchException fires on_lease_lost and returns BrokenPipe;
+        // ordinary transport error returns Other without calling on_lease_lost.
+        {
+            let server = MockVss::start();
+            let (mut opts, lost_rx) = no_renewal();
+            opts.lease.start_mode = VssStartMode::InitializeEmpty;
+            opts.max_response_body_size = Some(1024);
+            let store = open(&server, opts).unwrap();
+
+            server.fault("/putObjects", Fault::Oversized);
+            let err = BatchKVStore::write_batch(
+                &store,
+                vec![
+                    batch_put(("bdk_wallet", "", "a"), b"1"),
+                    batch_put(("bdk_wallet", "", "b"), b"2"),
+                ],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Other);
+            assert_eq!(store.lease_lost(), None);
+            assert!(lost_rx.try_recv().is_err());
+
+            server.fault(
+                "/putObjects",
+                Fault::Refuse(ErrorCode::LeaseEpochMismatchException),
+            );
+            let err = BatchKVStore::write_batch(
+                &store,
+                vec![
+                    batch_put(("bdk_wallet", "", "c"), b"1"),
+                    batch_put(("bdk_wallet", "", "d"), b"2"),
+                ],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+            assert_eq!(
+                lost_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .lease_epoch,
+                1
+            );
+            assert_eq!(store.lease_lost().unwrap().lease_epoch, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_tombstone_advances_watermark_and_abandonment_skips_delete() {
+        // Part A: Absent non-money Remove(k_del) succeeds via delete_target before put_object
+        // fails; an earlier queued write(k_del, v < batch_version) polled afterwards is skipped
+        // cleanly without ConflictError.
+        {
+            let server = MockVss::start();
+            let store = start(&server, None);
+            let k_del: Path = ("bdk_wallet", "", "k_del");
+            let k_put: Path = ("bdk_wallet", "", "k_put");
+
+            // Allocate version V1 < batch_version synchronously without polling yet.
+            let earlier_write =
+                KVStore::write(&store, k_del.0, k_del.1, k_del.2, b"stale".to_vec());
+
+            server.fault("/putObjects", Fault::Refuse(ErrorCode::ConflictException));
+            let err = BatchKVStore::write_batch(
+                &store,
+                vec![batch_remove(k_del), batch_put(k_put, b"val")],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(server.count("/deleteObject"), 1);
+
+            server.script.lock().unwrap().clear_faults();
+            let puts_before = server.count("/putObjects");
+            earlier_write.await.unwrap();
+            // Superseded write was skipped locally without hitting the server.
+            assert_eq!(server.count("/putObjects"), puts_before);
+        }
+
+        // Part B: Abandoning PendingAck on a mixed money + absent non-money remove batch before
+        // final lock acquisition sends zero DeleteObjectRequests.
+        {
+            let server = MockVss::start();
+            let cell = MemoryCell::new(&server);
+            let store = start(&server, Some(&cell));
+            let k_del: Path = ("bdk_wallet", "", "absent_del");
+            let k_money: Path = ("tender", "s", "m");
+
+            // Hold k_money's lock so the batch blocks on final lock acquisition and is abandoned
+            // before sending any DeleteObjectRequest.
+            let lock_key = format!("{}#{}#{}", k_money.0, k_money.1, k_money.2);
+            let held = store.inner.get_inner_lock_ref(lock_key.clone());
+            let guard = held.lock().await;
+
+            let task = tokio::spawn({
+                let store = store.clone();
+                async move {
+                    BatchKVStore::write_batch(
+                        &store,
+                        vec![batch_remove(k_del), batch_put(k_money, b"v")],
+                    )
+                    .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            task.abort();
+            let _ = task.await;
+            drop(guard);
+            store.inner.clean_locks(held, lock_key);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !store.inner.locks.lock().unwrap().is_empty() {
+                assert!(tokio::time::Instant::now() < deadline, "locks leaked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(server.count("/deleteObject"), 0);
+            put(&store, MANAGER, b"still-open").await.unwrap();
+        }
+    }
+}

@@ -66,6 +66,7 @@ pub(super) struct Script {
     transient: HashMap<&'static str, usize>,
     delays: HashMap<&'static str, Duration>,
     pub(super) objects: HashMap<String, KeyValue>,
+    key_fences: HashMap<(i64, String), i64>,
     requests: Vec<(String, Vec<u8>)>,
 }
 
@@ -117,9 +118,10 @@ impl MockVss {
     fn answer(&self, path: &str, body: &[u8]) -> (&'static str, Vec<u8>) {
         let refusal = |error_code: ErrorCode| {
             let status = match error_code {
-                ErrorCode::NoSuchKeyException => "404 Not Found",
                 ErrorCode::AuthException => "401 Unauthorized",
                 ErrorCode::InternalServerException => "500 Internal Server Error",
+                ErrorCode::InvalidRequestException => "400 Bad Request",
+                ErrorCode::NoSuchKeyException => "404 Not Found",
                 _ => "409 Conflict",
             };
             let response = ErrorResponse {
@@ -189,6 +191,49 @@ impl MockVss {
             }
             "/putObjects" => {
                 let request = PutObjectRequest::decode(body).unwrap();
+                let total = request.transaction_items.len() + request.delete_items.len();
+                if total == 0 || total > 1000 {
+                    return refusal(ErrorCode::InvalidRequestException);
+                }
+                let mut seen = std::collections::HashSet::with_capacity(total);
+                for item in request
+                    .transaction_items
+                    .iter()
+                    .chain(request.delete_items.iter())
+                {
+                    if !seen.insert(item.key.as_str()) {
+                        return refusal(ErrorCode::InvalidRequestException);
+                    }
+                    if item.key_seq.is_none_or(|seq| seq <= 0) {
+                        return refusal(ErrorCode::InvalidRequestException);
+                    }
+                    if let Some(epoch) = request.lease_epoch {
+                        let seq = item.key_seq.unwrap();
+                        if script
+                            .key_fences
+                            .get(&(epoch, item.key.clone()))
+                            .is_some_and(|&prev| seq <= prev)
+                        {
+                            return refusal(ErrorCode::ConflictException);
+                        }
+                    }
+                }
+                for removed in &request.delete_items {
+                    if !script.objects.contains_key(&removed.key) {
+                        return refusal(ErrorCode::ConflictException);
+                    }
+                }
+                if let Some(epoch) = request.lease_epoch {
+                    for item in request
+                        .transaction_items
+                        .iter()
+                        .chain(request.delete_items.iter())
+                    {
+                        script
+                            .key_fences
+                            .insert((epoch, item.key.clone()), item.key_seq.unwrap());
+                    }
+                }
                 for removed in &request.delete_items {
                     script.objects.remove(&removed.key);
                 }
@@ -206,7 +251,22 @@ impl MockVss {
             }
             "/deleteObject" => {
                 let request = DeleteObjectRequest::decode(body).unwrap();
-                script.objects.remove(&request.key_value.unwrap().key);
+                let kv = request.key_value.unwrap();
+                if kv.key_seq.is_none_or(|seq| seq <= 0) {
+                    return refusal(ErrorCode::InvalidRequestException);
+                }
+                if let Some(epoch) = request.lease_epoch {
+                    let seq = kv.key_seq.unwrap();
+                    if script
+                        .key_fences
+                        .get(&(epoch, kv.key.clone()))
+                        .is_some_and(|&prev| seq <= prev)
+                    {
+                        return refusal(ErrorCode::ConflictException);
+                    }
+                    script.key_fences.insert((epoch, kv.key.clone()), seq);
+                }
+                script.objects.remove(&kv.key);
                 DeleteObjectResponse::default().encode_to_vec()
             }
             _ => free_lease_response(path).expect("unexpected VSS endpoint"),
@@ -216,7 +276,11 @@ impl MockVss {
     }
 
     pub(super) fn observed(&self, state: LeaseState, lease_epoch: i64, initialized: bool) {
-        self.script.lock().unwrap().observed = GetLeaseResponse {
+        let mut script = self.script.lock().unwrap();
+        script
+            .key_fences
+            .retain(|(epoch, _), _| *epoch <= lease_epoch);
+        script.observed = GetLeaseResponse {
             state: state.into(),
             lease_epoch,
             last_heartbeat_secs: Some(1_000),

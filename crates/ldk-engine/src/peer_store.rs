@@ -262,6 +262,15 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for FailingStore {
+        fn write_batch(
+            &self,
+            _ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+            async { Err(io::Error::new(io::ErrorKind::Other, "write_batch failed")) }
+        }
+    }
+
     fn test_peer_info() -> PeerInfo {
         PeerInfo {
             node_id: PublicKey::from_str(

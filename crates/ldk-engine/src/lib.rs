@@ -350,6 +350,39 @@ impl DynStoreTrait for ChannelManagerPersistHook {
         self.inner
             .list_paginated_async(primary_namespace, secondary_namespace, page_token)
     }
+
+    fn write_batch_async(
+        &self,
+        ops: Vec<crate::io::BatchOp>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), bitcoin::io::Error>> + Send + 'static>,
+    > {
+        let is_channel_manager = ops.iter().any(|op| {
+            matches!(
+                op,
+                crate::io::BatchOp::Put {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                    ..
+                } if primary_namespace == CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE
+                    && secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
+                    && key == CHANNEL_MANAGER_PERSISTENCE_KEY
+            )
+        });
+        let write_epoch = is_channel_manager.then(|| self.close_commit_state.begin_cm_persist());
+        let fut = self.inner.write_batch_async(ops);
+        let close_commit_state = Arc::clone(&self.close_commit_state);
+        Box::pin(async move {
+            let res = fut.await;
+            if res.is_ok() {
+                if let Some(epoch) = write_epoch {
+                    close_commit_state.finish_cm_persist(epoch);
+                }
+            }
+            res
+        })
+    }
 }
 
 /// The main interface object of LDK Node, wrapping the necessary LDK and BDK functionalities.
@@ -8161,6 +8194,36 @@ pub(crate) mod fail_stop_tests {
                    + 'static {
                 self.inner
                     .list_paginated(primary_namespace, secondary_namespace, page_token)
+            }
+        }
+
+        impl crate::io::BatchKVStore for GatedCmStore {
+            fn write_batch(
+                &self,
+                ops: Vec<crate::io::BatchOp>,
+            ) -> impl Future<Output = Result<(), io::Error>> + Send + 'static {
+                let is_cm = ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        crate::io::BatchOp::Put {
+                            primary_namespace,
+                            secondary_namespace,
+                            key,
+                            ..
+                        } if primary_namespace == CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE
+                            && secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
+                            && key == CHANNEL_MANAGER_PERSISTENCE_KEY
+                    )
+                });
+                let gate = is_cm.then(|| self.cm_gate.lock().unwrap().take()).flatten();
+                let inner = Arc::clone(&self.inner);
+                async move {
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    inner.write_batch(ops).await
+                }
             }
         }
 

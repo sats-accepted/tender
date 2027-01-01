@@ -7,6 +7,190 @@
 
 //! Objects and traits for data persistence.
 
+use std::collections::HashSet;
+use std::fmt;
+use std::future::Future;
+
+use lightning::io;
+use lightning::util::persist::{KVStore, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper};
+
+use crate::io::utils::check_namespace_key_validity;
+
+/// Maximum operations per [`BatchKVStore::write_batch`] call.
+///
+/// Leaves one slot for `vss_freshness_manifest` under `vss-server`'s 1000-item
+/// `PutObjectRequest` limit (`vss-server@6b123c1:impls/src/postgres_store.rs:292`).
+pub const MAX_BATCH_OPS: usize = 999;
+
+/// One mutation inside an atomic [`BatchKVStore::write_batch`] call.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BatchOp {
+    /// Writes `buf` under `(primary_namespace, secondary_namespace, key)`.
+    Put {
+        /// Primary namespace.
+        primary_namespace: String,
+        /// Secondary namespace.
+        secondary_namespace: String,
+        /// Key within the namespace.
+        key: String,
+        /// Serialized bytes to persist.
+        buf: Vec<u8>,
+    },
+    /// Durably removes `(primary_namespace, secondary_namespace, key)`.
+    Remove {
+        /// Primary namespace.
+        primary_namespace: String,
+        /// Secondary namespace.
+        secondary_namespace: String,
+        /// Key within the namespace.
+        key: String,
+    },
+}
+
+impl BatchOp {
+    /// Returns `(primary_namespace, secondary_namespace, key)`.
+    pub fn key_parts(&self) -> (&str, &str, &str) {
+        match self {
+            Self::Put {
+                primary_namespace,
+                secondary_namespace,
+                key,
+                ..
+            }
+            | Self::Remove {
+                primary_namespace,
+                secondary_namespace,
+                key,
+            } => (primary_namespace, secondary_namespace, key),
+        }
+    }
+}
+
+impl fmt::Debug for BatchOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Put {
+                primary_namespace,
+                secondary_namespace,
+                key,
+                buf,
+            } => f
+                .debug_struct("Put")
+                .field("primary_namespace", primary_namespace)
+                .field("secondary_namespace", secondary_namespace)
+                .field("key", key)
+                .field("buf_len", &buf.len())
+                .finish(),
+            Self::Remove {
+                primary_namespace,
+                secondary_namespace,
+                key,
+            } => f
+                .debug_struct("Remove")
+                .field("primary_namespace", primary_namespace)
+                .field("secondary_namespace", secondary_namespace)
+                .field("key", key)
+                .finish(),
+        }
+    }
+}
+
+/// Validates batch length, uniqueness of `(primary, secondary, key)` triples, and namespace/key
+/// syntax before a backend begins executing a batch.
+pub(crate) fn validate_batch_ops(ops: &[BatchOp]) -> io::Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    if ops.len() > MAX_BATCH_OPS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Batch size {} exceeds maximum of {}",
+                ops.len(),
+                MAX_BATCH_OPS
+            ),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(ops.len());
+    for op in ops {
+        let (primary, secondary, key) = op.key_parts();
+        check_namespace_key_validity(primary, secondary, Some(key), "write_batch")?;
+        if !seen.insert((primary, secondary, key)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Duplicate key in write_batch: {}/{}/{}",
+                    primary, secondary, key
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Formats a bounded op-count and key summary for batch error messages and logs.
+#[cfg(feature = "storage-vss")]
+pub(crate) fn format_batch_summary<'a, I>(keys: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    I::IntoIter: ExactSizeIterator,
+{
+    const MAX_LISTED: usize = 8;
+    let iter = keys.into_iter();
+    let count = iter.len();
+    let listed: Vec<String> = iter
+        .take(MAX_LISTED)
+        .map(|(p, s, k)| format!("{}/{}/{}", p, s, k))
+        .collect();
+    if count > MAX_LISTED {
+        format!(
+            "{} ops [{}, +{} more]",
+            count,
+            listed.join(", "),
+            count - MAX_LISTED
+        )
+    } else {
+        format!("{} ops [{}]", count, listed.join(", "))
+    }
+}
+
+/// Extension of [`KVStore`] that applies a batch of writes and durable removals atomically.
+pub trait BatchKVStore: KVStore {
+    /// Atomically applies all `ops` in a single durable transaction.
+    ///
+    /// Rules enforced across all implementations:
+    /// - Empty `ops` returns `Ok(())` without mutating storage.
+    /// - `ops.len() > MAX_BATCH_OPS` or duplicate `(primary, secondary, key)` triples return
+    ///   `Err(io::ErrorKind::InvalidInput)`.
+    /// - Namespace/key validity is checked via the same rules as single-key [`KVStore`] methods.
+    /// - Per-key call order is preserved across concurrent single-key and batch operations.
+    /// - `Put` items are applied in caller `ops` order so insertion-order pagination matches.
+    /// - Removing an absent key is a no-op and never errors or rolls back sibling puts.
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = io::Result<()>> + 'static + Send;
+}
+
+/// Synchronous companion to [`BatchKVStore`], bridged by [`PaginatedKVStoreSyncWrapper`].
+pub trait BatchKVStoreSync: PaginatedKVStoreSync {
+    /// Atomically applies all `ops` in a single durable transaction.
+    fn write_batch(&self, ops: Vec<BatchOp>) -> io::Result<()>;
+}
+
+impl<K: core::ops::Deref> BatchKVStore for PaginatedKVStoreSyncWrapper<K>
+where
+    K::Target: PaginatedKVStoreSync + BatchKVStoreSync,
+{
+    fn write_batch(
+        &self,
+        ops: Vec<BatchOp>,
+    ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+        let res = self.0.write_batch(ops);
+        async move { res }
+    }
+}
+
 #[cfg(feature = "storage-vss")]
 pub mod freshness;
 #[cfg(feature = "storage-sqlite")]

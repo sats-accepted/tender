@@ -8322,6 +8322,15 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for ReadCountingStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            crate::io::BatchKVStore::write_batch(&*self.inner, ops)
+        }
+    }
+
     /// An in-memory store whose writes and reads can be made to fail on demand, all of them or
     /// those of one primary namespace, counting the failed writes so tests can wait for a write
     /// to have actually failed rather than guessing with a sleep.
@@ -8493,6 +8502,61 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for FailSwitchStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let inner = Arc::clone(&self.inner);
+            let fail_writes = Arc::clone(&self.fail_writes);
+            let failed_writes = Arc::clone(&self.failed_writes);
+            let writes_before_failing = Arc::clone(&self.writes_before_failing);
+            let matching_puts = ops
+                .iter()
+                .filter(|op| match op {
+                    crate::io::BatchOp::Put {
+                        primary_namespace,
+                        key,
+                        ..
+                    } => {
+                        self.failing_namespace
+                            .as_deref()
+                            .is_none_or(|ns| ns == primary_namespace)
+                            && self
+                                .failing_key
+                                .as_deref()
+                                .is_none_or(|failing| failing == key)
+                    }
+                    crate::io::BatchOp::Remove { .. } => false,
+                })
+                .count();
+            async move {
+                if matching_puts > 0 && fail_writes.load(Ordering::Acquire) {
+                    let passed = loop {
+                        let remaining = writes_before_failing.load(Ordering::Acquire);
+                        if remaining == 0 {
+                            break false;
+                        }
+                        let claimed = writes_before_failing.compare_exchange(
+                            remaining,
+                            remaining - 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        if claimed.is_ok() {
+                            break true;
+                        }
+                    };
+                    if !passed {
+                        failed_writes.fetch_add(1, Ordering::AcqRel);
+                        return Err(io::Error::new(io::ErrorKind::Other, "writes disabled"));
+                    }
+                }
+                crate::io::BatchKVStore::write_batch(&*inner, ops).await
+            }
+        }
+    }
+
     /// An in-memory store that fails the next remove issued against an armed namespace, for
     /// exercising cleanup paths that must survive a failure between two removals.
     #[derive(Clone)]
@@ -8599,6 +8663,40 @@ mod tests {
                 secondary_namespace,
                 page_token,
             )
+        }
+    }
+
+    impl crate::io::BatchKVStore for FailRemoveStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let inner = Arc::clone(&self.inner);
+            let armed = Arc::clone(&self.fail_remove_in);
+            async move {
+                let fail = {
+                    let mut armed = armed.lock().unwrap();
+                    let matches = ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            crate::io::BatchOp::Remove {
+                                primary_namespace,
+                                ..
+                            } if armed.as_deref() == Some(primary_namespace.as_str())
+                        )
+                    });
+                    if matches {
+                        *armed = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if fail {
+                    return Err(io::Error::new(io::ErrorKind::Other, "removes disabled"));
+                }
+                crate::io::BatchKVStore::write_batch(&*inner, ops).await
+            }
         }
     }
 
@@ -9324,6 +9422,39 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for SnapshotStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let valid = crate::io::validate_batch_ops(&ops);
+            if valid.is_ok() && !ops.is_empty() {
+                let mut data = self.data.lock().unwrap();
+                for op in ops {
+                    match op {
+                        crate::io::BatchOp::Put {
+                            primary_namespace,
+                            secondary_namespace,
+                            key,
+                            buf,
+                        } => {
+                            data.insert((primary_namespace, secondary_namespace, key), buf);
+                        }
+                        crate::io::BatchOp::Remove {
+                            primary_namespace,
+                            secondary_namespace,
+                            key,
+                        } => {
+                            data.remove(&(primary_namespace, secondary_namespace, key));
+                        }
+                    }
+                }
+                self.snapshots.lock().unwrap().push(data.clone());
+            }
+            async move { valid }
+        }
+    }
+
     #[tokio::test]
     async fn pool_survives_a_crash_at_any_point_during_refill() {
         let snapshot_store = SnapshotStore::new();
@@ -9476,6 +9607,36 @@ mod tests {
                 secondary_namespace,
                 page_token,
             )
+        }
+    }
+
+    impl crate::io::BatchKVStore for GatedStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let inner = Arc::clone(&self.inner);
+            let gate_writes = Arc::clone(&self.gate_writes);
+            let fail_writes = Arc::clone(&self.fail_writes);
+            let failed_writes = Arc::clone(&self.failed_writes);
+            let write_entered = Arc::clone(&self.write_entered);
+            let release = Arc::clone(&self.release);
+            let has_put = ops
+                .iter()
+                .any(|op| matches!(op, crate::io::BatchOp::Put { .. }));
+            async move {
+                if has_put {
+                    if gate_writes.load(Ordering::Acquire) {
+                        write_entered.notify_one();
+                        release.notified().await;
+                    }
+                    if fail_writes.load(Ordering::Acquire) {
+                        failed_writes.fetch_add(1, Ordering::AcqRel);
+                        return Err(io::Error::new(io::ErrorKind::Other, "write failed"));
+                    }
+                }
+                crate::io::BatchKVStore::write_batch(&*inner, ops).await
+            }
         }
     }
 
@@ -9751,6 +9912,28 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for RecordOnlyStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let inner = Arc::clone(&self.inner);
+            let fail_non_record_writes = Arc::clone(&self.fail_non_record_writes);
+            let has_non_record_put = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::io::BatchOp::Put { key, .. } if key != BDK_WALLET_ADDRESS_POOL_KEY
+                )
+            });
+            async move {
+                if has_non_record_put && fail_non_record_writes.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Other, "writes disabled"));
+                }
+                crate::io::BatchKVStore::write_batch(&*inner, ops).await
+            }
+        }
+    }
+
     #[tokio::test]
     async fn failed_get_new_address_leaves_the_pool_record_covering_the_pool() {
         let record_store = RecordOnlyStore::new();
@@ -9936,6 +10119,28 @@ mod tests {
                 secondary_namespace,
                 page_token,
             )
+        }
+    }
+
+    impl crate::io::BatchKVStore for RecordFailStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let inner = Arc::clone(&self.inner);
+            let fail_record_writes = Arc::clone(&self.fail_record_writes);
+            let has_record_put = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::io::BatchOp::Put { key, .. } if key == BDK_WALLET_ADDRESS_POOL_KEY
+                )
+            });
+            async move {
+                if has_record_put && fail_record_writes.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Other, "writes disabled"));
+                }
+                crate::io::BatchKVStore::write_batch(&*inner, ops).await
+            }
         }
     }
 
@@ -24926,6 +25131,38 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for NamespaceGatedStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let inner = Arc::clone(&self.inner);
+            let matches_ns = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::io::BatchOp::Put {
+                        primary_namespace,
+                        ..
+                    } if primary_namespace == &self.gated_namespace
+                )
+            });
+            let should_gate = self.gate_writes.load(Ordering::Acquire) && matches_ns;
+            let write_entered = Arc::clone(&self.write_entered);
+            let release = Arc::clone(&self.release);
+            let fail_released = Arc::clone(&self.fail_released);
+            async move {
+                if should_gate {
+                    write_entered.notify_one();
+                    release.notified().await;
+                    if fail_released.load(Ordering::Acquire) {
+                        return Err(io::Error::new(io::ErrorKind::Other, "writes disabled"));
+                    }
+                }
+                crate::io::BatchKVStore::write_batch(&*inner, ops).await
+            }
+        }
+    }
+
     #[tokio::test]
     async fn prepare_persist_cancellation_fail_stops_with_cancelled() {
         let gated = NamespaceGatedStore::new(crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE);
@@ -27399,6 +27636,35 @@ mod tests {
                + 'static {
             self.inner
                 .list_paginated(primary_namespace, secondary_namespace, page_token)
+        }
+    }
+
+    impl crate::io::BatchKVStore for PreparedWriteBarrierStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = lightning::io::Result<()>> + 'static + Send {
+            let has_prepared = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::io::BatchOp::Put {
+                        primary_namespace,
+                        ..
+                    } if primary_namespace
+                        == crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE
+                )
+            });
+            let should_pause = has_prepared && self.armed.swap(false, Ordering::AcqRel);
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            let fut = crate::io::BatchKVStore::write_batch(&self.inner, ops);
+            async move {
+                if should_pause {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                fut.await
+            }
         }
     }
 

@@ -688,6 +688,15 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for FailingStore {
+        fn write_batch(
+            &self,
+            _ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+            async { Err(io::Error::new(io::ErrorKind::Other, "write_batch failed")) }
+        }
+    }
+
     fn lease(
         node_key_byte: u8,
         intercept_scid: u64,
@@ -1376,6 +1385,30 @@ mod tests {
                 secondary_namespace,
                 page_token,
             )
+        }
+    }
+
+    impl crate::io::BatchKVStore for LeaseRemovalFailingStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl std::future::Future<Output = io::Result<()>> + 'static + Send {
+            let fails = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::io::BatchOp::Remove {
+                        primary_namespace,
+                        ..
+                    } if primary_namespace == crate::io::LSPS2_LEASE_PERSISTENCE_PRIMARY_NAMESPACE
+                )
+            });
+            let inner_fut = (!fails).then(|| crate::io::BatchKVStore::write_batch(&*self.0, ops));
+            async move {
+                match inner_fut {
+                    Some(fut) => fut.await,
+                    None => Err(io::Error::new(io::ErrorKind::Other, "remove failed")),
+                }
+            }
         }
     }
 

@@ -942,6 +942,44 @@ mod tests {
         }
     }
 
+    impl crate::io::BatchKVStore for FailingStore {
+        fn write_batch(
+            &self,
+            ops: Vec<crate::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + Send + 'static {
+            let fail = ops.iter().any(|op| match op {
+                crate::io::BatchOp::Put {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                    ..
+                } => {
+                    let fail_index = primary_namespace
+                        == INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
+                        && self.fail_index_writes.load(Ordering::SeqCst);
+                    let fail_version = primary_namespace
+                        == INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
+                        && secondary_namespace
+                            == INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE
+                        && key == INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY
+                        && self.fail_version_writes.load(Ordering::SeqCst);
+                    fail_index || fail_version
+                }
+                crate::io::BatchOp::Remove { .. } => self.fail_removes.load(Ordering::SeqCst),
+            });
+            let inner = Arc::clone(&self.inner);
+            async move {
+                if fail {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected batch failure",
+                    ));
+                }
+                inner.write_batch(ops).await
+            }
+        }
+    }
+
     fn make_stores(
         capacity: usize,
     ) -> (

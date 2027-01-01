@@ -7221,6 +7221,41 @@ pub(crate) mod tests {
         }
     }
 
+    impl tender_ldk_engine::io::BatchKVStore for Interleaved {
+        fn write_batch(
+            &self,
+            ops: Vec<tender_ldk_engine::io::BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            let track = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    tender_ldk_engine::io::BatchOp::Put {
+                        secondary_namespace,
+                        ..
+                    } if secondary_namespace == ONCHAIN_PAYMENTS_SECONDARY
+                )
+            });
+            let left = if track {
+                self.writes
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+            } else {
+                Ok(0)
+            };
+            let is_kept = !track || left.is_ok() || self.keeps_failed;
+            let write = is_kept
+                .then(|| tender_ldk_engine::io::BatchKVStore::write_batch(&self.memory, ops));
+            async move {
+                if let Some(write) = write {
+                    write.await?;
+                }
+                left.map(drop)
+                    .map_err(|_| io::Error::new(io::ErrorKind::Other, "the crash"))
+            }
+        }
+    }
+
     #[test]
     fn a_failure_never_overwrites_a_signature_written_at_the_same_time() {
         struct SlowOracle<'a>(&'a Ldk);
@@ -7370,6 +7405,25 @@ pub(crate) mod tests {
                 tok: Option<PageToken>,
             ) -> io::Result<PaginatedListResponse> {
                 self.memory.list_paginated(p, s, tok)
+            }
+        }
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailActivity {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                if ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        tender_ldk_engine::io::BatchOp::Put {
+                            secondary_namespace,
+                            ..
+                        } if secondary_namespace == crate::kv::ACTIVITY_SECONDARY
+                    )
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "activity write failed",
+                    ));
+                }
+                self.memory.write_batch(ops)
             }
         }
 
@@ -10451,6 +10505,25 @@ pub(crate) mod tests {
             }
         }
 
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailSecondaryWrites {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                if self.armed.load(Ordering::SeqCst)
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            tender_ldk_engine::io::BatchOp::Put {
+                                secondary_namespace,
+                                ..
+                            } if secondary_namespace == self.fail_secondary
+                        )
+                    })
+                {
+                    return Err(io::Error::new(io::ErrorKind::Other, "injected write error"));
+                }
+                self.memory.write_batch(ops)
+            }
+        }
+
         // Case A: write_onchain_send fails while LDK still lists the pending splice.
         // Because kv.onchain_sends.report() is fenced until commit release, an intervening
         // Observe::OutsideLoop / settle_open_sends call must leave the send Negotiating.
@@ -10623,6 +10696,25 @@ pub(crate) mod tests {
             }
         }
 
+        impl tender_ldk_engine::io::BatchKVStoreSync for FailActivityWrites {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst)
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            tender_ldk_engine::io::BatchOp::Put {
+                                secondary_namespace,
+                                ..
+                            } if secondary_namespace == crate::kv::ACTIVITY_SECONDARY
+                        )
+                    })
+                {
+                    return Err(io::Error::new(io::ErrorKind::Other, "activity fail"));
+                }
+                self.memory.write_batch(ops)
+            }
+        }
+
         let memory = Arc::new(Memory::default());
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailActivityWrites {
@@ -10785,6 +10877,29 @@ pub(crate) mod tests {
                 token: Option<tender_ldk_engine::lightning::util::persist::PageToken>,
             ) -> io::Result<PaginatedListResponse> {
                 self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        impl tender_ldk_engine::io::BatchKVStoreSync for CountingActivityWrites {
+            fn write_batch(&self, ops: Vec<tender_ldk_engine::io::BatchOp>) -> io::Result<()> {
+                let count = ops
+                    .iter()
+                    .filter(|op| {
+                        matches!(
+                            op,
+                            tender_ldk_engine::io::BatchOp::Put {
+                                secondary_namespace,
+                                key,
+                                ..
+                            } if secondary_namespace == crate::kv::ACTIVITY_SECONDARY
+                                && key == &self.key
+                        )
+                    })
+                    .count();
+                if count > 0 {
+                    self.writes.fetch_add(count, Ordering::SeqCst);
+                }
+                self.memory.write_batch(ops)
             }
         }
 

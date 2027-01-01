@@ -2035,14 +2035,15 @@ fn build_with_store_internal(
             }
         }
     };
-    wallet.set_event_queue(Arc::clone(&event_queue));
+    let event_sink: Arc<std::sync::OnceLock<Arc<dyn crate::EventSink>>> =
+        Arc::new(std::sync::OnceLock::new());
+    wallet.set_event_sink(Arc::clone(&event_sink));
 
     let splice_watch = match runtime.block_on(SpliceWatch::read(
         Arc::clone(&kv_store),
         Arc::clone(&chain_source),
-        config
-            .emit_splice_tx_status_changed_events
-            .then(|| Arc::clone(&event_queue)),
+        config.emit_splice_tx_status_changed_events,
+        Arc::clone(&event_sink),
         Arc::clone(&runtime),
         Arc::clone(&logger),
     )) {
@@ -2073,8 +2074,6 @@ fn build_with_store_internal(
     let (background_processor_stop_sender, _) = tokio::sync::watch::channel(());
     let is_running = Arc::new(RwLock::new(false));
     let run_state = Arc::new(RunStateCell::new());
-    let event_sink: Arc<std::sync::OnceLock<Arc<dyn crate::EventSink>>> =
-        Arc::new(std::sync::OnceLock::new());
 
     let pathfinding_scores_sync_url = pathfinding_scores_sync_config.map(|c| c.url.clone());
 
@@ -2113,18 +2112,11 @@ fn build_with_store_internal(
         Arc::clone(&payment_store),
         Arc::clone(&tombstones),
         reservation_index,
-        Arc::clone(&event_queue),
+        Arc::clone(&event_sink),
         Arc::clone(&channel_manager),
         Arc::clone(&fail_stop),
         Arc::clone(&logger),
     ));
-    if let Err(e) = runtime.block_on(reservations.reconcile()) {
-        log_error!(logger, "Failed to settle the payment reservations: {}", e);
-        return Err(match fail_stop.get() {
-            Some(stop) => BuildError::PaymentWriteFailed(stop.clone()),
-            None => BuildError::ReadFailed,
-        });
-    }
 
     let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
     let fail_stop_sequence = Arc::new(Mutex::new(Some(StopSequence {
@@ -2157,6 +2149,7 @@ fn build_with_store_internal(
         fee_estimator,
         event_queue,
         event_sink,
+        close_commit_state: Arc::new(crate::event::ChannelCloseCommitState::new()),
         channel_manager,
         chain_monitor,
         output_sweeper,
@@ -2177,6 +2170,7 @@ fn build_with_store_internal(
         payment_store,
         tombstones,
         reservations,
+        reservations_reconciled: std::sync::atomic::AtomicBool::new(false),
         inbound_payment_hash_index,
         is_running,
         lifecycle,
@@ -2930,6 +2924,8 @@ mod tests {
             .unwrap();
         assert!(node.config().persist_network_graph);
 
+        node.set_event_sink(crate::event::tests::RecordingEventSink::new())
+            .unwrap();
         node.start().unwrap();
         node.sync_rgs().unwrap();
         assert_eq!(node.network_graph().channel_count(), 1);
@@ -3043,6 +3039,8 @@ mod tests {
         assert_eq!(spy.graph_reads.load(Ordering::Acquire), 0);
         assert_eq!(spy.graph_writes.load(Ordering::Acquire), 0);
 
+        node.set_event_sink(crate::event::tests::RecordingEventSink::new())
+            .unwrap();
         node.start().unwrap();
         node.sync_rgs().unwrap();
         assert_eq!(node.network_graph().channel_count(), 1);

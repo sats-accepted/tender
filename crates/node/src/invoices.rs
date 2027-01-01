@@ -471,6 +471,8 @@ pub enum RepairError {
     EventHandled(#[source] NodeError),
     #[error(transparent)]
     Kv(KvError),
+    #[error("decoding legacy queued events during startup repair: {0}")]
+    LegacyEventsDecode(tender_ldk_engine::lightning::ln::msgs::DecodeError),
     #[error("reconciling sends on chain during startup repair")]
     OnchainSend(#[source] SettleError),
     #[error("reading the node's payments for invoice {payment_hash} during startup repair")]
@@ -634,7 +636,10 @@ pub(crate) enum ExpiryOutcome {
 /// Error returned by the batch `Node::inbound_payment_by_hash` call in Phase 1.
 #[derive(Debug)]
 pub(crate) enum BatchLookupError {
-    Payments(NodeError),
+    Payments {
+        failed: PaymentHash,
+        source: NodeError,
+    },
     Unfinished(JoinError),
 }
 
@@ -643,8 +648,9 @@ pub(crate) enum BatchLookupError {
 pub(crate) enum ExpireBatchError {
     Clock(SystemTimeError),
     Failed {
+        failed: PaymentHash,
         payment_hashes: Vec<PaymentHash>,
-        source: RecordError,
+        source: Box<RecordError>,
     },
     Unfinished {
         payment_hashes: Vec<PaymentHash>,
@@ -702,8 +708,9 @@ where
             }
             Err(error) => {
                 return Err(ExpireBatchError::Failed {
+                    failed: payment_hash,
                     payment_hashes: due.to_vec(),
-                    source: RecordError::Kv(error),
+                    source: Box::new(RecordError::Kv(error)),
                 });
             }
             Ok(None) => removals.push(payment_hash),
@@ -715,10 +722,11 @@ where
         Vec::new()
     } else {
         match lookup_batch(valid).await {
-            Err(BatchLookupError::Payments(source)) => {
+            Err(BatchLookupError::Payments { failed, source }) => {
                 return Err(ExpireBatchError::Failed {
+                    failed,
                     payment_hashes: due.to_vec(),
-                    source: RecordError::Payments(source),
+                    source: Box::new(RecordError::Payments(source)),
                 });
             }
             Err(BatchLookupError::Unfinished(source)) => {
@@ -751,8 +759,9 @@ where
         if let Err(error) = kv.remove_open_invoice(payment_hash).await {
             let unresolved = std::iter::once(payment_hash).chain(remaining).collect();
             return Err(ExpireBatchError::Failed {
+                failed: payment_hash,
                 payment_hashes: unresolved,
-                source: RecordError::Kv(error),
+                source: Box::new(RecordError::Kv(error)),
             });
         }
     }
@@ -1776,8 +1785,9 @@ mod tests {
 
         let mut deadlines = Deadlines::default();
         deadlines.add(hash, original_deadline);
-        let due = deadlines.due(now);
-        assert_eq!(due, vec![hash]);
+        let due_entries = deadlines.due_with_deadlines(now);
+        assert_eq!(due_entries, vec![(hash, original_deadline)]);
+        let due: Vec<_> = due_entries.into_iter().map(|(h, _)| h).collect();
 
         let outcomes = block_on(expire_due_with(
             &kv,
@@ -1808,8 +1818,9 @@ mod tests {
         }
 
         let later = rearmed + Duration::from_secs(1);
-        let due_again = deadlines.due(later);
-        assert_eq!(due_again, vec![hash]);
+        let due_again_entries = deadlines.due_with_deadlines(later);
+        assert_eq!(due_again_entries, vec![(hash, rearmed)]);
+        let due_again: Vec<_> = due_again_entries.into_iter().map(|(h, _)| h).collect();
         let outcomes = block_on(expire_due_with(
             &kv,
             &due_again,
@@ -1854,9 +1865,12 @@ mod tests {
         assert!(matches!(
             err,
             ExpireBatchError::Failed {
+                failed,
                 payment_hashes,
-                source: RecordError::Kv(KvError::Io { .. }),
-            } if payment_hashes == due
+                source,
+            } if failed == b
+                && payment_hashes == due
+                && matches!(*source, RecordError::Kv(KvError::Io { .. }))
         ));
         for hash in due {
             assert!(block_on(kv.read_open_invoice(hash)).unwrap().is_some());
@@ -1866,15 +1880,23 @@ mod tests {
             &kv,
             &due,
             || Ok(now),
-            |_| async { Err(BatchLookupError::Payments(NodeError::PersistenceFailed)) },
+            |_| async {
+                Err(BatchLookupError::Payments {
+                    failed: b,
+                    source: NodeError::PersistenceFailed,
+                })
+            },
         ))
         .unwrap_err();
         assert!(matches!(
             err,
             ExpireBatchError::Failed {
+                failed,
                 payment_hashes,
-                source: RecordError::Payments(NodeError::PersistenceFailed),
-            } if payment_hashes == due
+                source,
+            } if failed == b
+                && payment_hashes == due
+                && matches!(*source, RecordError::Payments(NodeError::PersistenceFailed))
         ));
         for hash in due {
             assert!(block_on(kv.read_open_invoice(hash)).unwrap().is_some());
@@ -1950,9 +1972,12 @@ mod tests {
         assert!(matches!(
             err,
             ExpireBatchError::Failed {
+                failed,
                 payment_hashes,
-                source: RecordError::Kv(KvError::Io { .. }),
-            } if payment_hashes == vec![b, c]
+                source,
+            } if failed == b
+                && payment_hashes == vec![b, c]
+                && matches!(*source, RecordError::Kv(KvError::Io { .. }))
         ));
         assert_eq!(block_on(kv.read_open_invoice(a)).unwrap(), None);
         assert!(block_on(kv.read_open_invoice(b)).unwrap().is_some());
@@ -2131,10 +2156,8 @@ mod tests {
                     } else {
                         assert!(matches!(
                             expired,
-                            Err(ExpireBatchError::Failed {
-                                source: RecordError::Kv(KvError::Io { .. }),
-                                ..
-                            })
+                            Err(ExpireBatchError::Failed { source, .. })
+                                if matches!(*source, RecordError::Kv(KvError::Io { .. }))
                         ));
                     }
                     assert!(block_on(healthy.read_open_invoice(hash)).unwrap().is_some());

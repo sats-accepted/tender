@@ -11,7 +11,8 @@ use core::task::{Poll, Waker};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use bitcoin::blockdata::locktime::absolute::LockTime;
 use bitcoin::secp256k1::PublicKey;
@@ -760,7 +761,7 @@ impl_writeable_tlv_based!(OnchainSyncedTx, {
 
 /// Why a negotiated or signed channel splice round with local inputs or outputs was discarded
 /// without confirming, in [`Event::SpliceDiscarded`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpliceDiscardReason {
     /// The round was signed while awaiting broadcast and abandoned before confirming.
     Abandoned,
@@ -863,12 +864,13 @@ impl std::error::Error for EventSinkError {}
 /// Type-erased post-commit handoff returned by [`EventSink::on_event`] and released synchronously
 /// once the engine commits its own durable state.
 #[must_use = "retain until engine commit succeeds, then call release()"]
-pub struct EventCommit(Option<Box<dyn FnOnce() + Send>>);
+pub struct EventCommit(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 impl fmt::Debug for EventCommit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let has_action = self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         f.debug_struct("EventCommit")
-            .field("has_action", &self.0.is_some())
+            .field("has_action", &has_action)
             .finish()
     }
 }
@@ -876,23 +878,23 @@ impl fmt::Debug for EventCommit {
 impl EventCommit {
     /// Creates a no-op commit.
     pub fn empty() -> Self {
-        Self(None)
+        Self(Mutex::new(None))
     }
 
     /// Creates a commit carrying a synchronous post-commit handoff closure.
     pub fn new(action: impl FnOnce() + Send + 'static) -> Self {
-        Self(Some(Box::new(action)))
+        Self(Mutex::new(Some(Box::new(action))))
     }
 
     /// Returns `true` when this commit carries no action.
     pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 
     /// Synchronously runs the post-commit handoff after the engine has committed and released its
     /// locks.
-    pub fn release(mut self) {
-        if let Some(action) = self.0.take() {
+    pub fn release(self) {
+        if let Some(action) = self.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
             action();
         }
     }
@@ -928,6 +930,7 @@ pub(crate) fn is_already_claimed(stored: &StoredPaymentDetails, claim_id: Paymen
         && stored.emitted_claim_ids.contains(&claim_id)
 }
 
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum EventQueueCommitError<E> {
     AfterPersist(E),
@@ -971,6 +974,7 @@ where
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn clear_published_claim(&self, claim_id: &PaymentId) {
         self.published_in_process_claims
             .lock()
@@ -978,6 +982,7 @@ where
             .remove(claim_id);
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn add_event(&self, event: Event) -> Result<(), Error> {
         self.add_events(std::iter::once(event)).await
     }
@@ -986,6 +991,7 @@ where
     /// claim, where a queued event without one matches only if `payment_id == claim_id`), runs
     /// `after_persist`, then publishes to memory and wakes waiters once persisted even if
     /// `after_persist` fails.
+    #[allow(dead_code)]
     pub(crate) async fn add_event_then<F, Fut, E>(
         &self,
         event: Event,
@@ -1085,6 +1091,7 @@ where
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn add_events(
         &self,
         events: impl IntoIterator<Item = Event>,
@@ -1255,11 +1262,178 @@ impl Future for EventFuture {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum ArmRetryKey {
+    ChannelClosed {
+        channel_id: ChannelId,
+    },
+    ChannelReady {
+        channel_id: ChannelId,
+        funding_txo: Option<OutPoint>,
+    },
+    DiscardFunding {
+        channel_id: ChannelId,
+        funding_info_bytes: Vec<u8>,
+    },
+}
+
+fn funding_info_key_bytes(info: &FundingInfo) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    match info {
+        FundingInfo::Tx { transaction } => {
+            bytes.push(0);
+            let _ = transaction.compute_txid().write(&mut bytes);
+        }
+        FundingInfo::Contribution { inputs, outputs } => {
+            bytes.push(1);
+            let _ = (inputs.len() as u64).write(&mut bytes);
+            for input in inputs {
+                let _ = input.txid.write(&mut bytes);
+                let _ = input.vout.write(&mut bytes);
+            }
+            let _ = (outputs.len() as u64).write(&mut bytes);
+            for script in outputs {
+                let _ = script.write(&mut bytes);
+            }
+        }
+        FundingInfo::OutPoint { outpoint } => {
+            bytes.push(2);
+            let _ = outpoint.txid.write(&mut bytes);
+            let _ = outpoint.index.write(&mut bytes);
+        }
+    }
+    bytes
+}
+
+struct ArmRetryState {
+    pending_events: VecDeque<Event>,
+    discards: crate::wallet::PendingSpliceDiscards,
+    commits: Vec<EventCommit>,
+}
+
+fn is_tracked_replay_event(event: &LdkEvent) -> bool {
+    !matches!(
+        event,
+        LdkEvent::BumpTransaction(_) | LdkEvent::SpendableOutputs { .. }
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelCloseState {
+    Handled { epoch: u64 },
+    Unhandled,
+}
+
+struct ChannelCloseCommitInner {
+    current_epoch: u64,
+    initial_pass_drained: bool,
+    outstanding_replays: Vec<LdkEvent>,
+    unpersisted_closes: HashMap<ChannelId, ChannelCloseState>,
+}
+
+/// Tracks whether `ChannelManager`'s startup event batch has drained with no outstanding replayed
+/// events and whether a channel's `ChannelClosed` removal from `ChannelManager::pending_events`
+/// has been persisted.
+pub(crate) struct ChannelCloseCommitState {
+    inner: Mutex<ChannelCloseCommitInner>,
+}
+
+impl ChannelCloseCommitState {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(ChannelCloseCommitInner {
+                current_epoch: 0,
+                initial_pass_drained: false,
+                outstanding_replays: Vec::new(),
+                unpersisted_closes: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn reset_for_start(&self) {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.initial_pass_drained = false;
+        inner.outstanding_replays.clear();
+        inner.unpersisted_closes.clear();
+    }
+
+    pub(crate) fn is_initial_pass_drained(&self) -> bool {
+        self.inner.lock().expect("lock").initial_pass_drained
+    }
+
+    pub(crate) fn record_replayed_event(&self, event: LdkEvent) {
+        if !is_tracked_replay_event(&event) {
+            return;
+        }
+        let mut inner = self.inner.lock().expect("lock");
+        if !inner.initial_pass_drained && !inner.outstanding_replays.contains(&event) {
+            inner.outstanding_replays.push(event);
+        }
+    }
+
+    pub(crate) fn clear_replayed_event(&self, event: &LdkEvent) {
+        let mut inner = self.inner.lock().expect("lock");
+        if !inner.outstanding_replays.is_empty() {
+            inner.outstanding_replays.retain(|e| e != event);
+        }
+    }
+
+    pub(crate) fn mark_event_batch_drained(&self) {
+        let mut inner = self.inner.lock().expect("lock");
+        if inner.outstanding_replays.is_empty() {
+            inner.initial_pass_drained = true;
+        }
+    }
+
+    pub(crate) fn mark_channel_closed_unhandled(&self, channel_id: ChannelId) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .unpersisted_closes
+            .insert(channel_id, ChannelCloseState::Unhandled);
+    }
+
+    pub(crate) fn record_channel_closed(&self, channel_id: ChannelId) {
+        let mut inner = self.inner.lock().expect("lock");
+        let epoch = inner.current_epoch;
+        inner
+            .unpersisted_closes
+            .insert(channel_id, ChannelCloseState::Handled { epoch });
+    }
+
+    pub(crate) fn begin_cm_persist(&self) -> u64 {
+        let mut inner = self.inner.lock().expect("lock");
+        let write_epoch = inner.current_epoch;
+        inner.current_epoch = inner.current_epoch.wrapping_add(1);
+        write_epoch
+    }
+
+    pub(crate) fn finish_cm_persist(&self, write_epoch: u64) {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.unpersisted_closes.retain(|_, state| match state {
+            ChannelCloseState::Handled { epoch } => {
+                epoch.wrapping_sub(write_epoch).wrapping_sub(1) < (u64::MAX / 2)
+            }
+            ChannelCloseState::Unhandled => true,
+        });
+    }
+
+    pub(crate) fn is_committed(&self, channel_id: ChannelId) -> bool {
+        let inner = self.inner.lock().expect("lock");
+        inner.initial_pass_drained && !inner.unpersisted_closes.contains_key(&channel_id)
+    }
+}
+
 pub(crate) struct EventHandler<L: Deref + Clone + Sync + Send + 'static>
 where
     L::Target: LdkLogger,
 {
-    event_queue: Arc<EventQueue<L>>,
+    event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
+    close_commit_state: Arc<ChannelCloseCommitState>,
+    pending_batch_commits: Arc<Mutex<Vec<EventCommit>>>,
+    arm_retries: Mutex<HashMap<ArmRetryKey, ArmRetryState>>,
+    pending_claim_commits: Mutex<HashMap<PaymentId, EventCommit>>,
+    transient_backoff_step: Mutex<u32>,
     wallet: Arc<Wallet>,
     close_bump: Arc<crate::wallet::close_bump::CloseBumpExecutor>,
     channel_manager: Arc<ChannelManager>,
@@ -1379,7 +1553,8 @@ where
     }
 
     pub fn new(
-        event_queue: Arc<EventQueue<L>>,
+        event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
+        close_commit_state: Arc<ChannelCloseCommitState>,
         wallet: Arc<Wallet>,
         close_bump: Arc<crate::wallet::close_bump::CloseBumpExecutor>,
         channel_manager: Arc<ChannelManager>,
@@ -1404,7 +1579,12 @@ where
         processor_stop: tokio::sync::watch::Receiver<()>,
     ) -> Self {
         Self {
-            event_queue,
+            event_sink,
+            close_commit_state,
+            pending_batch_commits: Arc::new(Mutex::new(Vec::new())),
+            arm_retries: Mutex::new(HashMap::new()),
+            pending_claim_commits: Mutex::new(HashMap::new()),
+            transient_backoff_step: Mutex::new(0),
             wallet,
             close_bump,
             channel_manager,
@@ -1438,6 +1618,78 @@ where
             return Err(ReplayEvent());
         }
         Ok(())
+    }
+
+    pub(crate) fn drain_pending_batch_commits(&self) {
+        let commits = std::mem::take(&mut *self.pending_batch_commits.lock().expect("lock"));
+        for commit in commits {
+            commit.release();
+        }
+    }
+
+    fn push_commit(&self, commit: EventCommit) {
+        if !commit.is_empty() {
+            self.pending_batch_commits
+                .lock()
+                .expect("lock")
+                .push(commit);
+        }
+    }
+
+    fn push_commits(&self, commits: Vec<EventCommit>) {
+        if !commits.is_empty() {
+            let mut batch = self.pending_batch_commits.lock().expect("lock");
+            for commit in commits {
+                if !commit.is_empty() {
+                    batch.push(commit);
+                }
+            }
+        }
+    }
+
+    fn reset_backoff(&self) {
+        *self.transient_backoff_step.lock().expect("lock") = 0;
+    }
+
+    async fn backoff_transient(&self) -> ReplayEvent {
+        if self.fail_stop.is_set() {
+            let _ = self.replay_once_processor_stops().await;
+            return ReplayEvent();
+        }
+        let step = {
+            let mut s = self.transient_backoff_step.lock().expect("lock");
+            let cur = *s;
+            *s = cur.saturating_add(1).min(3);
+            cur
+        };
+        let delay = Duration::from_millis(250u64 << step);
+        let mut stop = self.processor_stop.clone();
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = tokio::time::sleep(delay) => {}
+        }
+        ReplayEvent()
+    }
+
+    async fn emit_single_event(&self, event: &Event) -> Result<EventCommit, ReplayEvent> {
+        let Some(sink) = self.event_sink.get() else {
+            return Ok(EventCommit::empty());
+        };
+        match sink.on_event(event, EventDelivery::Live).await {
+            Ok(commit) => {
+                self.reset_backoff();
+                Ok(commit)
+            }
+            Err(EventSinkError::Transient(msg)) => {
+                log_error!(self.logger, "Transient event sink failure: {}", msg);
+                Err(self.backoff_transient().await)
+            }
+            Err(EventSinkError::Permanent(msg)) => {
+                log_error!(self.logger, "Permanent event sink failure: {}", msg);
+                self.reset_backoff();
+                Ok(EventCommit::empty())
+            }
+        }
     }
 
     /// J11 for an event LDK hands over: once the node is fail-stopped, the event is replayed after
@@ -1937,26 +2189,184 @@ where
         }
     }
 
-    /// Drops any unbroadcast signed splice rounds of `channel_id` that LDK no longer tracks when
-    /// handling `LdkEvent::DiscardFunding` for a listed channel.
+    /// Delivers each remaining event of an event-handler retry arm in order, preserving undelivered
+    /// events and accumulated [`EventCommit`] callbacks when a transient sink error forces replay.
+    async fn deliver_arm_events(
+        &self,
+        arm_key: &ArmRetryKey,
+        arm: &mut ArmRetryState,
+    ) -> Result<(), ReplayEvent> {
+        while let Some(ev) = arm.pending_events.front() {
+            match self.emit_single_event(ev).await {
+                Ok(commit) => {
+                    arm.pending_events.pop_front();
+                    if !commit.is_empty() {
+                        arm.commits.push(commit);
+                    }
+                }
+                Err(replay) => {
+                    log_debug!(
+                        self.logger,
+                        "Retaining pending arm {:?} with {} undelivered event(s) for replay.",
+                        arm_key,
+                        arm.pending_events.len()
+                    );
+                    return Err(replay);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves abandoned or closed splice rounds and reclaims unused wallet state when handling
+    /// `LdkEvent::DiscardFunding`. `open_tracked_rounds` is `Some(rounds)` for a channel still
+    /// listed by `ChannelManager` and `None` once the channel is closed.
     ///
-    /// `FundingInfo::Contribution` is always paired with `Event::SpliceNegotiationFailed` (which
-    /// LDK queues after `DiscardFunding`), an immediate `funding_contributed` error, or a sibling
-    /// promotion already reported by `Event::ChannelReady`; emitting `Event::SpliceDiscarded`
-    /// (`Abandoned`) here would precede and shadow that failure reason.
-    async fn resolve_open_channel_discard_funding(
+    /// For a listed channel, `FundingInfo::Contribution` is always paired with
+    /// `Event::SpliceNegotiationFailed` (which LDK queues after `DiscardFunding`), an immediate
+    /// `funding_contributed` error, or a sibling promotion already reported by
+    /// `Event::ChannelReady`; emitting `Event::SpliceDiscarded` (`Abandoned`) here would precede
+    /// and shadow that failure reason.
+    async fn resolve_discard_funding(
         &self,
         channel_id: ChannelId,
-        tracked_rounds: &[Txid],
-        funding_info: &FundingInfo,
-    ) -> Result<(), Error> {
-        let emit_discarded = !matches!(funding_info, FundingInfo::Contribution { .. });
-        self.wallet
-            .drop_abandoned_splice_rounds(channel_id, tracked_rounds, emit_discarded)
-            .await
+        open_tracked_rounds: Option<&[Txid]>,
+        funding_info: FundingInfo,
+    ) -> Result<(), ReplayEvent> {
+        let arm_key = ArmRetryKey::DiscardFunding {
+            channel_id,
+            funding_info_bytes: funding_info_key_bytes(&funding_info),
+        };
+        let existing_arm = self.arm_retries.lock().expect("lock").remove(&arm_key);
+        let mut arm = match existing_arm {
+            Some(arm) => arm,
+            None => {
+                let prepared = match open_tracked_rounds {
+                    Some(tracked_rounds) => {
+                        let emit_discarded =
+                            !matches!(funding_info, FundingInfo::Contribution { .. });
+                        self.wallet
+                            .prepare_abandoned_splice_round_discards(
+                                channel_id,
+                                tracked_rounds,
+                                emit_discarded,
+                            )
+                            .await
+                    }
+                    None => {
+                        let tracked_rounds = match self.chain_monitor.get_monitor(channel_id) {
+                            Ok(monitor) => closed_channel_tracked_rounds(
+                                Some(monitor.get_funding_txo()),
+                                monitor
+                                    .get_outputs_to_watch()
+                                    .into_iter()
+                                    .map(|(txid, _)| txid),
+                            ),
+                            Err(()) => Vec::new(),
+                        };
+                        self.wallet
+                            .prepare_closed_channel_splice_round_discards(
+                                channel_id,
+                                &tracked_rounds,
+                                true,
+                            )
+                            .await
+                    }
+                };
+                let discards = match prepared {
+                    Ok(discards) => discards,
+                    Err(e) => {
+                        log_error!(
+                            self.logger,
+                            "Failed to resolve the funding payments of channel {} for a discarded \
+							splice round: {}",
+                            channel_id,
+                            e,
+                        );
+                        return Err(self.backoff_transient().await);
+                    }
+                };
+                let pending_events: VecDeque<Event> = discards.events.iter().cloned().collect();
+                ArmRetryState {
+                    pending_events,
+                    discards,
+                    commits: Vec::new(),
+                }
+            }
+        };
+
+        if let Err(replay) = self.deliver_arm_events(&arm_key, &mut arm).await {
+            self.arm_retries.lock().expect("lock").insert(arm_key, arm);
+            return Err(replay);
+        }
+        if let Err(e) = self.wallet.finish_discarded_entries(&arm.discards).await {
+            log_error!(
+                self.logger,
+                "Failed to finish discarded splice entries of channel {}: {}",
+                channel_id,
+                e,
+            );
+            self.arm_retries.lock().expect("lock").insert(arm_key, arm);
+            return Err(self.backoff_transient().await);
+        }
+
+        // A signed round or a sent open keeps the inputs a discard names.
+        let discarded = match funding_info {
+            FundingInfo::Tx { transaction } => DiscardedFunding::Open {
+                txid: transaction.compute_txid(),
+                inputs: Some(
+                    transaction
+                        .input
+                        .iter()
+                        .map(|txin| txin.previous_output)
+                        .collect(),
+                ),
+                outputs: transaction.output,
+            },
+            FundingInfo::Contribution { inputs, outputs } => DiscardedFunding::Contribution {
+                inputs,
+                outputs: outputs
+                    .into_iter()
+                    .map(|script_pubkey| bitcoin::TxOut {
+                        value: bitcoin::Amount::ZERO,
+                        script_pubkey,
+                    })
+                    .collect(),
+            },
+            FundingInfo::OutPoint { outpoint } => DiscardedFunding::Open {
+                txid: outpoint.txid,
+                inputs: None,
+                outputs: Vec::new(),
+            },
+        };
+        match self.wallet.discard_funding(channel_id, discarded).await {
+            Ok(()) => {}
+            Err(e) => {
+                log_error!(self.logger, "Failed reclaiming unused wallet state: {}", e);
+                self.arm_retries.lock().expect("lock").insert(arm_key, arm);
+                return Err(self.backoff_transient().await);
+            }
+        }
+        self.reset_backoff();
+        self.push_commits(arm.commits);
+        Ok(())
     }
 
     pub async fn handle_event(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
+        let tracked = (!self.close_commit_state.is_initial_pass_drained()
+            && is_tracked_replay_event(&event))
+        .then(|| event.clone());
+        let res = self.handle_event_inner(event).await;
+        if let Some(tracked) = tracked {
+            match &res {
+                Ok(()) => self.close_commit_state.clear_replayed_event(&tracked),
+                Err(_) => self.close_commit_state.record_replayed_event(tracked),
+            }
+        }
+        res
+    }
+
+    async fn handle_event_inner(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
         self.replay_once_processor_stops().await?;
         if matches!(event, LdkEvent::SpliceNegotiationFailed { .. }) {
             self.replay_until_saved(&event)?;
@@ -2439,17 +2849,9 @@ where
                                     claim_deadline,
                                     custom_records,
                                 };
-                                match self.event_queue.add_event(event).await {
-                                    Ok(_) => return Ok(()),
-                                    Err(e) => {
-                                        log_error!(
-                                            self.logger,
-                                            "Failed to push to event queue: {}",
-                                            e
-                                        );
-                                        return Err(ReplayEvent());
-                                    }
-                                };
+                                let commit = self.emit_single_event(&event).await?;
+                                self.push_commit(commit);
+                                return Ok(());
                             }
                         }
                         _ => {}
@@ -2668,9 +3070,16 @@ where
                 onion_fields,
             } => {
                 let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
-                let (payment_id, existing) = self
+                let (payment_id, existing) = match self
                     .resolve_inbound_payment_id_stored(event_payment_id, &payment_hash)
-                    .await?;
+                    .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(_) => {
+                        drop(claim_guard);
+                        return Err(self.backoff_transient().await);
+                    }
+                };
                 let claim_id = event_payment_id.unwrap_or(payment_id);
                 log_info!(
                     self.logger,
@@ -2681,39 +3090,49 @@ where
                 );
 
                 let is_bolt11 = matches!(purpose, PaymentPurpose::Bolt11InvoicePayment { .. });
-                if is_bolt11 {
-                    if let Err(e) = self
-                        .inbound_payment_hash_index
-                        .record_if_not_claimed_locked(
-                            &claim_guard,
-                            &self.payment_store,
-                            &payment_hash,
-                            payment_id,
-                        )
-                        .await
-                    {
-                        log_error!(
-                            self.logger,
-                            "Failed to persist inbound payment hash index for hash {} / ID {}: {}",
-                            hex_utils::to_string(&payment_hash.0),
-                            payment_id,
-                            e
-                        );
-                        return Err(ReplayEvent());
-                    }
-                }
 
                 if existing
                     .as_ref()
                     .is_some_and(|stored| is_already_claimed(stored, claim_id))
                 {
-                    self.event_queue.clear_published_claim(&claim_id);
+                    if is_bolt11 {
+                        if let Err(e) = self
+                            .inbound_payment_hash_index
+                            .record_if_not_claimed_locked(
+                                &claim_guard,
+                                &self.payment_store,
+                                &payment_hash,
+                                payment_id,
+                            )
+                            .await
+                        {
+                            log_error!(
+                                self.logger,
+                                "Failed to persist inbound payment hash index for hash {} / ID {}: {}",
+                                hex_utils::to_string(&payment_hash.0),
+                                payment_id,
+                                e
+                            );
+                            drop(claim_guard);
+                            return Err(self.backoff_transient().await);
+                        }
+                    }
+                    if let Some(commit) = self
+                        .pending_claim_commits
+                        .lock()
+                        .expect("lock")
+                        .remove(&claim_id)
+                    {
+                        self.push_commit(commit);
+                    }
+                    drop(claim_guard);
+                    self.reset_backoff();
                     log_debug!(
-						self.logger,
-						"Skipping duplicate PaymentReceived for already-claimed payment ID {} (hash {}).",
-						payment_id,
-						hex_utils::to_string(&payment_hash.0),
-					);
+                        self.logger,
+                        "Skipping duplicate PaymentReceived for already-claimed payment ID {} (hash {}).",
+                        payment_id,
+                        hex_utils::to_string(&payment_hash.0),
+                    );
                     return Ok(());
                 }
 
@@ -2802,87 +3221,178 @@ where
                     }
                 };
 
-                let counterparty_skimmed_fee_msat = existing
-                    .as_ref()
-                    .and_then(|stored| match &stored.details.kind {
-                        PaymentKind::Bolt11 {
-                            counterparty_skimmed_fee_msat,
-                            ..
+                let already_delivered = self
+                    .pending_claim_commits
+                    .lock()
+                    .expect("lock")
+                    .contains_key(&claim_id);
+                if !already_delivered {
+                    if is_bolt11 {
+                        if let Err(e) = self
+                            .inbound_payment_hash_index
+                            .record_if_not_claimed_locked(
+                                &claim_guard,
+                                &self.payment_store,
+                                &payment_hash,
+                                payment_id,
+                            )
+                            .await
+                        {
+                            log_error!(
+                                self.logger,
+                                "Failed to persist inbound payment hash index for hash {} / ID {}: {}",
+                                hex_utils::to_string(&payment_hash.0),
+                                payment_id,
+                                e
+                            );
+                            drop(claim_guard);
+                            return Err(self.backoff_transient().await);
                         }
-                        | PaymentKind::Bolt12Offer {
-                            counterparty_skimmed_fee_msat,
-                            ..
-                        } => *counterparty_skimmed_fee_msat,
-                        PaymentKind::Bolt12Refund { .. }
-                        | PaymentKind::Onchain { .. }
-                        | PaymentKind::Spontaneous { .. } => None,
-                    })
-                    .unwrap_or(0);
+                    }
 
-                let event = Event::PaymentReceived {
-                    payment_id,
-                    payment_hash,
-                    amount_msat,
-                    custom_records: onion_fields
-                        .map(|cf| cf.custom_tlvs().into_iter().map(|tlv| tlv.into()).collect())
-                        .unwrap_or_default(),
-                    claim_id: Some(claim_id),
-                    counterparty_skimmed_fee_msat: Some(counterparty_skimmed_fee_msat),
-                };
-                let payment_store = &self.payment_store;
-                let logger = &self.logger;
-                let result = self
-                    .event_queue
-                    .add_event_then(event, claim_id, || async move {
-                        match payment_store.update(update).await {
-                            Ok(DataStoreUpdateResult::Updated)
-                            | Ok(DataStoreUpdateResult::Unchanged) => Ok(()),
-                            Ok(DataStoreUpdateResult::NotFound) => {
-                                let payment = PaymentDetails::new(
-                                    payment_id,
-                                    kind_for_insert,
-                                    Some(amount_msat),
-                                    None,
-                                    PaymentDirection::Inbound,
-                                    PaymentStatus::Succeeded,
-                                );
-                                payment_store
-                                    .insert_stored(StoredPaymentDetails::new_with_emitted_claim(
-                                        payment, claim_id,
-                                    ))
-                                    .await
-                                    .map_err(|e| {
-                                        log_error!(
-                                            logger,
-                                            "Failed to insert payment with ID {}: {}",
-                                            payment_id,
-                                            e
-                                        );
-                                        e
-                                    })
+                    let counterparty_skimmed_fee_msat = existing
+                        .as_ref()
+                        .and_then(|stored| match &stored.details.kind {
+                            PaymentKind::Bolt11 {
+                                counterparty_skimmed_fee_msat,
+                                ..
                             }
-                            Err(e) => {
+                            | PaymentKind::Bolt12Offer {
+                                counterparty_skimmed_fee_msat,
+                                ..
+                            } => *counterparty_skimmed_fee_msat,
+                            PaymentKind::Bolt12Refund { .. }
+                            | PaymentKind::Onchain { .. }
+                            | PaymentKind::Spontaneous { .. } => None,
+                        })
+                        .unwrap_or(0);
+
+                    let event = Event::PaymentReceived {
+                        payment_id,
+                        payment_hash,
+                        amount_msat,
+                        custom_records: onion_fields
+                            .map(|cf| cf.custom_tlvs().into_iter().map(|tlv| tlv.into()).collect())
+                            .unwrap_or_default(),
+                        claim_id: Some(claim_id),
+                        counterparty_skimmed_fee_msat: Some(counterparty_skimmed_fee_msat),
+                    };
+
+                    drop(claim_guard);
+                    let commit = self.emit_single_event(&event).await?;
+                    self.pending_claim_commits
+                        .lock()
+                        .expect("lock")
+                        .insert(claim_id, commit);
+                } else {
+                    drop(claim_guard);
+                }
+
+                // Re-acquire `claim_guard` after unlocked sink delivery to restore any barrier
+                // removed concurrently by `Node::remove_payment` and re-check duplicate claims.
+                let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
+                if is_bolt11 {
+                    if let Err(e) = self
+                        .inbound_payment_hash_index
+                        .record_if_not_claimed_locked(
+                            &claim_guard,
+                            &self.payment_store,
+                            &payment_hash,
+                            payment_id,
+                        )
+                        .await
+                    {
+                        log_error!(
+                            self.logger,
+                            "Failed to persist inbound payment hash index for hash {} / ID {}: {}",
+                            hex_utils::to_string(&payment_hash.0),
+                            payment_id,
+                            e
+                        );
+                        drop(claim_guard);
+                        return Err(self.backoff_transient().await);
+                    }
+                }
+                let re_read = match self.payment_store.get_stored(&payment_id).await {
+                    Ok(re_read) => re_read,
+                    Err(e) => {
+                        log_error!(self.logger, "Failed to access payment store: {}", e);
+                        drop(claim_guard);
+                        return Err(self.backoff_transient().await);
+                    }
+                };
+                if re_read
+                    .as_ref()
+                    .is_some_and(|stored| is_already_claimed(stored, claim_id))
+                {
+                    if let Some(commit) = self
+                        .pending_claim_commits
+                        .lock()
+                        .expect("lock")
+                        .remove(&claim_id)
+                    {
+                        self.push_commit(commit);
+                    }
+                    drop(claim_guard);
+                    self.reset_backoff();
+                    return Ok(());
+                }
+
+                let write_res = match self.payment_store.update(update).await {
+                    Ok(DataStoreUpdateResult::Updated) | Ok(DataStoreUpdateResult::Unchanged) => {
+                        Ok(())
+                    }
+                    Ok(DataStoreUpdateResult::NotFound) => {
+                        let payment = PaymentDetails::new(
+                            payment_id,
+                            kind_for_insert,
+                            Some(amount_msat),
+                            None,
+                            PaymentDirection::Inbound,
+                            PaymentStatus::Succeeded,
+                        );
+                        self.payment_store
+                            .insert_stored(StoredPaymentDetails::new_with_emitted_claim(
+                                payment, claim_id,
+                            ))
+                            .await
+                            .map_err(|e| {
                                 log_error!(
-                                    logger,
-                                    "Failed to update payment with ID {}: {}",
+                                    self.logger,
+                                    "Failed to insert payment with ID {}: {}",
                                     payment_id,
                                     e
                                 );
-                                Err(e)
-                            }
-                        }
-                    })
-                    .await;
+                                e
+                            })
+                    }
+                    Err(e) => {
+                        log_error!(
+                            self.logger,
+                            "Failed to update payment with ID {}: {}",
+                            payment_id,
+                            e
+                        );
+                        Err(e)
+                    }
+                };
                 drop(claim_guard);
 
-                match result {
-                    Ok(()) => return Ok(()),
-                    Err(EventQueueCommitError::PersistQueue(e)) => {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
+                match write_res {
+                    Ok(()) => {
+                        if let Some(commit) = self
+                            .pending_claim_commits
+                            .lock()
+                            .expect("lock")
+                            .remove(&claim_id)
+                        {
+                            self.push_commit(commit);
+                        }
+                        self.reset_backoff();
+                        return Ok(());
                     }
-                    Err(EventQueueCommitError::AfterPersist(_)) => {
-                        return Err(ReplayEvent());
+                    Err(_) => {
+                        return Err(self.backoff_transient().await);
                     }
                 }
             }
@@ -3021,18 +3531,12 @@ where
                     bolt12_invoice: bolt12_invoice.map(Into::into),
                 };
 
-                match self.event_queue.add_event(event).await {
-                    Ok(_) => {
-                        if let Some(attempt) = ended_attempt {
-                            self.end_released(record_id, attempt).await;
-                        }
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
-                    }
-                };
+                let commit = self.emit_single_event(&event).await?;
+                if let Some(attempt) = ended_attempt {
+                    self.end_released(record_id, attempt).await;
+                }
+                self.push_commit(commit);
+                return Ok(());
             }
             LdkEvent::PaymentFailed {
                 payment_id,
@@ -3172,18 +3676,12 @@ where
                     payment_hash,
                     reason,
                 };
-                match self.event_queue.add_event(event).await {
-                    Ok(_) => {
-                        if let Some(attempt) = ended_attempt {
-                            self.end_released(record_id, attempt).await;
-                        }
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
-                    }
-                };
+                let commit = self.emit_single_event(&event).await?;
+                if let Some(attempt) = ended_attempt {
+                    self.end_released(record_id, attempt).await;
+                }
+                self.push_commit(commit);
+                return Ok(());
             }
 
             LdkEvent::PaymentPathSuccessful { .. } => {}
@@ -3214,15 +3712,13 @@ where
                         payment_hash: *payment_hash,
                         reason,
                     };
-                    if let Err(e) = self.event_queue.add_event(event).await {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
-                    }
-                    // Only once queued, so a replay of this event still finds the reason.
+                    let commit = self.emit_single_event(&event).await?;
+                    // Only once delivered, so a replay of this event still finds the reason.
                     self.receive_failures
                         .lock()
                         .expect("lock")
                         .remove(payment_hash);
+                    self.push_commit(commit);
                 }
             }
             LdkEvent::SpendableOutputs {
@@ -3536,10 +4032,8 @@ where
                     claim_from_onchain_tx,
                     outbound_amount_forwarded_msat,
                 };
-                self.event_queue.add_event(event).await.map_err(|e| {
-                    log_error!(self.logger, "Failed to push to event queue: {}", e);
-                    ReplayEvent()
-                })?;
+                let commit = self.emit_single_event(&event).await?;
+                self.push_commit(commit);
             }
             LdkEvent::ChannelPending {
                 channel_id,
@@ -3611,13 +4105,7 @@ where
                     counterparty_node_id,
                     funding_txo,
                 };
-                match self.event_queue.add_event(event).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
-                    }
-                };
+                let pending_commit = self.emit_single_event(&event).await?;
 
                 let peer_to_store = {
                     let network_graph = self.network_graph.read_only();
@@ -3653,6 +4141,7 @@ where
                         );
                     });
                 }
+                self.push_commit(pending_commit);
             }
             LdkEvent::ChannelReady {
                 channel_id,
@@ -3725,69 +4214,75 @@ where
                     }
                 }
 
-                let promoted_discards = if let Some(funding_txo) = funding_txo {
-                    let tracked_rounds =
-                        self.tracked_splice_rounds(counterparty_node_id, channel_id);
-                    match self
-                        .wallet
-                        .prepare_promoted_splice_round_discards(
-                            channel_id,
-                            funding_txo.txid,
-                            tracked_rounds.as_deref(),
-                        )
-                        .await
-                    {
-                        Ok(discards) => Some(discards),
-                        Err(e) => {
-                            log_error!(
-								self.logger,
-								"Failed to resolve the funding payments of channel {} as splice round \
-								{} locked: {}",
-								channel_id,
-								funding_txo.txid,
-								e,
-							);
-                            return Err(ReplayEvent());
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                let event = Event::ChannelReady {
+                let arm_key = ArmRetryKey::ChannelReady {
                     channel_id,
-                    user_channel_id: UserChannelId(user_channel_id),
-                    counterparty_node_id: Some(counterparty_node_id),
                     funding_txo,
                 };
-                let (discard_events, entries_to_remove) = match promoted_discards {
-                    Some(discards) => (discards.events, discards.entries_to_remove),
-                    None => (Vec::new(), Vec::new()),
-                };
-                match self
-                    .event_queue
-                    .add_events(std::iter::once(event).chain(discard_events))
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
+                let existing_arm = self.arm_retries.lock().expect("lock").remove(&arm_key);
+                let mut arm = match existing_arm {
+                    Some(arm) => arm,
+                    None => {
+                        let discards = if let Some(funding_txo) = funding_txo {
+                            let tracked_rounds =
+                                self.tracked_splice_rounds(counterparty_node_id, channel_id);
+                            match self
+                                .wallet
+                                .prepare_promoted_splice_round_discards(
+                                    channel_id,
+                                    funding_txo.txid,
+                                    tracked_rounds.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(discards) => discards,
+                                Err(e) => {
+                                    log_error!(
+                                        self.logger,
+                                        "Failed to resolve the funding payments of channel {} as splice round \
+										{} locked: {}",
+                                        channel_id,
+                                        funding_txo.txid,
+                                        e,
+                                    );
+                                    return Err(self.backoff_transient().await);
+                                }
+                            }
+                        } else {
+                            crate::wallet::PendingSpliceDiscards::default()
+                        };
+
+                        let event = Event::ChannelReady {
+                            channel_id,
+                            user_channel_id: UserChannelId(user_channel_id),
+                            counterparty_node_id: Some(counterparty_node_id),
+                            funding_txo,
+                        };
+                        let mut pending_events = VecDeque::with_capacity(1 + discards.events.len());
+                        pending_events.push_back(event);
+                        pending_events.extend(discards.events.iter().cloned());
+                        ArmRetryState {
+                            pending_events,
+                            discards,
+                            commits: Vec::new(),
+                        }
                     }
                 };
-                if let Err(e) = self
-                    .wallet
-                    .finish_discarded_entries(&entries_to_remove)
-                    .await
-                {
+                if let Err(replay) = self.deliver_arm_events(&arm_key, &mut arm).await {
+                    self.arm_retries.lock().expect("lock").insert(arm_key, arm);
+                    return Err(replay);
+                }
+                if let Err(e) = self.wallet.finish_discarded_entries(&arm.discards).await {
                     log_error!(
                         self.logger,
                         "Failed to remove discarded splice tracker entries of channel {}: {}",
                         channel_id,
                         e,
                     );
-                    return Err(ReplayEvent());
+                    self.arm_retries.lock().expect("lock").insert(arm_key, arm);
+                    return Err(self.backoff_transient().await);
                 }
+                self.reset_backoff();
+                self.push_commits(arm.commits);
             }
             LdkEvent::ChannelClosed {
                 channel_id,
@@ -3798,6 +4293,8 @@ where
                 last_local_balance_msat,
                 ..
             } => {
+                self.close_commit_state
+                    .mark_channel_closed_unhandled(channel_id);
                 log_info!(
                     self.logger,
                     "Channel {} closed due to: {}",
@@ -3826,53 +4323,9 @@ where
                 // the close and its maturity, and then find the channel still listed with every
                 // one of its rounds. The monitor's guard is not `Send`, so its watched
                 // transactions are collected before anything is awaited.
-                let watched_txids: Vec<Txid> = self
-                    .chain_monitor
-                    .get_monitor(channel_id)
-                    .map(|monitor| {
-                        monitor
-                            .get_outputs_to_watch()
-                            .into_iter()
-                            .map(|(txid, _)| txid)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let tracked_rounds =
-                    closed_channel_tracked_rounds(channel_funding_txo, watched_txids);
-                let closed_discards = match self
-                    .wallet
-                    .prepare_closed_channel_splice_round_discards(
-                        channel_id,
-                        &tracked_rounds,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(discards) => discards,
-                    Err(e) => {
-                        log_error!(
-                            self.logger,
-                            "Failed to resolve the funding payments of channel {} at its close: {}",
-                            channel_id,
-                            e,
-                        );
-                        return Err(ReplayEvent());
-                    }
-                };
-
-                if let Err(e) = self.wallet.retire_absent_opens().await {
-                    log_error!(
-                        self.logger,
-                        "Failed to retire the wallet's input owners at the close of channel {}: {}",
-                        channel_id,
-                        e,
-                    );
-                    if e == OwnerError::FailStopped {
-                        return Err(ReplayEvent());
-                    }
-                }
-
                 // `counterparty_node_id` has been set on every `ChannelClosed` since LDK 0.0.117.
+                let arm_key = ArmRetryKey::ChannelClosed { channel_id };
+                let existing_arm = self.arm_retries.lock().expect("lock").remove(&arm_key);
                 let counterparty_node_id = counterparty_node_id
                     .expect("counterparty_node_id is always set since LDK 0.0.117");
 
@@ -3889,59 +4342,116 @@ where
                     .list_channels_with_counterparty(&counterparty_node_id)
                     .iter()
                     .any(|c| c.channel_id != channel_id);
-
-                let peer_to_reconnect = if !has_other_channels {
-                    if matches!(reason, ClosureReason::HolderForceClosed { .. }) {
-                        self.peer_store.get_peer(&counterparty_node_id)
-                    } else {
-                        if let Err(e) = self.peer_store.remove_peer(&counterparty_node_id).await {
-                            log_error!(
-                                self.logger,
-                                "Failed to remove peer {} from peer store: {}",
-                                counterparty_node_id,
-                                e
-                            );
-                            return Err(ReplayEvent());
-                        }
-                        None
-                    }
+                let peer_to_reconnect = if !has_other_channels
+                    && matches!(reason, ClosureReason::HolderForceClosed { .. })
+                {
+                    self.peer_store.get_peer(&counterparty_node_id)
                 } else {
                     None
                 };
 
-                let event = Event::ChannelClosed {
-                    channel_id,
-                    user_channel_id: UserChannelId(user_channel_id),
-                    counterparty_node_id,
-                    reason: Some(reason),
-                    last_local_balance_msat,
-                    channel_funding_txo: channel_funding_txo.map(|txo| txo.into_bitcoin_outpoint()),
-                };
+                let mut arm = match existing_arm {
+                    Some(arm) => arm,
+                    None => {
+                        let watched_txids: Vec<Txid> = self
+                            .chain_monitor
+                            .get_monitor(channel_id)
+                            .map(|monitor| {
+                                monitor
+                                    .get_outputs_to_watch()
+                                    .into_iter()
+                                    .map(|(txid, _)| txid)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let tracked_rounds =
+                            closed_channel_tracked_rounds(channel_funding_txo, watched_txids);
+                        let closed_discards = match self
+                            .wallet
+                            .prepare_closed_channel_splice_round_discards(
+                                channel_id,
+                                &tracked_rounds,
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(discards) => discards,
+                            Err(e) => {
+                                log_error!(
+                                    self.logger,
+                                    "Failed to resolve the funding payments of channel {} at its close: {}",
+                                    channel_id,
+                                    e,
+                                );
+                                return Err(self.backoff_transient().await);
+                            }
+                        };
 
-                match self
-                    .event_queue
-                    .add_events(std::iter::once(event).chain(closed_discards.events))
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
+                        if let Err(e) = self.wallet.retire_absent_opens().await {
+                            log_error!(
+                                self.logger,
+                                "Failed to retire the wallet's input owners at the close of channel {}: {}",
+                                channel_id,
+                                e,
+                            );
+                            if e == OwnerError::FailStopped {
+                                return Err(ReplayEvent());
+                            }
+                        }
+
+                        if !has_other_channels
+                            && !matches!(reason, ClosureReason::HolderForceClosed { .. })
+                        {
+                            if let Err(e) = self.peer_store.remove_peer(&counterparty_node_id).await
+                            {
+                                log_error!(
+                                    self.logger,
+                                    "Failed to remove peer {} from peer store: {}",
+                                    counterparty_node_id,
+                                    e
+                                );
+                                return Err(self.backoff_transient().await);
+                            }
+                        }
+
+                        let event = Event::ChannelClosed {
+                            channel_id,
+                            user_channel_id: UserChannelId(user_channel_id),
+                            counterparty_node_id,
+                            reason: Some(reason),
+                            last_local_balance_msat,
+                            channel_funding_txo: channel_funding_txo
+                                .map(|txo| txo.into_bitcoin_outpoint()),
+                        };
+                        let mut pending_events =
+                            VecDeque::with_capacity(1 + closed_discards.events.len());
+                        pending_events.push_back(event);
+                        pending_events.extend(closed_discards.events.iter().cloned());
+                        ArmRetryState {
+                            pending_events,
+                            discards: closed_discards,
+                            commits: Vec::new(),
+                        }
                     }
                 };
-                if let Err(e) = self
-                    .wallet
-                    .finish_discarded_entries(&closed_discards.entries_to_remove)
-                    .await
-                {
-                    log_error!(
-						self.logger,
-						"Failed to remove discarded splice tracker entries of closed channel {}: {}",
-						channel_id,
-						e,
-					);
-                    return Err(ReplayEvent());
+
+                if let Err(replay) = self.deliver_arm_events(&arm_key, &mut arm).await {
+                    self.arm_retries.lock().expect("lock").insert(arm_key, arm);
+                    return Err(replay);
                 }
+                if let Err(e) = self.wallet.finish_discarded_entries(&arm.discards).await {
+                    log_error!(
+                        self.logger,
+                        "Failed to remove discarded splice tracker entries of closed channel {}: {}",
+                        channel_id,
+                        e,
+                    );
+                    self.arm_retries.lock().expect("lock").insert(arm_key, arm);
+                    return Err(self.backoff_transient().await);
+                }
+                self.close_commit_state.record_channel_closed(channel_id);
+                self.reset_backoff();
+                self.push_commits(arm.commits);
 
                 if let Some(peer_info) = peer_to_reconnect {
                     self.remove_peer_after_reconnect(peer_info, channel_id);
@@ -3965,92 +4475,20 @@ where
                 // settled on and whatever it still watches decide, as at `ChannelClosed`. The
                 // monitor's guard is not `Send`, so its state is collected before anything is
                 // awaited.
-                let channel = self
+                let open_tracked_rounds = self
                     .channel_manager
                     .list_channels()
                     .into_iter()
-                    .find(|channel| channel.channel_id == channel_id);
-                let resolved = match channel {
-                    Some(channel) => {
-                        let tracked_rounds = tracked_splice_rounds(
-                            channel.splice_details.as_ref(),
-                            channel.funding_txo,
-                        );
-                        self.resolve_open_channel_discard_funding(
-                            channel_id,
-                            &tracked_rounds,
-                            &funding_info,
-                        )
-                        .await
-                    }
-                    None => {
-                        let tracked_rounds = match self.chain_monitor.get_monitor(channel_id) {
-                            Ok(monitor) => closed_channel_tracked_rounds(
-                                Some(monitor.get_funding_txo()),
-                                monitor
-                                    .get_outputs_to_watch()
-                                    .into_iter()
-                                    .map(|(txid, _)| txid),
-                            ),
-                            Err(()) => Vec::new(),
-                        };
-                        self.wallet
-                            .resolve_closed_channel_splice_rounds(channel_id, &tracked_rounds)
-                            .await
-                    }
-                };
-                if let Err(e) = resolved {
-                    log_error!(
-                        self.logger,
-                        "Failed to resolve the funding payments of channel {} for a discarded \
-						splice round: {}",
-                        channel_id,
-                        e,
-                    );
-                    return Err(ReplayEvent());
-                }
-
-                // A signed round or a sent open keeps the inputs a discard names.
-                let discarded = match funding_info {
-                    FundingInfo::Tx { transaction } => DiscardedFunding::Open {
-                        txid: transaction.compute_txid(),
-                        inputs: Some(
-                            transaction
-                                .input
-                                .iter()
-                                .map(|txin| txin.previous_output)
-                                .collect(),
-                        ),
-                        outputs: transaction.output,
-                    },
-                    FundingInfo::Contribution { inputs, outputs } => {
-                        DiscardedFunding::Contribution {
-                            inputs,
-                            outputs: outputs
-                                .into_iter()
-                                .map(|script_pubkey| bitcoin::TxOut {
-                                    value: bitcoin::Amount::ZERO,
-                                    script_pubkey,
-                                })
-                                .collect(),
-                        }
-                    }
-                    // The funding transaction of a channel LDK left to this node to broadcast, or
-                    // a splice round this node contributed nothing to. The event does not say what
-                    // the transaction spent, but the wallet recorded that for one it built.
-                    FundingInfo::OutPoint { outpoint } => DiscardedFunding::Open {
-                        txid: outpoint.txid,
-                        inputs: None,
-                        outputs: Vec::new(),
-                    },
-                };
-                match self.wallet.discard_funding(channel_id, discarded).await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        log_error!(self.logger, "Failed reclaiming unused wallet state: {}", e);
-                        return Err(ReplayEvent());
-                    }
-                }
+                    .find(|channel| channel.channel_id == channel_id)
+                    .map(|channel| {
+                        tracked_splice_rounds(channel.splice_details.as_ref(), channel.funding_txo)
+                    });
+                self.resolve_discard_funding(
+                    channel_id,
+                    open_tracked_rounds.as_deref(),
+                    funding_info,
+                )
+                .await?;
             }
             LdkEvent::HTLCIntercepted { .. } => {}
             LdkEvent::InvoiceReceived { .. } => {
@@ -4421,7 +4859,7 @@ where
                         channel_id,
                         e,
                     );
-                    return Err(ReplayEvent());
+                    return Err(self.backoff_transient().await);
                 }
 
                 let event = Event::SpliceNegotiated {
@@ -4432,13 +4870,8 @@ where
                     user_splice_id: user_splice_id.map(UserSpliceId),
                 };
 
-                match self.event_queue.add_event(event).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
-                    }
-                };
+                let commit = self.emit_single_event(&event).await?;
+                self.push_commit(commit);
             }
             LdkEvent::SpliceNegotiationFailed {
                 channel_id,
@@ -4479,7 +4912,7 @@ where
                             channel_id,
                             e,
                         );
-                        return Err(ReplayEvent());
+                        return Err(self.backoff_transient().await);
                     }
                 }
 
@@ -4510,14 +4943,9 @@ where
                     user_splice_id: user_splice_id.map(UserSpliceId),
                 };
 
-                match self.event_queue.add_event(event).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log_error!(self.logger, "Failed to push to event queue: {}", e);
-                        return Err(ReplayEvent());
-                    }
-                };
+                let commit = self.emit_single_event(&event).await?;
                 *self.replayed_failure.lock().expect("lock") = None;
+                self.push_commit(commit);
             }
         }
         Ok(())
@@ -4820,6 +5248,137 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) struct RecordingEventSink {
+        pub(crate) events: Mutex<VecDeque<Event>>,
+        pub(crate) splice_watch_wakeups: std::sync::atomic::AtomicUsize,
+        pub(crate) fail_transient: std::sync::atomic::AtomicBool,
+        pub(crate) fail_permanent: std::sync::atomic::AtomicBool,
+        pub(crate) on_event_gate:
+            Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    }
+
+    impl RecordingEventSink {
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                events: Mutex::new(VecDeque::new()),
+                splice_watch_wakeups: std::sync::atomic::AtomicUsize::new(0),
+                fail_transient: std::sync::atomic::AtomicBool::new(false),
+                fail_permanent: std::sync::atomic::AtomicBool::new(false),
+                on_event_gate: Mutex::new(None),
+            })
+        }
+
+        pub(crate) fn gate_next_on_event(
+            &self,
+        ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *self.on_event_gate.lock().expect("lock") =
+                Some((Arc::clone(&entered), Arc::clone(&release)));
+            (entered, release)
+        }
+
+        pub(crate) fn next_event(&self) -> Option<Event> {
+            self.events.lock().expect("lock").pop_front()
+        }
+
+        pub(crate) fn take_splice_watch_wakeups(&self) -> usize {
+            self.splice_watch_wakeups
+                .swap(0, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl EventSink for RecordingEventSink {
+        fn on_event<'a>(
+            &'a self,
+            event: &'a Event,
+            _delivery: EventDelivery,
+        ) -> Pin<Box<dyn Future<Output = Result<EventCommit, EventSinkError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let gate = self.on_event_gate.lock().expect("lock").take();
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                if self
+                    .fail_transient
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(EventSinkError::Transient("injected transient".into()));
+                }
+                if self
+                    .fail_permanent
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(EventSinkError::Permanent("injected permanent".into()));
+                }
+                self.events.lock().expect("lock").push_back(event.clone());
+                Ok(EventCommit::empty())
+            })
+        }
+
+        fn on_splice_watch_changed(&self) {
+            self.splice_watch_wakeups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Test-only bridge forwarding `EventSink::on_event` into `Node`'s legacy `EventQueue`
+    /// while `EventQueue` remains in the crate for legacy unit tests.
+    pub(crate) struct EventQueueBridgeSink {
+        queue: Arc<EventQueue<Arc<Logger>>>,
+        splice_watch_wakeups: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EventQueueBridgeSink {
+        pub(crate) fn new(queue: Arc<EventQueue<Arc<Logger>>>) -> Arc<Self> {
+            Arc::new(Self {
+                queue,
+                splice_watch_wakeups: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl EventSink for EventQueueBridgeSink {
+        fn on_event<'a>(
+            &'a self,
+            event: &'a Event,
+            _delivery: EventDelivery,
+        ) -> Pin<Box<dyn Future<Output = Result<EventCommit, EventSinkError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let res = match event {
+                    Event::PaymentReceived {
+                        payment_id,
+                        claim_id,
+                        ..
+                    } => self
+                        .queue
+                        .add_event_then(event.clone(), claim_id.unwrap_or(*payment_id), || async {
+                            Ok::<(), Error>(())
+                        })
+                        .await
+                        .map_err(|e| format!("{e:?}")),
+                    _ => self
+                        .queue
+                        .add_event(event.clone())
+                        .await
+                        .map_err(|e| e.to_string()),
+                };
+                match res {
+                    Ok(()) => Ok(EventCommit::empty()),
+                    Err(msg) => Err(EventSinkError::Transient(msg)),
+                }
+            })
+        }
+
+        fn on_splice_watch_changed(&self) {
+            self.splice_watch_wakeups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn test_node_and_event_handler() -> (crate::Node, EventHandler<Arc<Logger>>) {
         let mut builder = NodeBuilder::from_config(Config::default());
         builder.set_log_facade_logger();
@@ -4827,32 +5386,10 @@ pub(crate) mod tests {
         let node = builder
             .build_with_store(entropy, InMemoryStore::new())
             .unwrap();
+        node.set_event_sink(EventQueueBridgeSink::new(Arc::clone(&node.event_queue)))
+            .unwrap();
 
-        let event_handler = EventHandler::new(
-            Arc::clone(&node.event_queue),
-            Arc::clone(&node.wallet),
-            Arc::clone(&node.close_bump_executor),
-            Arc::clone(&node.channel_manager),
-            Arc::clone(&node.chain_monitor),
-            Arc::clone(&node.connection_manager),
-            Arc::clone(&node.output_sweeper),
-            Arc::clone(&node.splice_watch),
-            Arc::clone(&node.network_graph),
-            Arc::clone(&node.liquidity_source),
-            Arc::clone(&node.payment_store),
-            Arc::clone(&node.tombstones),
-            Arc::clone(&node.reservations),
-            Arc::clone(&node.inbound_payment_hash_index),
-            Arc::clone(&node.peer_store),
-            Arc::clone(&node.keys_manager),
-            Arc::clone(&node.onion_messenger),
-            Arc::clone(&node.runtime),
-            Arc::clone(&node.logger),
-            Arc::clone(&node.config),
-            Arc::clone(&node.pending_funding_fee_rates),
-            Arc::clone(&node.fail_stop),
-            node.background_processor_stop_sender.subscribe(),
-        );
+        let event_handler = event_handler_for(&node);
         (node, event_handler)
     }
 
@@ -6451,6 +6988,8 @@ pub(crate) mod tests {
         }
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
         let node = builder.build_with_store(entropy, store).unwrap();
+        node.set_event_sink(EventQueueBridgeSink::new(Arc::clone(&node.event_queue)))
+            .unwrap();
         let event_handler = event_handler_for(&node);
         (node, event_handler)
     }
@@ -6458,7 +6997,8 @@ pub(crate) mod tests {
     /// An event handler over `node`'s own stores, as the node's background processor uses.
     pub(crate) fn event_handler_for(node: &crate::Node) -> EventHandler<Arc<Logger>> {
         EventHandler::new(
-            Arc::clone(&node.event_queue),
+            Arc::clone(&node.event_sink),
+            Arc::clone(&node.close_commit_state),
             Arc::clone(&node.wallet),
             Arc::clone(&node.close_bump_executor),
             Arc::clone(&node.channel_manager),
@@ -7207,10 +7747,10 @@ pub(crate) mod tests {
         let (_tx_aborted, _txid_aborted) = record_round(0x11, 42);
         node.runtime.block_on(async {
             event_handler
-                .resolve_open_channel_discard_funding(
+                .resolve_discard_funding(
                     channel_id,
-                    &[],
-                    &FundingInfo::Contribution {
+                    Some(&[]),
+                    FundingInfo::Contribution {
                         inputs: Vec::new(),
                         outputs: Vec::new(),
                     },
@@ -7250,10 +7790,10 @@ pub(crate) mod tests {
         let (_tx_outpoint, txid_outpoint) = record_round(0x22, 43);
         node.runtime.block_on(async {
             event_handler
-                .resolve_open_channel_discard_funding(
+                .resolve_discard_funding(
                     channel_id,
-                    &[],
-                    &FundingInfo::OutPoint {
+                    Some(&[]),
+                    FundingInfo::OutPoint {
                         outpoint: LdkOutPoint {
                             txid: txid_outpoint,
                             index: 0,
@@ -7278,10 +7818,10 @@ pub(crate) mod tests {
         let (tx_full, txid_full) = record_round(0x33, 44);
         node.runtime.block_on(async {
             event_handler
-                .resolve_open_channel_discard_funding(
+                .resolve_discard_funding(
                     channel_id,
-                    &[],
-                    &FundingInfo::Tx {
+                    Some(&[]),
+                    FundingInfo::Tx {
                         transaction: tx_full,
                     },
                 )
@@ -8181,15 +8721,14 @@ pub(crate) mod tests {
             .block_on(event_handler.handle_event(ev.clone()))
             .unwrap();
         assert_eq!(node.next_event(), None);
-        assert!(node
-            .event_queue
-            .published_in_process_claims
+        assert!(event_handler
+            .pending_claim_commits
             .lock()
             .expect("lock")
             .is_empty());
 
         // (b1) Cache-miss (insert_stored on absent record) commits remotely then errors; replay
-        // reads committed record from store, skips, and clears published_in_process_claims.
+        // reads committed record from store, skips, and clears pending_claim_commits.
         let miss_preimage = PaymentPreimage([0xb5; 32]);
         let miss_hash = PaymentHash(Sha256::hash(&miss_preimage.0).to_byte_array());
         let miss_secret = PaymentSecret([0xb6; 32]);
@@ -8219,19 +8758,17 @@ pub(crate) mod tests {
         store
             .fail_payment_writes_after_commit
             .store(false, Ordering::SeqCst);
-        assert!(node
-            .event_queue
-            .published_in_process_claims
+        assert!(event_handler
+            .pending_claim_commits
             .lock()
             .expect("lock")
-            .contains(&miss_id));
+            .contains_key(&miss_id));
 
         node.runtime
             .block_on(event_handler.handle_event(miss_ev))
             .unwrap();
-        assert!(node
-            .event_queue
-            .published_in_process_claims
+        assert!(event_handler
+            .pending_claim_commits
             .lock()
             .expect("lock")
             .is_empty());
@@ -8241,7 +8778,7 @@ pub(crate) mod tests {
 
         // (b2) Cached-Pending update commits remotely then errors, then the LRU entry is evicted
         // before replay; replay reads committed record from KV, skips, and clears
-        // published_in_process_claims.
+        // pending_claim_commits.
         let evict_preimage = PaymentPreimage([0xb8; 32]);
         let evict_hash = PaymentHash(Sha256::hash(&evict_preimage.0).to_byte_array());
         let evict_secret = PaymentSecret([0xb9; 32]);
@@ -8286,12 +8823,11 @@ pub(crate) mod tests {
         store
             .fail_payment_writes_after_commit
             .store(false, Ordering::SeqCst);
-        assert!(node
-            .event_queue
-            .published_in_process_claims
+        assert!(event_handler
+            .pending_claim_commits
             .lock()
             .expect("lock")
-            .contains(&evict_id));
+            .contains_key(&evict_id));
 
         for idx in 0..crate::config::PAYMENT_CACHE_CAPACITY.get() {
             let mut id_bytes = [0u8; 32];
@@ -8316,9 +8852,8 @@ pub(crate) mod tests {
         node.runtime
             .block_on(event_handler.handle_event(evict_ev))
             .unwrap();
-        assert!(node
-            .event_queue
-            .published_in_process_claims
+        assert!(event_handler
+            .pending_claim_commits
             .lock()
             .expect("lock")
             .is_empty());
@@ -8890,11 +9425,12 @@ pub(crate) mod tests {
             counterparty_skimmed_fee_msat: Some(0),
         };
 
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        // Pause during persist_queue where claim_lock is held and payment_store.mutation_lock is not.
-        *store.event_write_barrier.lock().expect("lock") =
-            Some((Arc::clone(&entered), Arc::clone(&release)));
+        // Pause during the payment_store write where claim_guard is held so remove_payment must
+        // serialize behind the claim commit.
+        let (entered, release) = store.gate(
+            crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+            KvCall::Write,
+        );
 
         let claim_handler = Arc::clone(&event_handler);
         let claim_runtime = Arc::clone(&node.runtime);

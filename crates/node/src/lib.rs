@@ -182,7 +182,10 @@ pub use wait::{
     DepositConfirmation, EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription,
     Unhandled, WalletEvent,
 };
-use wait::{Events, StartupState};
+use wait::{
+    EventChannels, Events, NodeEventSink, PHASE2_STOP_WAIT, Phase2Shutdown, Phase2TxSlot,
+    PostEventWork, StartupState,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -765,14 +768,74 @@ fn open_sqlite_store(
     .map_err(|source| map_sqlite_open_error(path, source))
 }
 
-struct Started {
+struct StartedInner {
     activity: ActivityStore,
-    node: Node,
-    kv: KvStore,
+    backing: Option<Backing>,
+    channels: EventChannels,
     initial_deadlines: Vec<(PaymentHash, Duration)>,
     initial_deposits: HashMap<bitcoin::Txid, DepositConfirmation>,
     initial_splice_events: Vec<SpliceInEvent>,
+    kv: KvStore,
+    node: Arc<Node>,
+    phase2_tx_slot: Phase2TxSlot,
+    queued_onchain_send_events:
+        tokio::sync::mpsc::UnboundedReceiver<onchain_sends::OnchainSendEvent>,
     wallet_started_at_secs: u64,
+}
+
+struct Started {
+    inner: Option<StartedInner>,
+    runtime: Handle,
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let StartedInner {
+            backing,
+            node,
+            phase2_tx_slot,
+            ..
+        } = inner;
+        // Never drop `Arc<Node>` inline on a cancelled launch while engine tasks may hold upgraded
+        // `Weak<Node>` clones: stop the node asynchronously first so engine callbacks exit cleanly.
+        self.runtime.spawn(async move {
+            wait::close_phase2_slot(&phase2_tx_slot);
+            let stop_res = node.stop_async().await;
+            if node.fail_stop().is_some() {
+                let _ = node.wait_fail_stop_done().await;
+                #[cfg(feature = "storage-vss")]
+                if let Some(Backing::Vss(_)) = backing {
+                    log::warn!("the VSS lease stays held: the node fail-stopped");
+                }
+            } else {
+                #[cfg(feature = "storage-vss")]
+                if let Some(Backing::Vss(store)) = backing {
+                    let release_ok =
+                        matches!(stop_res, Ok(true)) && node.quiescent_for_lease_release();
+                    vss::release(&store, release_ok).await;
+                }
+                #[cfg(not(feature = "storage-vss"))]
+                let _ = (stop_res, backing);
+            }
+            drop(node);
+        });
+    }
+}
+
+#[cfg_attr(
+    not(feature = "storage-vss"),
+    expect(
+        dead_code,
+        reason = "only start_with_vss inspects lease release eligibility"
+    )
+)]
+#[derive(Debug)]
+enum StartFailureQuiescence {
+    FailStopped,
+    Quiescent(bool),
 }
 
 /// Initializes `tender`, builds LDK Node, runs exclusive startup repair, and starts the node.
@@ -792,7 +855,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     store_mode_ready: bool,
     after_schema: impl FnOnce() -> Result<(), StartError>,
     fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
-) -> Result<Started, (Box<StartError>, bool)> {
+) -> Result<Started, (Box<StartError>, StartFailureQuiescence)> {
     let (node, kv) = build_node(
         settings,
         storage_dir_path,
@@ -803,18 +866,42 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         after_schema,
         fail_stop,
     )
-    .map_err(|error| (Box::new(error), true))?;
+    .map_err(|error| (Box::new(error), StartFailureQuiescence::Quiescent(true)))?;
+    let node = Arc::new(node);
     match repair_and_start(settings, runtime, &node, &kv) {
-        Ok(repaired) => Ok(Started {
-            activity: repaired.activity,
-            node,
-            kv,
-            initial_deadlines: repaired.initial_deadlines,
-            initial_deposits: repaired.initial_deposits,
-            initial_splice_events: repaired.initial_splice_events,
-            wallet_started_at_secs: repaired.wallet_started_at_secs,
-        }),
-        Err(error) => Err((Box::new(error), node.quiescent_for_lease_release())),
+        Ok(repaired) => {
+            let phase2_tx_slot = Arc::clone(&repaired.channels.phase2_tx_slot);
+            Ok(Started {
+                inner: Some(StartedInner {
+                    activity: repaired.activity,
+                    backing: None,
+                    channels: repaired.channels,
+                    initial_deadlines: repaired.initial_deadlines,
+                    initial_deposits: repaired.initial_deposits,
+                    initial_splice_events: repaired.initial_splice_events,
+                    kv,
+                    node,
+                    phase2_tx_slot,
+                    queued_onchain_send_events: repaired.queued_onchain_send_events,
+                    wallet_started_at_secs: repaired.wallet_started_at_secs,
+                }),
+                runtime: runtime.clone(),
+            })
+        }
+        Err((error, phase2_tx_slot)) => {
+            if let Some(slot) = phase2_tx_slot {
+                wait::close_phase2_slot(&slot);
+            }
+            if node.fail_stop().is_some() {
+                let _ = runtime.block_on(node.wait_fail_stop_done());
+                Err((error, StartFailureQuiescence::FailStopped))
+            } else {
+                Err((
+                    error,
+                    StartFailureQuiescence::Quiescent(node.quiescent_for_lease_release()),
+                ))
+            }
+        }
     }
 }
 
@@ -890,23 +977,35 @@ fn build_node<S: PaginatedKVStore + Send + Sync + 'static>(
 
 struct Repaired {
     activity: ActivityStore,
+    channels: EventChannels,
     initial_deadlines: Vec<(PaymentHash, Duration)>,
     initial_deposits: HashMap<bitcoin::Txid, DepositConfirmation>,
     initial_splice_events: Vec<SpliceInEvent>,
+    queued_onchain_send_events:
+        tokio::sync::mpsc::UnboundedReceiver<onchain_sends::OnchainSendEvent>,
     wallet_started_at_secs: u64,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs the full exclusive pre-start repair sequence, installs the EventSink, and starts the node"
+)]
 fn repair_and_start(
     settings: &Settings,
     runtime: &Handle,
-    node: &Node,
+    node: &Arc<Node>,
     kv: &KvStore,
-) -> Result<Repaired, StartError> {
+) -> Result<Repaired, (Box<StartError>, Option<Phase2TxSlot>)> {
     // Exclusive startup repair runs before Node::start and before Wallet is returned (spec 04).
     let activity = ActivityStore::new(kv.clone());
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|source| StartError::Repair(RepairError::Clock(source)))?;
+        .map_err(|source| {
+            (
+                Box::new(StartError::Repair(RepairError::Clock(source))),
+                None,
+            )
+        })?;
     match runtime.block_on(activity.resume_pending_delete(now.as_secs())) {
         Ok(_) => {}
         Err(ActivityStoreError::CorruptMeta(source)) => {
@@ -914,19 +1013,28 @@ fn repair_and_start(
                 "passing over corrupt activity checkpoint metadata during startup: {source}"
             );
         }
-        Err(source) => return Err(StartError::Repair(RepairError::Activity(source))),
+        Err(source) => {
+            return Err((
+                Box::new(StartError::Repair(RepairError::Activity(source))),
+                None,
+            ));
+        }
     }
-    wait::replay_queued_events(node, kv, &activity, runtime).map_err(StartError::Repair)?;
+    wait::drain_legacy_events(node, kv, &activity, runtime)
+        .map_err(|err| (Box::new(StartError::Repair(err)), None))?;
     let channels = node.list_channels();
     let initial_splice_events = runtime
         .block_on(splice_in::reconcile_orphaned_negotiating(
             kv, &activity, node, &channels,
         ))
         .map_err(|err| {
-            StartError::Repair(match err {
-                SpliceInStoreError::Activity { source, .. } => RepairError::Activity(*source),
-                SpliceInStoreError::Kv(source) => RepairError::Kv(source),
-            })
+            (
+                Box::new(StartError::Repair(match err {
+                    SpliceInStoreError::Activity { source, .. } => RepairError::Activity(*source),
+                    SpliceInStoreError::Kv(source) => RepairError::Kv(source),
+                })),
+                None,
+            )
         })?;
     runtime
         .block_on(onchain_sends::repair(
@@ -936,15 +1044,18 @@ fn repair_and_start(
             |id, op_id| onchain_sends::broadcast_prepared_on_node(node, id, op_id),
         ))
         .map_err(|source| {
-            StartError::Repair(match source {
-                SettleError::Activity { source, .. } => RepairError::Activity(*source),
-                SettleError::Kv(source) => RepairError::Kv(source),
-                source => RepairError::OnchainSend(source),
-            })
+            (
+                Box::new(StartError::Repair(match source {
+                    SettleError::Activity { source, .. } => RepairError::Activity(*source),
+                    SettleError::Kv(source) => RepairError::Kv(source),
+                    source => RepairError::OnchainSend(source),
+                })),
+                None,
+            )
         })?;
     let initial_deadlines = runtime
         .block_on(invoices::repair_open_invoices(node, kv, now))
-        .map_err(StartError::Repair)?;
+        .map_err(|err| (Box::new(StartError::Repair(err)), None))?;
     // Seeded before `Node::start` so first-sync deposits still raise `onchain_received`.
     let initial_deposits = wait::seed_seen_deposits(&node.onchain_payment().list_unspent());
     let status = node.status();
@@ -952,15 +1063,49 @@ fn repair_and_start(
         .as_secs()
         .max(status.latest_lightning_wallet_sync_timestamp.unwrap_or(0))
         .max(status.latest_onchain_wallet_sync_timestamp.unwrap_or(0));
-    node.start().map_err(|source| StartError::Start {
-        settings: Box::new(settings.clone()),
-        source,
+
+    let event_channels = EventChannels::new();
+    let phase2_tx_slot = Arc::clone(&event_channels.phase2_tx_slot);
+    let queued_onchain_send_events = kv.onchain_sends.attach_events();
+    let sink = NodeEventSink::new(
+        Arc::downgrade(node),
+        kv.clone(),
+        activity.clone(),
+        settings.lsp.node_id,
+        Arc::clone(&phase2_tx_slot),
+        Arc::clone(&event_channels.subscriber_tx_slot),
+        Arc::clone(&event_channels.end),
+        Arc::clone(&event_channels.splice_watch_pending),
+    );
+    node.set_event_sink(sink).map_err(|source| {
+        (
+            Box::new(StartError::Start {
+                settings: Box::new(settings.clone()),
+                source,
+            }),
+            Some(Arc::clone(&phase2_tx_slot)),
+        )
     })?;
+    node.start().map_err(|source| {
+        (
+            Box::new(StartError::Start {
+                settings: Box::new(settings.clone()),
+                source,
+            }),
+            Some(phase2_tx_slot),
+        )
+    })?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_START.lock().ok().and_then(|mut slot| slot.take()) {
+        hook(node);
+    }
     Ok(Repaired {
         activity,
+        channels: event_channels,
         initial_deadlines,
         initial_deposits,
         initial_splice_events,
+        queued_onchain_send_events,
         wallet_started_at_secs,
     })
 }
@@ -1066,9 +1211,13 @@ static BEFORE_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
 static AFTER_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
 
 /// Run by a start between the node's build and its replay of queued events, so a test can read
-/// what the build repaired.
+/// what the build produced.
 #[cfg(test)]
 static BEFORE_REPLAY: std::sync::Mutex<Option<BuiltHook>> = std::sync::Mutex::new(None);
+
+/// Run by a start right after `Node::start()` completes (post-reservation reconciliation).
+#[cfg(test)]
+static AFTER_START: std::sync::Mutex<Option<BuiltHook>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 type BuiltHook = Box<dyn FnOnce(&Node) + Send>;
@@ -1182,7 +1331,12 @@ impl Wallet {
                 || promote_sqlite_ready(&dir, mode_state),
                 fail_stop,
             )
-            .map(|started| (started, Backing::LocalSqlite))
+            .map(|mut started| {
+                if let Some(inner) = started.inner.as_mut() {
+                    inner.backing = Some(Backing::LocalSqlite);
+                }
+                started
+            })
             .map_err(|(error, _)| *error)
         })
         .await
@@ -1238,7 +1392,12 @@ impl Wallet {
                 || Ok(()),
                 fail_stop,
             )
-            .map(|started| (started, Backing::Host))
+            .map(|mut started| {
+                if let Some(inner) = started.inner.as_mut() {
+                    inner.backing = Some(Backing::Host);
+                }
+                started
+            })
             .map_err(|(error, _)| *error)
         })
         .await
@@ -1297,8 +1456,17 @@ impl Wallet {
                 || Ok(()),
                 fail_stop,
             ) {
-                Ok(started) => Ok((started, Backing::Vss(store))),
-                Err((error, quiescent)) => {
+                Ok(mut started) => {
+                    if let Some(inner) = started.inner.as_mut() {
+                        inner.backing = Some(Backing::Vss(store));
+                    }
+                    Ok(started)
+                }
+                Err((error, StartFailureQuiescence::FailStopped)) => {
+                    log::warn!("the VSS lease stays held: the node fail-stopped");
+                    Err(*error)
+                }
+                Err((error, StartFailureQuiescence::Quiescent(quiescent))) => {
                     handle.block_on(vss::release(&store, quiescent));
                     Err(*error)
                 }
@@ -1310,24 +1478,13 @@ impl Wallet {
     async fn launched(
         settings: &Settings,
         runtime: Handle,
-        start: impl FnOnce(&Settings, Handle) -> Result<(Started, Backing), StartError> + Send + 'static,
+        start: impl FnOnce(&Settings, Handle) -> Result<Started, StartError> + Send + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
             return Err(StartError::Runtime { flavor });
         }
-        let (
-            Started {
-                activity,
-                node,
-                kv,
-                initial_deadlines,
-                initial_deposits,
-                initial_splice_events,
-                wallet_started_at_secs,
-            },
-            backing,
-        ) = {
+        let mut started = {
             let settings = settings.clone();
             let handle = runtime.clone();
             joined(runtime.spawn_blocking(move || start(&settings, handle)))
@@ -1337,7 +1494,22 @@ impl Wallet {
             settings: Box::new(settings.clone()),
             source,
         })??;
-        let node = Arc::new(node);
+        let Some(StartedInner {
+            activity,
+            backing: Some(backing),
+            channels,
+            initial_deadlines,
+            initial_deposits,
+            initial_splice_events,
+            kv,
+            node,
+            queued_onchain_send_events,
+            wallet_started_at_secs,
+            ..
+        }) = started.inner.take()
+        else {
+            unreachable!("Started holds populated StartedInner and Backing until consumed once")
+        };
         let hand_offs = HandOffs::new(settings.stuck_send_after);
         let splice_in_config = SpliceInConfig {
             lsp: settings.lsp.node_id,
@@ -1346,7 +1518,6 @@ impl Wallet {
         };
         let splice_slot = SpliceSlot::default();
         let index_scan = IndexScanTask::default();
-        let queued_onchain_send_events = kv.onchain_sends.attach_events();
         index_scan.spawn(&runtime, activity.clone(), "initial activity index scan");
         let events = Events::start(
             &runtime,
@@ -1354,6 +1525,7 @@ impl Wallet {
             kv.clone(),
             StartupState {
                 activity: activity.clone(),
+                channels,
                 deadlines: initial_deadlines,
                 hand_offs: hand_offs.clone(),
                 index_scan: index_scan.clone(),
@@ -1454,64 +1626,123 @@ impl Wallet {
         self.node.node_id()
     }
 
-    /// Ends the event loop, stops the node, then waits for the write tasks, on the runtime: once
-    /// begun, it completes whether or not anyone waits for it. `None` once begun before.
+    /// Runs acknowledged 2-phase teardown on the runtime: pauses Phase 2 active work, cancels the
+    /// index scan, stops the node, drains detached tasks (racing against fail-stop) while Phase 2
+    /// remains open, then closes Phase 2 and drains EOF before deciding VSS lease release.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps the full 2-phase teardown and fail-stop/quiescence state machine in one place"
+    )]
     fn shut_down(&mut self) -> Option<JoinHandle<StopOutcome>> {
-        let loop_ended = self.events.end()?;
+        let Phase2Shutdown {
+            phase2_tx_slot,
+            task: phase2_task,
+        } = self.events.begin_shutdown()?;
         let node = Arc::clone(&self.node);
         let detached = self.detached.clone();
         let index_scan = self.index_scan.clone();
         #[cfg(feature = "storage-vss")]
         let vss = self.vss.clone();
         Some(self.runtime.spawn(async move {
-            loop_ended.await;
+            let drain_acked = {
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                let sent = {
+                    let guard = phase2_tx_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(PostEventWork::Drain(ack_tx)).is_ok())
+                };
+                if sent {
+                    matches!(
+                        tokio::time::timeout(PHASE2_STOP_WAIT, ack_rx).await,
+                        Ok(Ok(()))
+                    )
+                } else {
+                    false
+                }
+            };
             index_scan.cancel_and_wait().await;
             let stop_res = node.stop_async().await;
+
+            let finish_phase2 = async |slot: &Phase2TxSlot, task: JoinHandle<bool>| -> bool {
+                wait::close_phase2_slot(slot);
+                matches!(
+                    tokio::time::timeout(PHASE2_STOP_WAIT, task).await,
+                    Ok(Ok(true))
+                )
+            };
+
             let outcome = if node.fail_stop().is_some() {
                 let waited = node.wait_fail_stop_done().await;
                 let quiescent =
                     matches!(waited, FailStopWaitOutcome::Completed { quiescent: true });
+                let _ = finish_phase2(&phase2_tx_slot, phase2_task).await;
                 StopOutcome::NodeFailed {
                     quiescent,
                     source: NodeError::NotRunning,
                 }
             } else {
                 match stop_res {
-                    Err(source) => StopOutcome::NodeFailed {
-                        quiescent: node.quiescent_for_lease_release(),
-                        source,
-                    },
-                    Ok(quiescent) => tokio::select! {
-                        biased;
-                        waited = node.wait_fail_stop_done() => {
-                            let quiescent = matches!(
-                                waited,
-                                FailStopWaitOutcome::Completed { quiescent: true }
-                            );
-                            StopOutcome::NodeFailed {
-                                quiescent,
-                                source: NodeError::NotRunning,
-                            }
+                    Err(source) => {
+                        let _ = finish_phase2(&phase2_tx_slot, phase2_task).await;
+                        StopOutcome::NodeFailed {
+                            quiescent: node.quiescent_for_lease_release(),
+                            source,
                         }
-                        drained = detached.wait_idle_within(DETACHED_STOP_WAIT) => {
-                            if node.fail_stop().is_some() {
-                                let waited = node.wait_fail_stop_done().await;
+                    }
+                    Ok(engine_quiescent) => {
+                        // Keep `phase2_tx_slot` open while detached tasks drain so a late
+                        // reservation rollback still delivers its commit cleanly.
+                        let detached_res = tokio::select! {
+                            biased;
+                            waited = node.wait_fail_stop_done() => Err(Some(waited)),
+                            drained = detached.wait_idle_within(DETACHED_STOP_WAIT) => {
+                                if node.fail_stop().is_some() {
+                                    Err(Some(node.wait_fail_stop_done().await))
+                                } else {
+                                    Ok(drained)
+                                }
+                            }
+                        };
+                        match detached_res {
+                            Err(Some(waited)) => {
                                 let quiescent = matches!(
                                     waited,
                                     FailStopWaitOutcome::Completed { quiescent: true }
                                 );
+                                let _ = finish_phase2(&phase2_tx_slot, phase2_task).await;
                                 StopOutcome::NodeFailed {
                                     quiescent,
                                     source: NodeError::NotRunning,
                                 }
-                            } else {
-                                match drained {
-                                    Ok(()) => StopOutcome::Drained { quiescent },
-                                    Err(remaining) => StopOutcome::DetachedTimedOut { remaining },
+                            }
+                            Err(None) => unreachable!("fail-stop arm always carries outcome"),
+                            Ok(Err(remaining)) => {
+                                let _ = finish_phase2(&phase2_tx_slot, phase2_task).await;
+                                StopOutcome::DetachedTimedOut { remaining }
+                            }
+                            Ok(Ok(())) => {
+                                let phase2_ok = finish_phase2(&phase2_tx_slot, phase2_task).await;
+                                if node.fail_stop().is_some() {
+                                    let waited = node.wait_fail_stop_done().await;
+                                    let quiescent = matches!(
+                                        waited,
+                                        FailStopWaitOutcome::Completed { quiescent: true }
+                                    );
+                                    StopOutcome::NodeFailed {
+                                        quiescent,
+                                        source: NodeError::NotRunning,
+                                    }
+                                } else {
+                                    StopOutcome::Drained {
+                                        quiescent: engine_quiescent && drain_acked && phase2_ok,
+                                    }
                                 }
                             }
                         }
-                    },
+                    }
                 }
             };
             #[cfg(feature = "storage-vss")]
@@ -1534,15 +1765,17 @@ impl Wallet {
         self.vss.as_ref().and_then(VssStore::lease_lost)
     }
 
-    /// Ends the event loop, cancels the activity index scan (up to 2 s), runs the node's async
-    /// stop sequence (up to 5 s for cancellable tasks, 5 s per background task, 30 s for the
-    /// background processor, and 30 s for persister tasks), and on a healthy stop waits up to
-    /// 10 s for the writes that calls already made left running: a receive's buy and record, a
-    /// send or bump on chain, a recovery sweep, and the removal of an earlier send's failure. When
-    /// started on a local data dir, `wallet.lock` is released once the local SQLite store finishes
-    /// draining its writes, closes the database, and drops (on a clean stop once the node's
-    /// handles and any disconnecting peer tasks drop, or after an unquiescent stop or fail-stop
-    /// once every in-flight store operation drops).
+    /// Runs acknowledged two-phase shutdown: pauses Phase 2 active work (up to 10 s), cancels the
+    /// activity index scan (up to 2 s), runs the node's async stop sequence (up to 5 s for
+    /// cancellable tasks, 5 s per background task, 30 s for the background processor, and 30 s for
+    /// persister tasks), on a healthy stop waits up to 10 s for the writes that calls already made
+    /// left running (a receive's buy and record, a send or bump on chain, a recovery sweep, and the
+    /// removal of an earlier send's failure) while Phase 2 stays open, and then closes the Phase 2
+    /// channel and waits up to 10 s for it to drain to EOF. When started on a local data dir,
+    /// `wallet.lock` is released once the local SQLite store finishes draining its writes, closes
+    /// the database, and drops (on a clean stop once the node's handles and any disconnecting peer
+    /// tasks drop, or after an unquiescent stop or fail-stop once every in-flight store operation
+    /// drops).
     ///
     /// Once the node has fail-stopped (before `stop`, during the node's stop sequence, or during
     /// the detached-write drain), this skips any remaining detached-write wait and lease release,
@@ -3702,7 +3935,7 @@ mod tests {
         let repaired = Arc::new(std::sync::Mutex::new(None));
         let seen = Arc::clone(&repaired);
         let raw = Arc::clone(&memory);
-        *BEFORE_REPLAY.lock().unwrap() = Some(Box::new(move |node: &Node| {
+        *AFTER_START.lock().unwrap() = Some(Box::new(move |node: &Node| {
             let record = node.payment_record(&payment_id).unwrap().unwrap();
             *seen.lock().unwrap() = Some((
                 record.details.status,
@@ -3867,16 +4100,22 @@ mod tests {
     /// How long the test below waits on the loop, and the loop on it.
     const HOLD: Duration = Duration::from_secs(30);
 
-    /// A store whose removal of an open invoice signals `entered`, waits up to 30 s for `release`,
-    /// then fails.
-    struct HeldRemoval {
+    /// A store whose read of a payment record signals `entered`, waits up to 30 s for `release`,
+    /// then returns corrupt bytes so `expire_slot` hits a permanent `CorruptPaymentRecord` error.
+    struct HeldCorruptPaymentRead {
         memory: Arc<Memory>,
+        target_key: String,
         entered: std::sync::mpsc::Sender<()>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
-    impl KVStoreSync for HeldRemoval {
+    impl KVStoreSync for HeldCorruptPaymentRead {
         fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+            if primary == "payments" && secondary.is_empty() && key == self.target_key {
+                self.entered.send(()).unwrap();
+                let _ = self.release.lock().unwrap().recv_timeout(HOLD);
+                return Ok(vec![0xff; 4]);
+            }
             self.memory.read(primary, secondary, key)
         }
 
@@ -3891,14 +4130,6 @@ mod tests {
         }
 
         fn remove(&self, primary: &str, secondary: &str, key: &str, lazy: bool) -> io::Result<()> {
-            if primary == kv::PRIMARY && secondary == kv::OPEN_INVOICES_SECONDARY {
-                self.entered.send(()).unwrap();
-                let released = self.release.lock().unwrap().recv_timeout(HOLD);
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    released.map_or("the removal was never released", |()| "the removal failed"),
-                ));
-            }
             self.memory.remove(primary, secondary, key, lazy)
         }
 
@@ -3907,7 +4138,7 @@ mod tests {
         }
     }
 
-    impl PaginatedKVStoreSync for HeldRemoval {
+    impl PaginatedKVStoreSync for HeldCorruptPaymentRead {
         fn list_paginated(
             &self,
             primary: &str,
@@ -3920,6 +4151,10 @@ mod tests {
 
     #[test]
     fn a_loop_that_fails_mid_event_once_told_to_stop_fails_the_stop_with_its_error() {
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
+
         let esplora = StubEsplora::start();
         let settings = Settings {
             esplora_url: esplora.url().parse().unwrap(),
@@ -3928,10 +4163,22 @@ mod tests {
             ..settings()
         };
         let payment_hash = PaymentHash([0xdd; 32]);
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let expired_invoice = InvoiceBuilder::new(Currency::Regtest)
+            .description("expired".to_string())
+            .payment_hash(payment_hash)
+            .payment_secret(PaymentSecret([8; 32]))
+            .timestamp(UNIX_EPOCH + Duration::from_secs(1))
+            .expiry_time(Duration::from_secs(60))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap();
         let (entered, entering) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
-        let store = Arc::new(HeldRemoval {
+        let store = Arc::new(HeldCorruptPaymentRead {
             memory: Arc::new(Memory::default()),
+            target_key: kv::payment_hash_key(payment_hash),
             entered,
             release: std::sync::Mutex::new(released),
         });
@@ -3952,12 +4199,17 @@ mod tests {
             )
             .await
             .unwrap();
+            wallet
+                .kv
+                .write_invoice(payment_hash, &expired_invoice.to_string(), None)
+                .await
+                .unwrap();
             let deadline = wallet.events.reserve_deadline().await.unwrap();
             deadline.send(payment_hash, Duration::ZERO);
             tokio::task::spawn_blocking(move || entering.recv_timeout(HOLD))
                 .await
                 .unwrap()
-                .expect("the loop never began removing the open invoice");
+                .expect("the loop never began checking the expired invoice");
             let mut stopping = std::pin::pin!(wallet.stop());
             tokio::select! {
                 biased;

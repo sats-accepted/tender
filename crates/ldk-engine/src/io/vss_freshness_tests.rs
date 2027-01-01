@@ -1805,6 +1805,8 @@ mod node_stop {
         builder.set_log_facade_logger();
         let entropy = NodeEntropy::from_seed_bytes([7; 64]);
         let node = builder.build_with_store(entropy, store.clone()).unwrap();
+        node.set_event_sink(crate::event::tests::RecordingEventSink::new())
+            .unwrap();
         node.start().unwrap();
 
         server.delay("/putObjects", Duration::from_millis(300));

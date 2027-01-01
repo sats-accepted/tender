@@ -173,7 +173,10 @@ use lightning::ln::peer_handler::CustomMessageHandler;
 use lightning::routing::gossip::NodeAlias;
 use lightning::sign::EntropySource;
 use lightning::util::errors::APIError;
-use lightning::util::persist::KVStore;
+use lightning::util::persist::{
+    KVStore, PageToken, PaginatedListResponse, CHANNEL_MANAGER_PERSISTENCE_KEY,
+    CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE, CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
+};
 use lightning::util::wallet_utils::ConfirmedUtxo;
 use lightning_background_processor::{
     process_events_async_with_options, BackgroundProcessorOptions,
@@ -205,8 +208,8 @@ use splice_watch::{read_rounds, SpliceWatch};
 pub use splice_watch::{SpliceOutRound, SpliceOutRoundState, SpliceTxStatus};
 pub use tokio;
 use types::{
-    Broadcaster, ChainMonitor, ChannelManager, DynStore, Graph, KeysManager, OnionMessenger,
-    PaymentStore, PeerManager, Router, Scorer, Sweeper, TombstoneStore, Wallet,
+    Broadcaster, ChainMonitor, ChannelManager, DynStore, DynStoreTrait, Graph, KeysManager,
+    OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, TombstoneStore, Wallet,
 };
 pub use types::{
     ChannelCounterparty, ChannelDetails, CustomTlvRecord, ExpectedSpliceInContribution,
@@ -261,6 +264,98 @@ fn requires_anchor_channel_type(channel_type: &ChannelTypeFeatures) -> bool {
         || channel_type.requires_anchor_zero_fee_commitments()
 }
 
+/// Wraps `background_persister` to record when `ChannelManager` persistence succeeds.
+struct ChannelManagerPersistHook {
+    inner: Arc<DynStore>,
+    close_commit_state: Arc<event::ChannelCloseCommitState>,
+}
+
+impl DynStoreTrait for ChannelManagerPersistHook {
+    fn read_async(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<u8>, bitcoin::io::Error>> + Send + 'static>,
+    > {
+        self.inner
+            .read_async(primary_namespace, secondary_namespace, key)
+    }
+
+    fn write_async(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+        buf: Vec<u8>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), bitcoin::io::Error>> + Send + 'static>,
+    > {
+        let is_channel_manager = primary_namespace == CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE
+            && secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
+            && key == CHANNEL_MANAGER_PERSISTENCE_KEY;
+        let write_epoch = is_channel_manager.then(|| self.close_commit_state.begin_cm_persist());
+        let fut = self
+            .inner
+            .write_async(primary_namespace, secondary_namespace, key, buf);
+        let close_commit_state = Arc::clone(&self.close_commit_state);
+        Box::pin(async move {
+            let res = fut.await;
+            if res.is_ok() {
+                if let Some(epoch) = write_epoch {
+                    close_commit_state.finish_cm_persist(epoch);
+                }
+            }
+            res
+        })
+    }
+
+    fn remove_async(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+        lazy: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), bitcoin::io::Error>> + Send + 'static>,
+    > {
+        self.inner
+            .remove_async(primary_namespace, secondary_namespace, key, lazy)
+    }
+
+    fn list_async(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<String>, bitcoin::io::Error>>
+                + Send
+                + 'static,
+        >,
+    > {
+        self.inner
+            .list_async(primary_namespace, secondary_namespace)
+    }
+
+    fn list_paginated_async(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        page_token: Option<PageToken>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<PaginatedListResponse, bitcoin::io::Error>>
+                + Send
+                + 'static,
+        >,
+    > {
+        self.inner
+            .list_paginated_async(primary_namespace, secondary_namespace, page_token)
+    }
+}
+
 /// The main interface object of LDK Node, wrapping the necessary LDK and BDK functionalities.
 ///
 /// Needs to be initialized and instantiated through [`Builder::build`].
@@ -276,6 +371,7 @@ pub struct Node {
     fee_estimator: Arc<OnchainFeeEstimator>,
     event_queue: Arc<EventQueue<Arc<Logger>>>,
     event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
+    close_commit_state: Arc<event::ChannelCloseCommitState>,
     channel_manager: Arc<ChannelManager>,
     chain_monitor: Arc<ChainMonitor>,
     output_sweeper: Arc<Sweeper>,
@@ -296,6 +392,7 @@ pub struct Node {
     payment_store: Arc<PaymentStore>,
     tombstones: Arc<TombstoneStore>,
     reservations: Arc<Reservations>,
+    reservations_reconciled: std::sync::atomic::AtomicBool,
     inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
     is_running: Arc<RwLock<bool>>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
@@ -343,6 +440,9 @@ impl Node {
         if *self.is_running.read().expect("lock") {
             return Err(Error::AlreadyRunning);
         }
+        if self.event_sink.get().is_none() {
+            return Err(Error::InvalidInput);
+        }
 
         // Declared after `lifecycle` so a panic marks `StopPanicked` before `lifecycle` unlocks.
         let mut guard = LifecyclePanicGuard(Some(Arc::clone(&self.run_state)));
@@ -384,6 +484,16 @@ impl Node {
 
         self.runtime.allow_cancellable_background_task_spawns();
         self.connection_manager.allow_connections();
+
+        // Settle open outbound payment reservations once per Node before spawning tasks or
+        // accepting sends (J5), only until the first successful start so restarting the same
+        // instance keeps an attempt caught between reserve and hand-off (J0).
+        if !self
+            .reservations_reconciled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.runtime.block_on(self.reservations.reconcile())?;
+        }
 
         let manager_owns_any_0fc_channels =
             self.channel_manager
@@ -850,8 +960,10 @@ impl Node {
             wallet.continuously_retire_owners(stop_retirement).await
         });
 
+        self.close_commit_state.reset_for_start();
         let event_handler = Arc::new(EventHandler::new(
-            Arc::clone(&self.event_queue),
+            Arc::clone(&self.event_sink),
+            Arc::clone(&self.close_commit_state),
             Arc::clone(&self.wallet),
             Arc::clone(&self.close_bump_executor),
             Arc::clone(&self.channel_manager),
@@ -877,7 +989,10 @@ impl Node {
         ));
 
         // Setup background processing
-        let background_persister = Arc::clone(&self.kv_store);
+        let background_persister: Arc<DynStore> = Arc::new(ChannelManagerPersistHook {
+            inner: Arc::clone(&self.kv_store),
+            close_commit_state: Arc::clone(&self.close_commit_state),
+        });
         let background_event_handler = Arc::clone(&event_handler);
         let background_chain_mon = Arc::clone(&self.chain_monitor);
         let background_chan_man = Arc::clone(&self.channel_manager);
@@ -891,10 +1006,19 @@ impl Node {
         let background_scorer = Arc::clone(&self.scorer);
         let stop_bp = self.background_processor_stop_sender.subscribe();
         let sleeper_logger = Arc::clone(&self.logger);
+        let sleeper_handler = Arc::clone(&event_handler);
+        let sleeper_close_state = Arc::clone(&self.close_commit_state);
         let sleeper = move |d| {
+            // Drain synchronously before building the sleep future so commits release strictly
+            // after `ChannelManager::pending_events` drains even if `Selector::b` drops the sleep.
+            sleeper_handler.drain_pending_batch_commits();
             let mut stop = stop_bp.clone();
             let sleeper_logger = Arc::clone(&sleeper_logger);
+            let close_state = Arc::clone(&sleeper_close_state);
             Box::pin(async move {
+                // Polling starts only after `process_pending_events_async` finishes its batch;
+                // `mark_event_batch_drained` sets the gate only once no tracked replay remains.
+                close_state.mark_event_batch_drained();
                 tokio::select! {
                     _ = stop.changed() => {
                         log_debug!(
@@ -911,8 +1035,9 @@ impl Node {
         };
 
         let persist_network_graph = self.config.persist_network_graph;
+        let post_loop_handler = Arc::clone(&event_handler);
         self.runtime.spawn_background_processor_task(async move {
-            process_events_async_with_options(
+            let res = process_events_async_with_options(
                 background_persister,
                 |e| background_event_handler.handle_event(e),
                 background_chain_mon,
@@ -937,8 +1062,9 @@ impl Node {
                     persist_network_graph,
                 },
             )
-            .await
-            .unwrap_or_else(|e| {
+            .await;
+            post_loop_handler.drain_pending_batch_commits();
+            res.unwrap_or_else(|e| {
                 log_error!(background_error_logger, "Failed to process events: {}", e);
                 panic!("Failed to process events");
             });
@@ -1038,6 +1164,8 @@ impl Node {
 
         // The startup decision point: a cause set after this check is the stop task's to act on.
         self.fail_stop.admit()?;
+        self.reservations_reconciled
+            .store(true, std::sync::atomic::Ordering::Release);
         *self.is_running.write().expect("lock") = true;
         Ok(())
     }
@@ -3419,9 +3547,10 @@ impl Node {
     /// this node signs it, so a version that never reached the chain reads as
     /// [`SpliceTxStatus::Unconfirmed`] until another transaction spending the same funding
     /// confirms. With [`Config::emit_splice_tx_status_changed_events`] enabled,
-    /// [`Event::SpliceTxStatusChanged`] reports each change.
+    /// [`EventSink::on_splice_watch_changed`] signals changes.
     ///
     /// [`Config::emit_splice_tx_status_changed_events`]: crate::config::Config::emit_splice_tx_status_changed_events
+    /// [`EventSink::on_splice_watch_changed`]: crate::EventSink::on_splice_watch_changed
     pub fn splice_tx_status(&self, txid: &Txid) -> Option<SpliceTxStatus> {
         self.splice_watch
             .status(txid, self.channel_manager.current_best_block().height)
@@ -3454,12 +3583,13 @@ impl Node {
     /// round is `ANTI_REORG_DELAY` deep.
     ///
     /// With [`Config::emit_splice_tx_status_changed_events`] enabled,
-    /// [`Event::SpliceTxStatusChanged`] is raised when a round confirms and when another
+    /// [`EventSink::on_splice_watch_changed`] is invoked when a round confirms and when another
     /// transaction makes it [`SpliceOutRoundState::Dead`].
     ///
     /// May be called before [`Node::start`] during startup reconciliation.
     ///
     /// [`Config::emit_splice_tx_status_changed_events`]: crate::config::Config::emit_splice_tx_status_changed_events
+    /// [`EventSink::on_splice_watch_changed`]: crate::EventSink::on_splice_watch_changed
     pub fn splice_out_rounds(&self, user_splice_ids: Vec<UserSpliceId>) -> Vec<SpliceOutRound> {
         let best_height = self.channel_manager.current_best_block().height;
         read_rounds(
@@ -3688,6 +3818,23 @@ impl Node {
         }
     }
 
+    /// Returns whether `channel_id` is absent from `ChannelManager::list_channels`, the post-start
+    /// `ChannelManager` event pass has drained with no outstanding replayed events, and any
+    /// `ChannelClosed` for `channel_id` that entered `EventHandler` has finished handling and been
+    /// followed by a successful `ChannelManager` persistence write.
+    ///
+    /// Callers must only rely on this once `channel_id`'s close was either persisted before
+    /// [`Node::start`] or has already entered `EventHandler`; it does not inspect
+    /// `ChannelManager::pending_events` directly for a live close not yet dispatched.
+    pub fn is_channel_close_committed(&self, channel_id: lightning::ln::types::ChannelId) -> bool {
+        !self
+            .channel_manager
+            .list_channels()
+            .iter()
+            .any(|channel| channel.channel_id == channel_id)
+            && self.close_commit_state.is_committed(channel_id)
+    }
+
     /// Retrieve the details of a specific payment with the given id.
     ///
     /// Returns `Ok(Some(..))` if the payment was known and `Ok(None)` otherwise. Returns an error
@@ -3744,9 +3891,19 @@ impl Node {
     /// [`Error::CorruptPaymentRecord`] if the stored record cannot be decrypted or decoded, and
     /// [`Error::PersistenceFailed`] if reading from the store fails.
     pub fn payment_record(&self, payment_id: &PaymentId) -> Result<Option<PaymentRecord>, Error> {
+        self.runtime.block_on(self.payment_record_async(payment_id))
+    }
+
+    /// Async counterpart to [`Self::payment_record`] that reads the payment store directly without
+    /// blocking a Tokio worker or blocking-pool thread.
+    pub async fn payment_record_async(
+        &self,
+        payment_id: &PaymentId,
+    ) -> Result<Option<PaymentRecord>, Error> {
         Ok(self
-            .runtime
-            .block_on(self.payment_store.get_stored_classified(payment_id))
+            .payment_store
+            .get_stored_classified(payment_id)
+            .await
             .map_err(DataStoreReadError::into_payment_error)?
             .map(PaymentRecord::from))
     }
@@ -4927,6 +5084,12 @@ pub(crate) mod fail_stop_tests {
                 Some(store) => builder.build_with_store(entropy, store),
                 None => builder.build_with_store(entropy, InMemoryStore::new()),
             };
+            if let Ok(ref node) = node {
+                node.set_event_sink(crate::event::tests::EventQueueBridgeSink::new(Arc::clone(
+                    &node.event_queue,
+                )))
+                .expect("fresh node has no event sink");
+            }
             (node, address)
         }
     }
@@ -5781,6 +5944,8 @@ pub(crate) mod fail_stop_tests {
         builder.set_log_facade_logger();
         let entropy = NodeEntropy::from_seed_bytes([166; 64]);
         let node = builder.build_with_store(entropy, store).unwrap();
+        node.set_event_sink(crate::event::tests::RecordingEventSink::new())
+            .unwrap();
 
         node.start().unwrap();
         let _ = invoice_from(&node);
@@ -7256,7 +7421,6 @@ pub(crate) mod fail_stop_tests {
             use lightning::util::ser::Writeable;
 
             use super::*;
-            use crate::builder::BuildError;
 
             const HASH: PaymentHash = PaymentHash([0x33; 32]);
             const SEED: u8 = 120;
@@ -7323,15 +7487,21 @@ pub(crate) mod fail_stop_tests {
                 seed: u8,
                 store: &SharedBarrierTestStore,
                 handler: Option<Box<dyn Fn(&FailStop) + Send + Sync>>,
-            ) -> Result<Node, BuildError> {
+            ) -> Result<Node, (Node, Error)> {
                 let mut setup = Setup::new(seed);
                 setup.store = Some(store.clone());
                 setup.handler = handler;
-                setup.try_build().0
+                let node = setup.try_build().0.unwrap();
+                match node.runtime.block_on(node.reservations.reconcile()) {
+                    Ok(()) => Ok(node),
+                    Err(e) => Err((node, e)),
+                }
             }
 
             fn rebuild(store: &SharedBarrierTestStore) -> Node {
-                rebuild_on(SEED, store, None).unwrap()
+                rebuild_on(SEED, store, None)
+                    .ok()
+                    .expect("reconcile succeeded")
             }
 
             /// The `PaymentFailed` events queued for `id`, by reason.
@@ -7343,11 +7513,13 @@ pub(crate) mod fail_stop_tests {
                     .collect()
             }
 
-            fn stopped_by(built: Result<Node, BuildError>) -> FailStopOperation {
+            fn stopped_by(built: Result<Node, (Node, Error)>) -> FailStopOperation {
                 match built {
-                    Err(BuildError::PaymentWriteFailed(stop)) => stop.operation,
-                    Err(e) => panic!("expected PaymentWriteFailed, got {:?}", e),
-                    Ok(_) => panic!("expected PaymentWriteFailed, got a node"),
+                    Err((node, Error::FailStopped | Error::PersistenceFailed)) => {
+                        node.fail_stop().expect("fail-stop must be set").operation
+                    }
+                    Err((_, e)) => panic!("expected FailStopped or PersistenceFailed, got {:?}", e),
+                    Ok(_) => panic!("expected FailStopped or PersistenceFailed, got a node"),
                 }
             }
 
@@ -7436,12 +7608,13 @@ pub(crate) mod fail_stop_tests {
                         Some((Some(0), Failed)),
                         1,
                     ),
-                    // Releases whose entry removal never committed.
+                    // Releases whose entry removal never committed: FinishRelease ensures
+                    // downstream sees the release before removing the index entry.
                     (
                         Some(outbound(Failed, Some(0))),
                         Some(0),
                         Some((Some(0), Failed)),
-                        0,
+                        1,
                     ),
                     (
                         Some(outbound(Succeeded, Some(1))),
@@ -7508,7 +7681,7 @@ pub(crate) mod fail_stop_tests {
                         Pending,
                         ReconcileWrite,
                         failed(Some(0)),
-                        0,
+                        1,
                     ),
                     (
                         RESERVATIONS,
@@ -7517,7 +7690,7 @@ pub(crate) mod fail_stop_tests {
                         Pending,
                         IndexRemoval,
                         failed(Some(0)),
-                        1,
+                        2,
                     ),
                     (
                         RESERVATIONS,
@@ -7535,7 +7708,7 @@ pub(crate) mod fail_stop_tests {
                         Failed,
                         IndexRemoval,
                         failed(Some(0)),
-                        0,
+                        2,
                     ),
                     (
                         RESERVATIONS,
@@ -7544,7 +7717,7 @@ pub(crate) mod fail_stop_tests {
                         Failed,
                         IndexRemoval,
                         failed(None),
-                        0,
+                        1,
                     ),
                 ];
                 for (i, (namespace, call, fault, status, operation, left, published)) in
@@ -7581,7 +7754,7 @@ pub(crate) mod fail_stop_tests {
             }
 
             #[test]
-            fn a_build_whose_release_publish_fails_still_releases() {
+            fn a_build_whose_release_publish_fails_leaves_entry_open_for_retry() {
                 let store = SharedBarrierTestStore::new();
                 plant(
                     &store,
@@ -7589,14 +7762,25 @@ pub(crate) mod fail_stop_tests {
                     Some(0),
                 );
                 store.fail_event_writes.store(true, Ordering::SeqCst);
-                let node = rebuild(&store);
+                let (node, err) = rebuild_on(SEED, &store, None)
+                    .err()
+                    .expect("transient sink failure must abort reconcile");
+                assert_eq!(err, Error::PersistenceFailed);
                 store.reset_faults();
+                assert_eq!(
+                    stored(&store, record_id()),
+                    (Some((Some(0), PaymentStatus::Failed)), Some(0))
+                );
+                assert!(released(&node, record_id()).is_empty());
+                assert!(node.fail_stop().is_none());
+
+                let healed = rebuild(&store);
                 assert_eq!(
                     stored(&store, record_id()),
                     (Some((Some(0), PaymentStatus::Failed)), None)
                 );
-                assert!(released(&node, record_id()).is_empty());
-                assert!(node.fail_stop().is_none());
+                assert_eq!(released(&healed, record_id()), vec![None]);
+                assert!(healed.fail_stop().is_none());
             }
 
             #[test]
@@ -7656,7 +7840,9 @@ pub(crate) mod fail_stop_tests {
                 );
                 drop(Arc::try_unwrap(node).ok().expect("the only handle"));
 
-                let node = rebuild_on(123, &store, None).unwrap();
+                let node = rebuild_on(123, &store, None)
+                    .ok()
+                    .expect("reconcile succeeded");
                 assert_eq!(
                     stored(&store, id),
                     (Some((Some(1), PaymentStatus::Failed)), None)
@@ -7769,7 +7955,9 @@ pub(crate) mod fail_stop_tests {
                 drop(Arc::try_unwrap(node).ok().expect("the only handle"));
 
                 // The manager written after the refund lists it, so the reservation stays (J0).
-                let rebuilt = rebuild_on(127, &store, None).unwrap();
+                let rebuilt = rebuild_on(127, &store, None)
+                    .ok()
+                    .expect("reconcile succeeded");
                 assert_eq!(
                     stored(&store, id),
                     (Some((Some(0), PaymentStatus::Pending)), Some(0))
@@ -7780,7 +7968,9 @@ pub(crate) mod fail_stop_tests {
                 // A manager from before the refund does not, so the reservation is released.
                 copy_namespace(&store, &before, PAYMENTS);
                 copy_namespace(&store, &before, RESERVATIONS);
-                let stale = rebuild_on(127, &before, None).unwrap();
+                let stale = rebuild_on(127, &before, None)
+                    .ok()
+                    .expect("reconcile succeeded");
                 assert_eq!(
                     stored(&before, id),
                     (Some((Some(0), PaymentStatus::Failed)), None)

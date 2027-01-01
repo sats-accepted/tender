@@ -250,6 +250,15 @@ impl OnchainPayment {
         self.wallet.tx_status(txid)
     }
 
+    /// Returns the persisted tip height and transaction statuses for `txids` atomically, or `None`
+    /// while any on-chain sync or staged wallet persistence has not been durably written.
+    pub fn committed_tx_statuses(
+        &self,
+        txids: &[Txid],
+    ) -> Option<(u32, Vec<(Txid, Option<OnchainTxStatus>)>)> {
+        self.wallet.committed_tx_statuses(txids)
+    }
+
     /// Returns the wallet-side balance delta, exact fee if all prevouts are known, and canonical
     /// status of `txid`, or `None` if no full transaction is in the wallet's graph.
     pub fn tx_wallet_delta(&self, txid: &Txid) -> Option<WalletTxDelta> {

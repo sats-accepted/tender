@@ -1268,8 +1268,7 @@ impl Wallet {
             )
             .await?;
             if let Ok(payment_id) = outcome {
-                record_handed_over(&activity, &runtime, node, payment_id, payment_hash, amount)
-                    .await;
+                record_handed_over(&activity, &node, payment_id, payment_hash, amount).await;
             }
             Ok(outcome)
         }))
@@ -1433,8 +1432,7 @@ impl Wallet {
 /// record is read and the entry written under the lock the event loop takes.
 async fn record_handed_over(
     activity: &ActivityStore,
-    runtime: &Handle,
-    node: Arc<Node>,
+    node: &Node,
     payment_id: PaymentId,
     payment_hash: PaymentHash,
     amount: Msat,
@@ -1445,14 +1443,10 @@ async fn record_handed_over(
         amount,
         activity::unix_now_secs(),
         || async {
-            match joined(runtime.spawn_blocking(move || node.payment_record(&payment_id))).await {
-                Ok(Ok(Some(record))) => Some(record),
-                Ok(Ok(None)) => {
+            match node.payment_record_async(&payment_id).await {
+                Ok(Some(record)) => Some(record),
+                Ok(None) => {
                     log::warn!("no record of accepted send {payment_hash}");
-                    None
-                }
-                Ok(Err(err)) => {
-                    log::warn!("reading the record of accepted send {payment_hash}: {err}");
                     None
                 }
                 Err(err) => {
@@ -2928,5 +2922,160 @@ mod tests {
                 default.max_channel_saturation_power_of_half,
             )
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "boots a real Node on max_blocking_threads(1) to exercise concurrent handover and rollback"
+    )]
+    fn concurrent_record_handed_over_and_rollback_do_not_deadlock_on_single_blocking_thread() {
+        use tender_core::activity::{ActivityId, ActivityKind, LnSendActivityStatus};
+        use tender_ldk_engine::EventSink;
+        use tender_ldk_engine::bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSyncWrapper;
+
+        use crate::kv::{KvStore, Memory};
+        use crate::wait::{EventChannels, NodeEventSink};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+
+        let esplora = crate::tests::StubEsplora::start();
+        let memory = Arc::new(Memory::default());
+        let mut builder =
+            tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
+                network: tender_ldk_engine::bitcoin::Network::Regtest,
+                ..tender_ldk_engine::config::Config::default()
+            });
+        builder.set_log_facade_logger();
+        builder.set_chain_source_esplora(esplora.url(), None);
+        builder.set_runtime(handle.clone()).unwrap();
+        let node = Arc::new(
+            builder
+                .build_with_store(
+                    crate::Mnemonic::from_entropy(&[0x59; 16])
+                        .unwrap()
+                        .entropy(),
+                    PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                )
+                .unwrap(),
+        );
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+        let activity = ActivityStore::new(kv.clone());
+        let channels = EventChannels::new();
+        let lsp = PublicKey::from_secret_key(
+            &Secp256k1::new(),
+            &SecretKey::from_slice(&[0x11; 32]).unwrap(),
+        );
+        let sink = NodeEventSink::new(
+            Arc::downgrade(&node),
+            kv,
+            activity.clone(),
+            lsp,
+            Arc::clone(&channels.phase2_tx_slot),
+            Arc::clone(&channels.subscriber_tx_slot),
+            Arc::clone(&channels.end),
+            Arc::clone(&channels.splice_watch_pending),
+        );
+        node.set_event_sink(Arc::clone(&sink) as Arc<dyn EventSink>)
+            .unwrap();
+
+        handle.block_on(async {
+            let n = Arc::clone(&node);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                handle.spawn_blocking(move || n.start()),
+            )
+            .await
+            .expect("node.start must not deadlock")
+            .unwrap()
+            .unwrap();
+        });
+
+        let accepted_hash = PaymentHash([0xa1; 32]);
+        let accepted_pid = PaymentId(accepted_hash.0);
+        let rollback_hash = PaymentHash([0xa2; 32]);
+        let rollback_invoice = invoice(rollback_hash, Duration::from_secs(2_000_000_000));
+
+        // Occupy the sole blocking thread with a send whose rollback delivers PaymentFailed
+        // synchronously while record_handed_over runs concurrently on the async worker.
+        handle.block_on(async {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+            let node_for_rollback = Arc::clone(&node);
+            let handle_for_rollback = handle.clone();
+            let rollback_task = handle.spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = handle_for_rollback.block_on(proceed_rx);
+                node_for_rollback
+                    .bolt11_payment()
+                    .send(&rollback_invoice, None)
+            });
+
+            entered_rx.await.unwrap();
+
+            // First prove record_handed_over completes while the sole blocking thread is busy
+            // (a spawn_blocking call under ln_send_lock would deadlock here).
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                record_handed_over(&activity, &node, accepted_pid, accepted_hash, Msat(5_000)),
+            )
+            .await
+            .expect("record_handed_over must not wait on the blocking pool");
+
+            // Now let the rollback run on the sole blocking thread while another
+            // record_handed_over races concurrently for ln_send_lock.
+            let accepted_hash_2 = PaymentHash([0xa3; 32]);
+            let accepted_pid_2 = PaymentId(accepted_hash_2.0);
+            let _ = proceed_tx.send(());
+            let ((), rollback_res) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    record_handed_over(
+                        &activity,
+                        &node,
+                        accepted_pid_2,
+                        accepted_hash_2,
+                        Msat(6_000)
+                    ),
+                    rollback_task,
+                )
+            })
+            .await
+            .expect("concurrent record_handed_over and rollback must not deadlock");
+            assert!(rollback_res.unwrap().is_err());
+
+            let pending = activity
+                .read_entry(ActivityId::LnSend(accepted_hash))
+                .await
+                .unwrap()
+                .expect("accepted send recorded");
+            assert!(matches!(
+                pending.kind,
+                ActivityKind::LnSend {
+                    status: LnSendActivityStatus::Pending,
+                    ..
+                }
+            ));
+            let failed = activity
+                .read_entry(ActivityId::LnSend(rollback_hash))
+                .await
+                .unwrap()
+                .expect("rolled-back send recorded");
+            assert!(matches!(
+                failed.kind,
+                ActivityKind::LnSend {
+                    status: LnSendActivityStatus::Failed,
+                    ..
+                }
+            ));
+        });
+
+        let _ = node.stop();
     }
 }

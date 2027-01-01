@@ -494,6 +494,54 @@ async fn remove_or_pass_over(kv: &KvStore, id: UserSpliceId) -> Result<(), KvErr
     }
 }
 
+async fn remove_splice_in_and_emit(
+    kv: &KvStore,
+    id: UserSpliceId,
+    event: SpliceInEvent,
+    out_events: &mut Vec<SpliceInEvent>,
+    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
+) -> Result<(), KvError> {
+    match remove_or_pass_over(kv, id).await {
+        Ok(()) => {
+            ambiguous_removals.retain(|(pending_id, _)| *pending_id != id);
+            if !out_events.contains(&event) {
+                out_events.push(event);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if !ambiguous_removals
+                .iter()
+                .any(|(pending_id, pending_ev)| *pending_id == id && *pending_ev == event)
+            {
+                ambiguous_removals.push((id, event));
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn reconcile_ambiguous_removals(
+    kv: &KvStore,
+    out_events: &mut Vec<SpliceInEvent>,
+    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
+) -> Result<(), KvError> {
+    while let Some(&(id, event)) = ambiguous_removals.first() {
+        match read_splice_in_lookup(kv, id).await? {
+            RecordLookup::Missing => {
+                if !out_events.contains(&event) {
+                    out_events.push(event);
+                }
+                ambiguous_removals.remove(0);
+            }
+            RecordLookup::Corrupt | RecordLookup::Found(_) => {
+                ambiguous_removals.remove(0);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A splice-in to start on `target`.
 struct Start {
     target: ChannelTarget,
@@ -560,11 +608,108 @@ async fn decide_on(
     })
 }
 
-async fn drive_with<F, Fut>(
+#[derive(Clone, Debug)]
+struct PendingPostStart {
+    outcome: PostStartOutcome,
+    user_splice_id: UserSpliceId,
+}
+
+#[derive(Clone, Debug)]
+enum PostStartOutcome {
+    ContributionBackfill(Option<RecordedContribution>),
+    Refused { emit_event: Option<SpliceInEvent> },
+}
+
+enum PostStartStep {
+    Finished(Option<SpliceInEvent>),
+    None,
+}
+
+async fn finish_pending_post_start(
     kv: &KvStore,
+    activity: &ActivityStore,
+    pending: &mut Option<PendingPostStart>,
+) -> Result<PostStartStep, SpliceInError> {
+    let Some(PendingPostStart {
+        outcome,
+        user_splice_id,
+    }) = pending.as_ref()
+    else {
+        return Ok(PostStartStep::None);
+    };
+    let user_splice_id = *user_splice_id;
+    let outcome = outcome.clone();
+    let _guard = kv.splice_in_lock.lock().await;
+    let emit_event = match outcome {
+        PostStartOutcome::ContributionBackfill(recorded) => {
+            match read_splice_in_lookup(kv, user_splice_id).await? {
+                RecordLookup::Found(mut live) => {
+                    live.contribution = recorded.or(live.contribution);
+                    let is_signed = matches!(live.state, SpliceInRecordState::Signed { .. });
+                    write_or_pass_over(kv, &live).await?;
+                    if is_signed && let Some(recorded) = recorded {
+                        activity::backfill_splice_in_contribution(
+                            activity,
+                            user_splice_id,
+                            recorded,
+                            false,
+                            activity::unix_now_secs(),
+                        )
+                        .await
+                        .map_err(|source| SpliceInError::Activity {
+                            source: Box::new(source),
+                            user_splice_id,
+                        })?;
+                    }
+                }
+                RecordLookup::Missing => {
+                    if let Some(recorded) = recorded {
+                        activity::backfill_splice_in_contribution(
+                            activity,
+                            user_splice_id,
+                            recorded,
+                            true,
+                            activity::unix_now_secs(),
+                        )
+                        .await
+                        .map_err(|source| SpliceInError::Activity {
+                            source: Box::new(source),
+                            user_splice_id,
+                        })?;
+                    }
+                }
+                RecordLookup::Corrupt => {}
+            }
+            None
+        }
+        PostStartOutcome::Refused { emit_event } => {
+            if matches!(
+                read_splice_in_lookup(kv, user_splice_id).await?,
+                RecordLookup::Found(SpliceInRecord {
+                    state: SpliceInRecordState::Negotiating,
+                    ..
+                })
+            ) {
+                remove_or_pass_over(kv, user_splice_id).await?;
+            }
+            emit_event
+        }
+    };
+    *pending = None;
+    Ok(PostStartStep::Finished(emit_event))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "holds the full splice-in decision, locking, handover, and pending post-start flow"
+)]
+async fn drive_with_state<F, Fut>(
+    kv: &KvStore,
+    activity: &ActivityStore,
     config: SpliceInConfig,
     snapshot: NodeSnapshot,
     last_hold: &mut LastHold<OutPoint>,
+    pending_post_start: &mut Option<PendingPostStart>,
     next_id: impl FnOnce() -> Result<UserSpliceId, SpliceInError>,
     start_splice: F,
 ) -> Result<Option<SpliceInEvent>, SpliceInError>
@@ -578,6 +723,11 @@ where
     ) -> Fut,
     Fut: Future<Output = Result<Result<SpliceContribution, NodeError>, JoinError>>,
 {
+    if let PostStartStep::Finished(event) =
+        finish_pending_post_start(kv, activity, pending_post_start).await?
+    {
+        return Ok(event);
+    }
     let Start {
         target,
         included,
@@ -602,27 +752,29 @@ where
     };
     let outpoints: Vec<OutPoint> = included.into_iter().map(|coin| coin.id).collect();
     let user_splice_id = next_id()?;
-    if kv.read_splice_in(user_splice_id).await?.is_some() {
-        return Err(SpliceInError::DuplicateSpliceId { user_splice_id });
+    {
+        let _guard = kv.splice_in_lock.lock().await;
+        if kv.read_splice_in(user_splice_id).await?.is_some() {
+            return Err(SpliceInError::DuplicateSpliceId { user_splice_id });
+        }
+        let record = SpliceInRecord {
+            user_splice_id,
+            rate,
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+        kv.write_splice_in(&record).await?;
     }
-    let mut record = SpliceInRecord {
-        user_splice_id,
-        rate,
-        contribution: None,
-        state: SpliceInRecordState::Negotiating,
-    };
-    kv.write_splice_in(&record).await?;
-    match start_splice(target, rate, outpoints, expected, user_splice_id)
+    let result = start_splice(target, rate, outpoints, expected, user_splice_id)
         .await
         .map_err(|source| SpliceInError::SpliceIn {
             user_channel_id: target.user_channel_id,
             user_splice_id,
             source,
-        })? {
+        })?;
+    let outcome = match result {
         Ok(contribution) => {
-            record.contribution = contribution_from_splice(&contribution);
-            write_or_pass_over(kv, &record).await?;
-            Ok(None)
+            PostStartOutcome::ContributionBackfill(contribution_from_splice(&contribution))
         }
         Err(NodeError::SpliceContributionMismatch) => {
             log::warn!(
@@ -631,23 +783,97 @@ where
                 expected.total_input_sats,
                 expected.max_fee_sats,
             );
-            remove_or_pass_over(kv, user_splice_id).await?;
-            Ok(Some(SpliceInEvent::Failed {
-                reason: SpliceInFailure::ContributionMismatch,
-            }))
+            PostStartOutcome::Refused {
+                emit_event: Some(SpliceInEvent::Failed {
+                    reason: SpliceInFailure::ContributionMismatch,
+                }),
+            }
         }
         Err(error) => {
             log::warn!("splice_in_with_inputs refused for {user_splice_id}: {error}");
-            remove_or_pass_over(kv, user_splice_id).await?;
-            Ok(None)
+            PostStartOutcome::Refused { emit_event: None }
         }
+    };
+    *pending_post_start = Some(PendingPostStart {
+        outcome,
+        user_splice_id,
+    });
+    match finish_pending_post_start(kv, activity, pending_post_start).await? {
+        PostStartStep::Finished(event) => Ok(event),
+        PostStartStep::None => Ok(None),
     }
+}
+
+#[cfg(test)]
+async fn drive_with_activity<F, Fut>(
+    kv: &KvStore,
+    activity: &ActivityStore,
+    config: SpliceInConfig,
+    snapshot: NodeSnapshot,
+    last_hold: &mut LastHold<OutPoint>,
+    next_id: impl FnOnce() -> Result<UserSpliceId, SpliceInError>,
+    start_splice: F,
+) -> Result<Option<SpliceInEvent>, SpliceInError>
+where
+    F: FnOnce(
+        ChannelTarget,
+        FeeRate,
+        Vec<OutPoint>,
+        ExpectedSpliceInContribution,
+        UserSpliceId,
+    ) -> Fut,
+    Fut: Future<Output = Result<Result<SpliceContribution, NodeError>, JoinError>>,
+{
+    let mut pending = None;
+    drive_with_state(
+        kv,
+        activity,
+        config,
+        snapshot,
+        last_hold,
+        &mut pending,
+        next_id,
+        start_splice,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn drive_with<F, Fut>(
+    kv: &KvStore,
+    config: SpliceInConfig,
+    snapshot: NodeSnapshot,
+    last_hold: &mut LastHold<OutPoint>,
+    next_id: impl FnOnce() -> Result<UserSpliceId, SpliceInError>,
+    start_splice: F,
+) -> Result<Option<SpliceInEvent>, SpliceInError>
+where
+    F: FnOnce(
+        ChannelTarget,
+        FeeRate,
+        Vec<OutPoint>,
+        ExpectedSpliceInContribution,
+        UserSpliceId,
+    ) -> Fut,
+    Fut: Future<Output = Result<Result<SpliceContribution, NodeError>, JoinError>>,
+{
+    drive_with_activity(
+        kv,
+        &ActivityStore::new(kv.clone()),
+        config,
+        snapshot,
+        last_hold,
+        next_id,
+        start_splice,
+    )
+    .await
 }
 
 /// The automatic splice-ins' driver: its settings, and what it keeps between decisions.
 pub(crate) struct Driver {
     pub(crate) config: SpliceInConfig,
     last_hold: LastHold<OutPoint>,
+    pending_post_start: Option<PendingPostStart>,
     starts: Starts,
 }
 
@@ -656,6 +882,7 @@ impl Driver {
         Self {
             config,
             last_hold: LastHold::default(),
+            pending_post_start: None,
             starts: Starts::new(slot),
         }
     }
@@ -675,8 +902,9 @@ async fn due_with(
     snapshot: &NodeSnapshot,
     driver: &mut Driver,
 ) -> Result<(Option<Starting>, Option<SpliceInEvent>), SpliceInError> {
-    // A bought invoice read without the slot is conclusive: only the caller's loop removes one.
-    // None is not, as a buy may be about to record its own, so `start` reads them again.
+    // A bought invoice read without the slot is conservative: Phase 1 may remove a paid one
+    // concurrently, and a buy may record a new one, so `start` reads open invoices again under the
+    // splice slot.
     let decided = decide_on(kv, driver.config, snapshot, &mut driver.last_hold).await?;
     Ok(match decided {
         Decided::Hold(event) => (None, event),
@@ -710,6 +938,11 @@ pub(crate) async fn drive(
     activity: &ActivityStore,
     driver: &mut Driver,
 ) -> Result<Option<SpliceInEvent>, SpliceInError> {
+    if let PostStartStep::Finished(event) =
+        finish_pending_post_start(kv, activity, &mut driver.pending_post_start).await?
+    {
+        return Ok(event);
+    }
     let decided_on = snapshot(node, kv, activity, driver.config.lsp).await?;
     match due_with(kv, &decided_on, driver).await? {
         (None, event) => Ok(event),
@@ -725,13 +958,20 @@ pub(crate) async fn start(
     driver: &mut Driver,
     _starting: Starting,
 ) -> Result<Option<SpliceInEvent>, SpliceInError> {
+    if let PostStartStep::Finished(event) =
+        finish_pending_post_start(kv, activity, &mut driver.pending_post_start).await?
+    {
+        return Ok(event);
+    }
     let snapshot = snapshot(node, kv, activity, driver.config.lsp).await?;
     let node_for_splice = Arc::clone(node);
-    drive_with(
+    drive_with_state(
         kv,
+        activity,
         driver.config,
         snapshot,
         &mut driver.last_hold,
+        &mut driver.pending_post_start,
         || next_user_splice_id().map_err(SpliceInError::Entropy),
         move |target, rate, outpoints, expected, user_splice_id| {
             let ldk_rate = bitcoin::FeeRate::from_sat_per_kwu(rate.sat_per_kwu());
@@ -751,6 +991,66 @@ pub(crate) async fn start(
     .await
 }
 
+struct NegotiatedNodeSnapshot {
+    best_height: u32,
+    contribution: Option<RecordedContribution>,
+    tx_delta: Option<WalletTxDelta>,
+    tx_status: Option<OnchainTxStatus>,
+}
+
+async fn on_splice_negotiated_locked(
+    kv: &KvStore,
+    activity: &ActivityStore,
+    user_splice_id: Option<UserSpliceId>,
+    txid: Txid,
+    read_node: impl FnOnce(UserSpliceId) -> NegotiatedNodeSnapshot,
+    out_events: &mut Vec<SpliceInEvent>,
+) -> Result<(), SpliceInStoreError> {
+    let Some(id) = user_splice_id else {
+        return Ok(());
+    };
+    let RecordLookup::Found(mut record) = read_splice_in_lookup(kv, id).await? else {
+        return Ok(());
+    };
+    let snap = read_node(id);
+    let mut candidates = if let SpliceInRecordState::Signed { candidates } = record.state {
+        candidates
+    } else {
+        Vec::new()
+    };
+    let contribution = if let Some(known) = candidates.iter_mut().find(|known| known.txid == txid) {
+        // A replayed event can find the channel no longer listing what it once did.
+        known.contribution = snap.contribution.or(known.contribution);
+        known.contribution
+    } else {
+        candidates.push(SpliceInCandidate {
+            txid,
+            contribution: snap.contribution,
+        });
+        snap.contribution
+    };
+    record.state = SpliceInRecordState::Signed { candidates };
+    activity::record_splice_in_signed(
+        activity,
+        id,
+        contribution.or(record.contribution),
+        txid,
+        snap.tx_status,
+        snap.tx_delta,
+        snap.best_height,
+        SpliceInRowUpdate::UpsertUnfinalized,
+        activity::unix_now_secs(),
+    )
+    .await
+    .map_err(|source| SpliceInStoreError::Activity {
+        source: Box::new(source),
+        user_splice_id: id,
+    })?;
+    write_or_pass_over(kv, &record).await?;
+    out_events.push(SpliceInEvent::Started { txid });
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "keeps splice-in negotiated inputs together across persistence and activity recording"
@@ -765,61 +1065,38 @@ async fn on_splice_negotiated_with(
     best_height: u32,
     find_contribution: impl FnOnce(UserSpliceId) -> Option<RecordedContribution>,
 ) -> Result<Option<SpliceInEvent>, SpliceInStoreError> {
-    let Some(id) = user_splice_id else {
-        return Ok(None);
-    };
-    let RecordLookup::Found(mut record) = read_splice_in_lookup(kv, id).await? else {
-        return Ok(None);
-    };
-    let mut candidates = if let SpliceInRecordState::Signed { candidates } = record.state {
-        candidates
-    } else {
-        Vec::new()
-    };
-    let found = find_contribution(id);
-    let contribution = if let Some(known) = candidates.iter_mut().find(|known| known.txid == txid) {
-        // A replayed event can find the channel no longer listing what it once did.
-        known.contribution = found.or(known.contribution);
-        known.contribution
-    } else {
-        candidates.push(SpliceInCandidate {
-            txid,
-            contribution: found,
-        });
-        found
-    };
-    record.state = SpliceInRecordState::Signed { candidates };
-    activity::record_splice_in_signed(
+    let _guard = kv.splice_in_lock.lock().await;
+    let mut events = Vec::new();
+    on_splice_negotiated_locked(
+        kv,
         activity,
-        id,
-        contribution.or(record.contribution),
+        user_splice_id,
         txid,
-        tx_status,
-        tx_delta,
-        best_height,
-        SpliceInRowUpdate::UpsertUnfinalized,
-        activity::unix_now_secs(),
+        |id| NegotiatedNodeSnapshot {
+            best_height,
+            contribution: find_contribution(id),
+            tx_delta,
+            tx_status,
+        },
+        &mut events,
     )
-    .await
-    .map_err(|source| SpliceInStoreError::Activity {
-        source: Box::new(source),
-        user_splice_id: id,
-    })?;
-    write_or_pass_over(kv, &record).await?;
-    Ok(Some(SpliceInEvent::Started { txid }))
+    .await?;
+    Ok(events.pop())
 }
 
-async fn on_splice_negotiation_failed_with(
+async fn on_splice_negotiation_failed_locked(
     kv: &KvStore,
     activity: &ActivityStore,
     user_splice_id: Option<UserSpliceId>,
     reason: Option<&SpliceFailureReason>,
-) -> Result<Option<SpliceInEvent>, SpliceInStoreError> {
+    out_events: &mut Vec<SpliceInEvent>,
+    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
+) -> Result<(), SpliceInStoreError> {
     let Some(id) = user_splice_id else {
-        return Ok(None);
+        return Ok(());
     };
     let RecordLookup::Found(record) = read_splice_in_lookup(kv, id).await? else {
-        return Ok(None);
+        return Ok(());
     };
     match reason {
         Some(SpliceFailureReason::CounterpartyAborted { msg }) => {
@@ -833,7 +1110,7 @@ async fn on_splice_negotiation_failed_with(
     // A fee bump that fails to negotiate leaves the signed candidates able to confirm.
     if matches!(record.state, SpliceInRecordState::Signed { .. }) {
         log::warn!("splice-in {id} keeps its signed candidates after a failed fee bump");
-        return Ok(None);
+        return Ok(());
     }
     if record.contribution.is_some() {
         activity::record_splice_in_failed(
@@ -850,31 +1127,79 @@ async fn on_splice_negotiation_failed_with(
             user_splice_id: id,
         })?;
     }
-    remove_or_pass_over(kv, id).await?;
-    Ok(Some(SpliceInEvent::Failed {
-        reason: SpliceInFailure::from(reason),
-    }))
+    remove_splice_in_and_emit(
+        kv,
+        id,
+        SpliceInEvent::Failed {
+            reason: SpliceInFailure::from(reason),
+        },
+        out_events,
+        ambiguous_removals,
+    )
+    .await?;
+    Ok(())
 }
 
-async fn on_splice_discarded_with(
+async fn on_splice_negotiation_failed_with(
+    kv: &KvStore,
+    activity: &ActivityStore,
+    user_splice_id: Option<UserSpliceId>,
+    reason: Option<&SpliceFailureReason>,
+) -> Result<Option<SpliceInEvent>, SpliceInStoreError> {
+    let _guard = kv.splice_in_lock.lock().await;
+    let mut events = Vec::new();
+    let mut ambiguous = Vec::new();
+    on_splice_negotiation_failed_locked(
+        kv,
+        activity,
+        user_splice_id,
+        reason,
+        &mut events,
+        &mut ambiguous,
+    )
+    .await?;
+    Ok(events.pop())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tracks discarded splice record state, confirmed events, and ambiguous removals under one lock"
+)]
+async fn on_splice_discarded_locked(
     kv: &KvStore,
     activity: &ActivityStore,
     user_splice_id: Option<UserSpliceId>,
     txid: Option<Txid>,
     reason: SpliceDiscardReason,
-    best_height: u32,
-    view: impl Fn(Txid) -> SignedTxView,
-) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
-    let records = match user_splice_id {
-        Some(id) => match read_splice_in_lookup(kv, id).await? {
+    read_views: impl FnOnce(&[SpliceInRecord]) -> SignedViews,
+    out_events: &mut Vec<SpliceInEvent>,
+    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
+) -> Result<(), SpliceInStoreError> {
+    let records = match (user_splice_id, txid) {
+        (Some(id), _) => match read_splice_in_lookup(kv, id).await? {
             RecordLookup::Found(record) => vec![record],
             RecordLookup::Corrupt | RecordLookup::Missing => Vec::new(),
         },
-        None if txid.is_some() => kv.list_splice_ins().await?.records,
-        None => Vec::new(),
+        (None, Some(target)) => kv
+            .list_splice_ins()
+            .await?
+            .records
+            .into_iter()
+            .filter(|record| match &record.state {
+                SpliceInRecordState::Negotiating => false,
+                SpliceInRecordState::Signed { candidates } => {
+                    candidates.iter().any(|c| c.txid == target)
+                }
+            })
+            .collect(),
+        (None, None) => Vec::new(),
     };
+    if records.is_empty() {
+        return Ok(());
+    }
+    let seen = read_views(&records);
+    let best_height = seen.best_height;
     let now_secs = activity::unix_now_secs();
-    let mut events = Vec::new();
     for mut record in records {
         let id = record.user_splice_id;
         let failed = |source| SpliceInStoreError::Activity {
@@ -895,8 +1220,9 @@ async fn on_splice_discarded_with(
                     continue;
                 };
                 let removed = candidates.remove(position);
-                if let Some(reported) = reported_candidate(candidates, |txid| view(txid).status) {
-                    let seen = view(reported.txid);
+                if let Some(reported) = reported_candidate(candidates, |txid| seen.of(txid).status)
+                {
+                    let view = seen.of(reported.txid);
                     // The row first: replaying after a crash in between removes the same
                     // candidate again.
                     activity::record_splice_in_signed(
@@ -904,8 +1230,8 @@ async fn on_splice_discarded_with(
                         id,
                         reported.contribution.or(record.contribution),
                         reported.txid,
-                        seen.status,
-                        seen.delta,
+                        view.status,
+                        view.delta,
                         best_height,
                         SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::Never),
                         now_secs,
@@ -931,28 +1257,74 @@ async fn on_splice_discarded_with(
         )
         .await
         .map_err(failed)?;
-        remove_or_pass_over(kv, id).await?;
-        events.push(SpliceInEvent::Failed {
-            reason: SpliceInFailure::from(reason),
-        });
+        remove_splice_in_and_emit(
+            kv,
+            id,
+            SpliceInEvent::Failed {
+                reason: SpliceInFailure::from(reason),
+            },
+            out_events,
+            ambiguous_removals,
+        )
+        .await?;
     }
+    Ok(())
+}
+
+async fn on_splice_discarded_with(
+    kv: &KvStore,
+    activity: &ActivityStore,
+    user_splice_id: Option<UserSpliceId>,
+    txid: Option<Txid>,
+    reason: SpliceDiscardReason,
+    best_height: u32,
+    view: impl Fn(Txid) -> SignedTxView,
+) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
+    let _guard = kv.splice_in_lock.lock().await;
+    let mut events = Vec::new();
+    let mut ambiguous = Vec::new();
+    on_splice_discarded_locked(
+        kv,
+        activity,
+        user_splice_id,
+        txid,
+        reason,
+        |records| {
+            let views = records
+                .iter()
+                .filter_map(|record| match &record.state {
+                    SpliceInRecordState::Negotiating => None,
+                    SpliceInRecordState::Signed { candidates } => Some(candidates),
+                })
+                .flatten()
+                .map(|c| (c.txid, view(c.txid)))
+                .collect();
+            SignedViews { best_height, views }
+        },
+        &mut events,
+        &mut ambiguous,
+    )
+    .await?;
     Ok(events)
 }
 
-async fn on_channel_ready_with(
+async fn on_channel_ready_locked(
     kv: &KvStore,
     activity: &ActivityStore,
     funding_txid: Option<Txid>,
-    tx_status: Option<OnchainTxStatus>,
-    tx_delta: Option<WalletTxDelta>,
-    best_height: u32,
-) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
+    read_tx: impl FnOnce(Txid) -> (Option<OnchainTxStatus>, Option<WalletTxDelta>, u32),
+    out_events: &mut Vec<SpliceInEvent>,
+    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
+) -> Result<(), SpliceInStoreError> {
     let Some(funding_txid) = funding_txid else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let records = kv.list_splice_ins().await?.records;
+    if records.is_empty() {
+        return Ok(());
+    }
+    let (tx_status, tx_delta, best_height) = read_tx(funding_txid);
     let now_secs = activity::unix_now_secs();
-    let mut events = Vec::new();
     for record in records {
         let SpliceInRecordState::Signed { candidates } = &record.state else {
             continue;
@@ -974,10 +1346,39 @@ async fn on_channel_ready_with(
                 source: Box::new(source),
                 user_splice_id: record.user_splice_id,
             })?;
-            remove_or_pass_over(kv, record.user_splice_id).await?;
-            events.push(SpliceInEvent::Confirmed { txid: funding_txid });
+            remove_splice_in_and_emit(
+                kv,
+                record.user_splice_id,
+                SpliceInEvent::Confirmed { txid: funding_txid },
+                out_events,
+                ambiguous_removals,
+            )
+            .await?;
         }
     }
+    Ok(())
+}
+
+async fn on_channel_ready_with(
+    kv: &KvStore,
+    activity: &ActivityStore,
+    funding_txid: Option<Txid>,
+    tx_status: Option<OnchainTxStatus>,
+    tx_delta: Option<WalletTxDelta>,
+    best_height: u32,
+) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
+    let _guard = kv.splice_in_lock.lock().await;
+    let mut events = Vec::new();
+    let mut ambiguous = Vec::new();
+    on_channel_ready_locked(
+        kv,
+        activity,
+        funding_txid,
+        |_| (tx_status, tx_delta, best_height),
+        &mut events,
+        &mut ambiguous,
+    )
+    .await?;
     Ok(events)
 }
 
@@ -1022,14 +1423,15 @@ impl SignedViews {
     }
 }
 
-async fn reconcile_signed_records(
+async fn reconcile_signed_records_into(
     kv: &KvStore,
     activity: &ActivityStore,
     records: &[SpliceInRecord],
     best_height: u32,
     mut classify: impl FnMut(Txid) -> SignedTxView,
-) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
-    let mut events = Vec::new();
+    out_events: &mut Vec<SpliceInEvent>,
+    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
+) -> Result<(), SpliceInStoreError> {
     let now_secs = activity::unix_now_secs();
     for record in records {
         let SpliceInRecordState::Signed { candidates } = &record.state else {
@@ -1069,10 +1471,16 @@ async fn reconcile_signed_records(
             )
             .await
             .map_err(failed)?;
-            remove_or_pass_over(kv, id).await?;
-            events.push(SpliceInEvent::Failed {
-                reason: SpliceInFailure::Conflicted,
-            });
+            remove_splice_in_and_emit(
+                kv,
+                id,
+                SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Conflicted,
+                },
+                out_events,
+                ambiguous_removals,
+            )
+            .await?;
             continue;
         }
         let Some(reported) =
@@ -1102,12 +1510,41 @@ async fn reconcile_signed_records(
         .await
         .map_err(failed)?;
         if locked.is_some() {
-            remove_or_pass_over(kv, id).await?;
-            events.push(SpliceInEvent::Confirmed {
-                txid: reported.txid,
-            });
+            remove_splice_in_and_emit(
+                kv,
+                id,
+                SpliceInEvent::Confirmed {
+                    txid: reported.txid,
+                },
+                out_events,
+                ambiguous_removals,
+            )
+            .await?;
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn reconcile_signed_records(
+    kv: &KvStore,
+    activity: &ActivityStore,
+    records: &[SpliceInRecord],
+    best_height: u32,
+    classify: impl FnMut(Txid) -> SignedTxView,
+) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
+    let mut events = Vec::new();
+    let mut ambiguous = Vec::new();
+    reconcile_signed_records_into(
+        kv,
+        activity,
+        records,
+        best_height,
+        classify,
+        &mut events,
+        &mut ambiguous,
+    )
+    .await?;
     Ok(events)
 }
 
@@ -1169,11 +1606,7 @@ fn classify_signed_on_node(
     (best_height, views)
 }
 
-async fn signed_views(
-    node: &Arc<Node>,
-    records: &[SpliceInRecord],
-    lsp: PublicKey,
-) -> Result<SignedViews, SpliceInError> {
+fn signed_views_sync(node: &Node, records: &[SpliceInRecord], lsp: PublicKey) -> SignedViews {
     let txids: Vec<Txid> = records
         .iter()
         .filter_map(|record| match &record.state {
@@ -1184,31 +1617,38 @@ async fn signed_views(
         .map(|candidate| candidate.txid)
         .collect();
     if txids.is_empty() {
-        return Ok(SignedViews::default());
+        return SignedViews::default();
     }
-    let node = Arc::clone(node);
-    let txids_for_task = txids.clone();
-    let (best_height, views) = Handle::current()
-        .spawn_blocking(move || classify_signed_on_node(&node, lsp, &txids_for_task))
-        .await
-        .map_err(|source| SpliceInError::ReconcileSigned { lsp, txids, source })?;
-    Ok(SignedViews { best_height, views })
+    let (best_height, views) = classify_signed_on_node(node, lsp, &txids);
+    SignedViews { best_height, views }
 }
 
-async fn reconcile_signed(
-    node: &Arc<Node>,
+async fn reconcile_signed_into(
+    node: &Node,
     kv: &KvStore,
     activity: &ActivityStore,
     lsp: PublicKey,
-) -> Result<Vec<SpliceInEvent>, SpliceInError> {
+    out_events: &mut Vec<SpliceInEvent>,
+    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
+) -> Result<(), SpliceInError> {
+    let _guard = kv.splice_in_lock.lock().await;
     let records = kv.list_splice_ins().await?.records;
-    let seen = signed_views(node, &records, lsp).await?;
-    Ok(
-        reconcile_signed_records(kv, activity, &records, seen.best_height, |txid| {
-            seen.of(txid)
-        })
-        .await?,
+    if records.is_empty() {
+        return Ok(());
+    }
+    // Brief sync mutex reads on `Node` (no `spawn_blocking`) keep `splice_in_lock` non-blocking.
+    let seen = signed_views_sync(node, &records, lsp);
+    reconcile_signed_records_into(
+        kv,
+        activity,
+        &records,
+        seen.best_height,
+        |txid| seen.of(txid),
+        out_events,
+        ambiguous_removals,
     )
+    .await?;
+    Ok(())
 }
 
 async fn reconcile_orphaned_negotiating_with(
@@ -1272,7 +1712,7 @@ pub(crate) async fn reconcile_orphaned_negotiating(
 }
 
 /// Whether `event` can make a splice-in due.
-fn runs_driver(event: &Event) -> bool {
+pub(crate) fn runs_driver(event: &Event) -> bool {
     matches!(
         event,
         Event::ChannelReady { .. }
@@ -1283,41 +1723,39 @@ fn runs_driver(event: &Event) -> bool {
     )
 }
 
-pub(crate) async fn handle_event(
-    node: &Arc<Node>,
+/// Phase 1 durable splice-in event handling under `kv.splice_in_lock`, without running `drive`.
+pub(crate) async fn handle_event_phase1(
+    node: &Node,
     kv: &KvStore,
     activity: &ActivityStore,
-    driver: &mut Driver,
+    lsp: PublicKey,
     event: &Event,
-) -> Result<Vec<SpliceInEvent>, SpliceInError> {
-    let mut events = match event {
+    out_events: &mut Vec<SpliceInEvent>,
+    ambiguous_removals: &mut Vec<(UserSpliceId, SpliceInEvent)>,
+) -> Result<(), SpliceInError> {
+    match event {
         Event::ChannelClosed { .. } | Event::OnchainWalletSynced { .. } => {
-            reconcile_signed(node, kv, activity, driver.config.lsp).await?
+            reconcile_signed_into(node, kv, activity, lsp, out_events, ambiguous_removals).await?;
         }
         Event::ChannelReady { funding_txo, .. } => {
+            let _guard = kv.splice_in_lock.lock().await;
             let txid = funding_txo.map(|txo| txo.txid);
-            let (tx_status, tx_delta, best_height) = match txid {
-                None => (None, None, 0),
-                Some(txid) => {
-                    let node_ref = Arc::clone(node);
-                    Handle::current()
-                        .spawn_blocking(move || {
-                            let onchain = node_ref.onchain_payment();
-                            (
-                                onchain.tx_status(&txid),
-                                onchain.tx_wallet_delta(&txid),
-                                onchain.best_block_height(),
-                            )
-                        })
-                        .await
-                        .map_err(|source| SpliceInError::ListChannels {
-                            txid,
-                            user_splice_id: None,
-                            source,
-                        })?
-                }
-            };
-            on_channel_ready_with(kv, activity, txid, tx_status, tx_delta, best_height).await?
+            on_channel_ready_locked(
+                kv,
+                activity,
+                txid,
+                |txid| {
+                    let onchain = node.onchain_payment();
+                    (
+                        onchain.tx_status(&txid),
+                        onchain.tx_wallet_delta(&txid),
+                        onchain.best_block_height(),
+                    )
+                },
+                out_events,
+                ambiguous_removals,
+            )
+            .await?;
         }
         Event::SpliceDiscarded {
             reason,
@@ -1325,65 +1763,80 @@ pub(crate) async fn handle_event(
             user_splice_id,
             ..
         } => {
-            let records = kv.list_splice_ins().await?.records;
-            let seen = signed_views(node, &records, driver.config.lsp).await?;
-            on_splice_discarded_with(
+            let _guard = kv.splice_in_lock.lock().await;
+            on_splice_discarded_locked(
                 kv,
                 activity,
                 *user_splice_id,
                 *txid,
                 *reason,
-                seen.best_height,
-                |txid| seen.of(txid),
+                |records| signed_views_sync(node, records, lsp),
+                out_events,
+                ambiguous_removals,
             )
-            .await?
+            .await?;
         }
         Event::SpliceNegotiated {
             new_funding_txo,
             user_splice_id,
             ..
         } => {
-            let node_ref = Arc::clone(node);
+            let _guard = kv.splice_in_lock.lock().await;
             let txid = new_funding_txo.txid;
-            let (channels, tx_status, tx_delta, best_height) = Handle::current()
-                .spawn_blocking(move || {
-                    let onchain = node_ref.onchain_payment();
-                    (
-                        node_ref.list_channels(),
-                        onchain.tx_status(&txid),
-                        onchain.tx_wallet_delta(&txid),
-                        onchain.best_block_height(),
-                    )
-                })
-                .await
-                .map_err(|source| SpliceInError::ListChannels {
-                    txid,
-                    user_splice_id: *user_splice_id,
-                    source,
-                })?;
-            let started = on_splice_negotiated_with(
+            on_splice_negotiated_locked(
                 kv,
                 activity,
                 *user_splice_id,
                 txid,
-                tx_status,
-                tx_delta,
-                best_height,
-                |id| find_contribution_in_channels(&channels, id, txid),
+                |id| {
+                    let channels = node.list_channels();
+                    let onchain = node.onchain_payment();
+                    NegotiatedNodeSnapshot {
+                        best_height: onchain.best_block_height(),
+                        contribution: find_contribution_in_channels(&channels, id, txid),
+                        tx_delta: onchain.tx_wallet_delta(&txid),
+                        tx_status: onchain.tx_status(&txid),
+                    }
+                },
+                out_events,
             )
             .await?;
-            started.into_iter().collect()
         }
         Event::SpliceNegotiationFailed {
             reason,
             user_splice_id,
             ..
-        } => on_splice_negotiation_failed_with(kv, activity, *user_splice_id, reason.as_ref())
-            .await?
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
-    };
+        } => {
+            let _guard = kv.splice_in_lock.lock().await;
+            on_splice_negotiation_failed_locked(
+                kv,
+                activity,
+                *user_splice_id,
+                reason.as_ref(),
+                out_events,
+                ambiguous_removals,
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    if !ambiguous_removals.is_empty() {
+        let _guard = kv.splice_in_lock.lock().await;
+        reconcile_ambiguous_removals(kv, out_events, ambiguous_removals).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_event(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    activity: &ActivityStore,
+    driver: &mut Driver,
+    event: &Event,
+) -> Result<Vec<SpliceInEvent>, SpliceInError> {
+    let mut events = Vec::new();
+    handle_event_phase1(node, kv, activity, driver.config.lsp, event, &mut events).await?;
     if runs_driver(event) {
         events.extend(drive(node, kv, activity, driver).await?);
     }
@@ -3235,6 +3688,14 @@ pub(crate) mod tests {
     impl ActivitySource for Chain {
         fn best_block_height(&self) -> u32 {
             self.best_height
+        }
+
+        fn is_claim_committed(
+            &self,
+            _payment_hash: PaymentHash,
+            _claim_id: PaymentId,
+        ) -> Result<bool, NodeError> {
+            Ok(false)
         }
 
         fn list_balances(&self) -> BalanceDetails {

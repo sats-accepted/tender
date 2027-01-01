@@ -44,30 +44,39 @@ const PAGE_READ_CONCURRENCY: usize = 8;
 /// Tracks the active read-only activity index scan so shutdown can cancel it without failing
 /// `Wallet::stop` or withholding a VSS lease release.
 #[derive(Clone, Default)]
-pub(crate) struct IndexScanTask(Arc<std::sync::Mutex<Option<JoinHandle<()>>>>);
+pub(crate) struct IndexScanTask {
+    handle: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
+    ready: Arc<tokio::sync::Notify>,
+}
 
 impl IndexScanTask {
     /// Spawns `activity.run_index_scan()` unless a previous scan is still running.
     pub(crate) fn spawn(&self, runtime: &Handle, activity: ActivityStore, label: &'static str) {
         let mut slot = self
-            .0
+            .handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return;
         }
+        let ready = Arc::clone(&self.ready);
         let task = runtime.spawn(async move {
-            if let Err(err) = activity.run_index_scan().await {
-                log::warn!("{label} failed: {err}");
+            match activity.run_index_scan().await {
+                Ok(()) => ready.notify_one(),
+                Err(err) => log::warn!("{label} failed: {err}"),
             }
         });
         *slot = Some(task);
     }
 
+    pub(crate) fn ready_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.ready)
+    }
+
     /// Aborts any active scan task and waits up to 2 s for that task to exit.
     pub(crate) async fn cancel_and_wait(&self) {
         let handle = self
-            .0
+            .handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -5064,5 +5073,28 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn index_scan_ready_notifier_stores_permit_when_scan_finishes_before_await() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = ActivityStore::new(KvStore::in_memory());
+            let task = IndexScanTask::default();
+            let ready = task.ready_notifier();
+            task.spawn(&Handle::current(), store.clone(), "test index scan");
+            // Wait for the scan task itself to finish before Phase 2 ever polls `notified()`.
+            let handle = task.handle.lock().unwrap().take().unwrap();
+            handle.await.unwrap();
+            assert!(store.index_snapshot().await.index_ready);
+            // Even after the scan task has exited, awaiting `notified()` must observe the stored
+            // permit rather than hanging forever.
+            tokio::time::timeout(Duration::from_secs(1), ready.notified())
+                .await
+                .expect("IndexScanTask ready permit must wake a later Phase 2 waiter");
+        });
     }
 }

@@ -863,6 +863,8 @@ impl Wallet {
                 unlock_confirmed: false,
                 bump_facts: Vec::new(),
                 change_set: locked_wallet.take_staged().unwrap_or_default(),
+                pending_commits: Vec::new(),
+                delivered_discards: std::collections::HashSet::new(),
             });
         }
         self.drain_unfinished_syncs(&mut locked_persister).await

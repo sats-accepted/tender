@@ -55,6 +55,11 @@ pub(crate) enum TxStatusFetch {
 /// Read-only node queries used by activity event hooks and live read joins.
 pub(crate) trait ActivitySource {
     fn best_block_height(&self) -> u32;
+    fn is_claim_committed(
+        &self,
+        payment_hash: PaymentHash,
+        claim_id: PaymentId,
+    ) -> Result<bool, NodeError>;
     fn list_balances(&self) -> BalanceDetails;
     fn list_channels(&self) -> Vec<ChannelDetails>;
     fn list_unspent(&self) -> Vec<UnspentOutput>;
@@ -69,6 +74,14 @@ pub(crate) trait ActivitySource {
 impl ActivitySource for Node {
     fn best_block_height(&self) -> u32 {
         self.onchain_payment().best_block_height()
+    }
+
+    fn is_claim_committed(
+        &self,
+        payment_hash: PaymentHash,
+        claim_id: PaymentId,
+    ) -> Result<bool, NodeError> {
+        self.is_claim_committed(payment_hash, claim_id)
     }
 
     fn list_balances(&self) -> BalanceDetails {
@@ -101,8 +114,6 @@ impl ActivitySource for Node {
 pub(crate) enum ActivityHookError {
     #[error("reading node state for activity entry")]
     Node(#[source] NodeError),
-    #[error("reading node state for activity entry: task did not finish")]
-    Shutdown(#[source] JoinError),
     #[error(transparent)]
     Store(#[from] ActivityStoreError),
 }
@@ -502,15 +513,19 @@ pub(crate) async fn record_ln_receive(
     payment_hash: PaymentHash,
     amount_msat: u64,
     fee: Msat,
+    finalized: bool,
     now_secs: u64,
 ) -> Result<(), ActivityStoreError> {
     let id = ActivityId::LnReceive(payment_id);
     let _ = activity
         .modify_entry(id, |existing| {
-            let created_at_secs = existing.map_or(now_secs, |entry| entry.created_at_secs);
+            let (created_at_secs, already_finalized) = existing
+                .map_or((now_secs, false), |entry| {
+                    (entry.created_at_secs, entry.finalized)
+                });
             Some(ActivityEntry {
                 created_at_secs,
-                finalized: true,
+                finalized: already_finalized || finalized,
                 kind: ActivityKind::LnReceive {
                     amount: Msat(amount_msat),
                     fee,
@@ -520,6 +535,368 @@ pub(crate) async fn record_ln_receive(
             })
         })
         .await?;
+    Ok(())
+}
+
+/// Flips an unfinalized `od_<payment_id>` row to `finalized: true` once its sync has committed
+/// and the row is still confirmed or conflicted at or past [`FINALIZATION_DEPTH`].
+pub(crate) async fn finalize_onchain_deposit(
+    activity: &ActivityStore,
+    payment_id: PaymentId,
+) -> Result<(), ActivityStoreError> {
+    let id = ActivityId::OnchainDeposit(payment_id);
+    let _ = activity
+        .modify_entry(id, |existing| {
+            let mut entry = existing?;
+            if entry.finalized {
+                return None;
+            }
+            let ready = matches!(
+                entry.kind,
+                ActivityKind::OnchainDeposit {
+                    confirmations,
+                    status: OnchainActivityStatus::Confirmed | OnchainActivityStatus::Conflicted,
+                    ..
+                } if confirmations >= FINALIZATION_DEPTH
+            );
+            if !ready {
+                return None;
+            }
+            entry.finalized = true;
+            Some(entry)
+        })
+        .await?;
+    Ok(())
+}
+
+/// Flips an unfinalized `ab_<txid>` row to `finalized: true` once its sync has committed and
+/// the row is still confirmed or conflicted at or past [`FINALIZATION_DEPTH`].
+pub(crate) async fn finalize_anchor_bump(
+    activity: &ActivityStore,
+    txid: Txid,
+) -> Result<(), ActivityStoreError> {
+    let id = ActivityId::AnchorBump(txid);
+    let _ = activity
+        .modify_entry(id, |existing| {
+            let mut entry = existing?;
+            if entry.finalized {
+                return None;
+            }
+            let ready = matches!(
+                entry.kind,
+                ActivityKind::AnchorBump {
+                    confirmations,
+                    status: OnchainActivityStatus::Confirmed | OnchainActivityStatus::Conflicted,
+                    ..
+                } if confirmations >= FINALIZATION_DEPTH
+            );
+            if !ready {
+                return None;
+            }
+            entry.finalized = true;
+            Some(entry)
+        })
+        .await?;
+    Ok(())
+}
+
+/// Outcome of attempting to finalize a `cc_<channel_id>` entry against committed engine state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChannelCloseFinalization {
+    Completed,
+    Deferred,
+}
+
+async fn finalize_channel_close_using_statuses(
+    activity: &ActivityStore,
+    channel_id: ChannelId,
+    channels: &[ChannelDetails],
+    balances: &BalanceDetails,
+    best_height: u32,
+    status_map: &BTreeMap<Txid, Option<OnchainTxStatus>>,
+) -> Result<(), ActivityStoreError> {
+    let settled = channel_close_is_settled(channel_id, channels, balances, |txid| {
+        status_map.get(txid).cloned().flatten()
+    });
+    let _ = activity
+        .update_channel_close(channel_id, |existing, close_txs, _| {
+            let mut entry = existing?;
+            if entry.finalized {
+                return None;
+            }
+            let ActivityKind::ChannelClose {
+                closing_type,
+                status: CloseActivityStatus::Settled,
+                ..
+            } = entry.kind
+            else {
+                return None;
+            };
+            let ready =
+                channel_close_finalized(settled, closing_type, &close_txs, best_height, |txid| {
+                    status_map.get(txid).cloned().flatten()
+                });
+            if !ready {
+                return None;
+            }
+            entry.finalized = true;
+            Some((entry, close_txs))
+        })
+        .await?;
+    Ok(())
+}
+
+/// Flips an unfinalized `cc_<channel_id>` row to `finalized: true` once both `ChannelManager`
+/// and the on-chain wallet have committed its closing state at finalization depth.
+pub(crate) async fn finalize_channel_close(
+    node: &Arc<Node>,
+    activity: &ActivityStore,
+    channel_id: ChannelId,
+) -> Result<ChannelCloseFinalization, ActivityStoreError> {
+    let channels = node.list_channels();
+    let balances = node.list_balances();
+    finalize_channel_close_with(
+        activity,
+        channel_id,
+        &channels,
+        &balances,
+        |id| node.is_channel_close_committed(id),
+        |txids| node.onchain_payment().committed_tx_statuses(txids),
+    )
+    .await
+}
+
+async fn finalize_channel_close_with(
+    activity: &ActivityStore,
+    channel_id: ChannelId,
+    channels: &[ChannelDetails],
+    balances: &BalanceDetails,
+    close_committed: impl FnOnce(ChannelId) -> bool,
+    committed_statuses: impl FnOnce(&[Txid]) -> Option<(u32, Vec<(Txid, Option<OnchainTxStatus>)>)>,
+) -> Result<ChannelCloseFinalization, ActivityStoreError> {
+    if !close_committed(channel_id) {
+        return Ok(ChannelCloseFinalization::Deferred);
+    }
+    let mut txid_set: BTreeSet<Txid> = activity
+        .close_txids_for(&[channel_id])
+        .await?
+        .into_iter()
+        .collect();
+    for sweep in &balances.pending_balances_from_channel_closures {
+        if sweep_channel_id(sweep) == Some(channel_id)
+            && let Some((txid, _)) = sweep_txid_and_amount(sweep)
+        {
+            txid_set.insert(txid);
+        }
+    }
+    let txids: Vec<Txid> = txid_set.into_iter().collect();
+    let Some((best_height, statuses)) = committed_statuses(&txids) else {
+        return Ok(ChannelCloseFinalization::Deferred);
+    };
+    let status_map: BTreeMap<Txid, Option<OnchainTxStatus>> = statuses.into_iter().collect();
+    finalize_channel_close_using_statuses(
+        activity,
+        channel_id,
+        channels,
+        balances,
+        best_height,
+        &status_map,
+    )
+    .await?;
+    Ok(ChannelCloseFinalization::Completed)
+}
+
+/// Outcome of startup finalization of committed on-chain activity rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartupOnchainFinalization {
+    Completed,
+    Deferred,
+}
+
+/// Finalizes any unfinalized `od_`, `ab_`, and `cc_` rows in the live index whose transactions and
+/// channel-close events are already committed at finalization depth in the node.
+pub(crate) async fn finalize_committed_onchain_activity(
+    node: &Arc<Node>,
+    activity: &ActivityStore,
+) -> Result<StartupOnchainFinalization, ActivityHookError> {
+    let channels = node.list_channels();
+    let balances = node.list_balances();
+    finalize_committed_onchain_activity_with(
+        activity,
+        &channels,
+        &balances,
+        |channel_id| node.is_channel_close_committed(channel_id),
+        |txids| node.onchain_payment().committed_tx_statuses(txids),
+    )
+    .await
+    .map_err(ActivityHookError::Store)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "collects unfinalized deposits, anchor bumps, and channel closes for one atomic committed-status query"
+)]
+async fn finalize_committed_onchain_activity_with(
+    activity: &ActivityStore,
+    channels: &[ChannelDetails],
+    balances: &BalanceDetails,
+    close_committed: impl Fn(ChannelId) -> bool,
+    committed_statuses: impl FnOnce(&[Txid]) -> Option<(u32, Vec<(Txid, Option<OnchainTxStatus>)>)>,
+) -> Result<StartupOnchainFinalization, ActivityStoreError> {
+    let mut unfinalized_deposits = Vec::new();
+    let mut unfinalized_anchors = Vec::new();
+    let mut unfinalized_closes = Vec::new();
+    for entry in activity.live_entries().await {
+        if entry.finalized {
+            continue;
+        }
+        match entry.kind {
+            ActivityKind::AnchorBump {
+                confirmations,
+                status: OnchainActivityStatus::Confirmed | OnchainActivityStatus::Conflicted,
+                txid,
+                ..
+            } if confirmations >= FINALIZATION_DEPTH => {
+                unfinalized_anchors.push(txid);
+            }
+            ActivityKind::ChannelClose {
+                channel_id,
+                status: CloseActivityStatus::Settled,
+                ..
+            } => {
+                unfinalized_closes.push(channel_id);
+            }
+            ActivityKind::OnchainDeposit {
+                confirmations,
+                payment_id,
+                status: OnchainActivityStatus::Confirmed | OnchainActivityStatus::Conflicted,
+                txid,
+                ..
+            } if confirmations >= FINALIZATION_DEPTH => {
+                unfinalized_deposits.push((payment_id, txid));
+            }
+            _ => {}
+        }
+    }
+    if unfinalized_deposits.is_empty()
+        && unfinalized_anchors.is_empty()
+        && unfinalized_closes.is_empty()
+    {
+        return Ok(StartupOnchainFinalization::Completed);
+    }
+    let committed_closes: Vec<ChannelId> = unfinalized_closes
+        .iter()
+        .copied()
+        .filter(|&channel_id| close_committed(channel_id))
+        .collect();
+    let has_uncommitted_close = committed_closes.len() < unfinalized_closes.len();
+    if unfinalized_deposits.is_empty()
+        && unfinalized_anchors.is_empty()
+        && committed_closes.is_empty()
+    {
+        return Ok(StartupOnchainFinalization::Deferred);
+    }
+
+    let mut txid_set: BTreeSet<Txid> = unfinalized_deposits
+        .iter()
+        .map(|(_, txid)| *txid)
+        .chain(unfinalized_anchors.iter().copied())
+        .collect();
+    if !committed_closes.is_empty() {
+        for txid in activity.close_txids_for(&committed_closes).await? {
+            txid_set.insert(txid);
+        }
+        for sweep in &balances.pending_balances_from_channel_closures {
+            if let Some(channel_id) = sweep_channel_id(sweep)
+                && committed_closes.contains(&channel_id)
+                && let Some((txid, _)) = sweep_txid_and_amount(sweep)
+            {
+                txid_set.insert(txid);
+            }
+        }
+    }
+    let txids: Vec<Txid> = txid_set.into_iter().collect();
+    let Some((best_height, statuses)) = committed_statuses(&txids) else {
+        return Ok(StartupOnchainFinalization::Deferred);
+    };
+    let status_map: BTreeMap<Txid, Option<OnchainTxStatus>> = statuses.into_iter().collect();
+    for (payment_id, txid) in unfinalized_deposits {
+        if onchain_status_and_depth(status_map.get(&txid).and_then(Option::as_ref), best_height).2 {
+            finalize_onchain_deposit(activity, payment_id).await?;
+        }
+    }
+    for txid in unfinalized_anchors {
+        if onchain_status_and_depth(status_map.get(&txid).and_then(Option::as_ref), best_height).2 {
+            finalize_anchor_bump(activity, txid).await?;
+        }
+    }
+    for channel_id in committed_closes {
+        finalize_channel_close_using_statuses(
+            activity,
+            channel_id,
+            channels,
+            balances,
+            best_height,
+            &status_map,
+        )
+        .await?;
+    }
+    Ok(if has_uncommitted_close {
+        StartupOnchainFinalization::Deferred
+    } else {
+        StartupOnchainFinalization::Completed
+    })
+}
+
+/// Flips an unfinalized `lr_<claim_id>` row to `finalized: true` after the engine commits the claim.
+pub(crate) async fn finalize_ln_receive(
+    activity: &ActivityStore,
+    claim_id: PaymentId,
+) -> Result<(), ActivityStoreError> {
+    let id = ActivityId::LnReceive(claim_id);
+    let _ = activity
+        .modify_entry(id, |existing| {
+            let mut entry = existing?;
+            if entry.finalized {
+                return None;
+            }
+            entry.finalized = true;
+            Some(entry)
+        })
+        .await?;
+    Ok(())
+}
+
+/// Finalizes any unfinalized `lr_` rows in the live index whose claim is already committed in LDK.
+pub(crate) async fn finalize_committed_ln_receives(
+    node: &Arc<Node>,
+    activity: &ActivityStore,
+) -> Result<(), ActivityHookError> {
+    let unfinalized: Vec<(PaymentHash, PaymentId)> = activity
+        .live_entries()
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry.kind {
+            ActivityKind::LnReceive {
+                payment_hash,
+                payment_id,
+                ..
+            } if !entry.finalized => Some((payment_hash, payment_id)),
+            _ => None,
+        })
+        .collect();
+    if unfinalized.is_empty() {
+        return Ok(());
+    }
+    for (payment_hash, claim_id) in unfinalized {
+        if node
+            .is_claim_committed_async(payment_hash, claim_id)
+            .await
+            .map_err(ActivityHookError::Node)?
+        {
+            finalize_ln_receive(activity, claim_id).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1012,6 +1389,53 @@ pub(crate) async fn record_splice_in_failed(
     Ok(())
 }
 
+/// Backfills `added` and authoritative wallet `fee` on a splice-in row whose outcome arrived
+/// before `splice_in_with_inputs` returned, preserving status, confirmations, txid, and finality.
+pub(crate) async fn backfill_splice_in_contribution(
+    activity: &ActivityStore,
+    user_splice_id: LdkUserSpliceId,
+    contribution: RecordedContribution,
+    create_failed_if_missing: bool,
+    now_secs: u64,
+) -> Result<(), ActivityStoreError> {
+    let uid = UserSpliceId(user_splice_id.0);
+    let id = ActivityId::SpliceIn(uid);
+    let _ = activity
+        .modify_entry(id, |existing| match existing {
+            None if create_failed_if_missing => Some(ActivityEntry {
+                created_at_secs: now_secs,
+                finalized: true,
+                kind: ActivityKind::SpliceIn {
+                    added: Msat::from(contribution.added),
+                    confirmations: 0,
+                    fee: Msat::from(contribution.fee),
+                    status: SpliceInActivityStatus::Failed,
+                    txid: None,
+                    user_splice_id: uid,
+                },
+            }),
+            None => None,
+            Some(mut entry) => {
+                let ActivityKind::SpliceIn {
+                    ref mut added,
+                    ref mut fee,
+                    ..
+                } = entry.kind
+                else {
+                    return None;
+                };
+                if *added != Msat(0) {
+                    return None;
+                }
+                *added = Msat::from(contribution.added);
+                *fee = Msat::from(contribution.fee);
+                Some(entry)
+            }
+        })
+        .await?;
+    Ok(())
+}
+
 pub(crate) const fn splice_discard_status(reason: SpliceDiscardReason) -> SpliceInActivityStatus {
     match reason {
         SpliceDiscardReason::Abandoned | SpliceDiscardReason::Superseded => {
@@ -1098,6 +1522,11 @@ fn build_anchor_bump_entry(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "applies channel close event fields alongside source and finalization policy"
+)]
 async fn apply_channel_close_event(
     activity: &ActivityStore,
     source: &impl ActivitySource,
@@ -1105,8 +1534,10 @@ async fn apply_channel_close_event(
     reason: Option<&ClosureReason>,
     last_local_balance_msat: Option<u64>,
     channel_funding_txo: Option<OutPoint>,
+    finalization: Phase1Finalization,
     now_secs: u64,
-) -> Result<ClosingType, ActivityStoreError> {
+) -> Result<(ClosingType, bool), ActivityStoreError> {
+    let defer = finalization == Phase1Finalization::DeferToPhase2;
     let best_height = source.best_block_height();
     let channels = source.list_channels();
     let balances = source.list_balances();
@@ -1123,6 +1554,7 @@ async fn apply_channel_close_event(
     let unlock_height = channel_close_unlock_height(&balances, channel_id);
     let has_pending = channel_has_pending_balance(&balances, channel_id);
     let mut resolved = None;
+    let mut defer_finalize = false;
     let outcome = activity
         .update_channel_close(channel_id, |existing, mut close_txs, _| {
             let zero_balance_skip = existing.is_none()
@@ -1134,7 +1566,8 @@ async fn apply_channel_close_event(
             if zero_balance_skip {
                 return None;
             }
-            if !existing.as_ref().is_some_and(|entry| entry.finalized) {
+            let was_finalized = existing.as_ref().is_some_and(|entry| entry.finalized);
+            if !was_finalized {
                 retain_confirmed_close_txs(&mut close_txs, |txid| source.tx_status_fetch(txid));
             }
             update_close_settled_height(&mut close_txs, settled, best_height);
@@ -1158,10 +1591,16 @@ async fn apply_channel_close_event(
             } else {
                 CloseActivityStatus::Closing
             };
-            let finalized =
+            let ready_to_finalize =
                 channel_close_finalized(settled, closing_type, &close_txs, best_height, |txid| {
                     source.tx_status(txid)
                 });
+            let finalized = if defer {
+                was_finalized
+            } else {
+                was_finalized || ready_to_finalize
+            };
+            defer_finalize = defer && !was_finalized && ready_to_finalize;
             Some((
                 ActivityEntry {
                     created_at_secs,
@@ -1181,7 +1620,7 @@ async fn apply_channel_close_event(
         })
         .await?;
     if let Some(closing_type) = resolved {
-        return Ok(closing_type);
+        return Ok((closing_type, defer_finalize));
     }
     if let ModifyOutcome::PassedOverCorrupt { .. } = outcome {
         // Corrupt close_txs_ metadata skips updating cc_, so any readable row remains authoritative.
@@ -1194,13 +1633,17 @@ async fn apply_channel_close_event(
             Ok(Some(ActivityEntry {
                 kind: ActivityKind::ChannelClose { closing_type, .. },
                 ..
-            })) => return Ok(closing_type),
+            })) => return Ok((closing_type, false)),
             Ok(_) => {}
         }
     }
-    Ok(merge_closing_type(None, incoming_type, revoked))
+    Ok((merge_closing_type(None, incoming_type, revoked), false))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attaches a confirmed close/sweep transaction alongside source and finalization policy"
+)]
 async fn attach_confirmed_tx_to_close(
     activity: &ActivityStore,
     source: &impl ActivitySource,
@@ -1208,8 +1651,10 @@ async fn attach_confirmed_tx_to_close(
     txid: Txid,
     attachment: Option<AttachedCloseTx>,
     is_close_tx: bool,
+    finalization: Phase1Finalization,
     now_secs: u64,
-) -> Result<(), ActivityStoreError> {
+) -> Result<bool, ActivityStoreError> {
+    let defer = finalization == Phase1Finalization::DeferToPhase2;
     let best_height = source.best_block_height();
     let channels = source.list_channels();
     let balances = source.list_balances();
@@ -1217,6 +1662,7 @@ async fn attach_confirmed_tx_to_close(
     let settled =
         channel_close_is_settled(channel_id, &channels, &balances, |id| source.tx_status(id));
     let unlock_height = channel_close_unlock_height(&balances, channel_id);
+    let mut defer_finalize = false;
     let _ = activity
         .update_channel_close(channel_id, |existing, mut close_txs, checkpoint_count| {
             // Skip late sweeps for closes already folded so reconciliation absorbs them once.
@@ -1268,10 +1714,16 @@ async fn attach_confirmed_tx_to_close(
             } else {
                 CloseActivityStatus::Closing
             };
-            let finalized =
+            let ready_to_finalize =
                 channel_close_finalized(settled, closing_type, &close_txs, best_height, |id| {
                     source.tx_status(id)
                 });
+            let finalized = if defer {
+                was_finalized
+            } else {
+                was_finalized || ready_to_finalize
+            };
+            defer_finalize = defer && !was_finalized && ready_to_finalize;
             Some((
                 ActivityEntry {
                     created_at_secs,
@@ -1290,7 +1742,7 @@ async fn attach_confirmed_tx_to_close(
             ))
         })
         .await?;
-    Ok(())
+    Ok(defer_finalize)
 }
 
 async fn refresh_live_channel_close(
@@ -1300,12 +1752,15 @@ async fn refresh_live_channel_close(
     channels: &[ChannelDetails],
     balances: &BalanceDetails,
     best_height: u32,
-) -> Result<(), ActivityStoreError> {
+    finalization: Phase1Finalization,
+) -> Result<bool, ActivityStoreError> {
+    let defer = finalization == Phase1Finalization::DeferToPhase2;
     let revoked = has_revoked_balance(balances, channel_id);
     let settled = channel_close_is_settled(channel_id, channels, balances, |txid| {
         source.tx_status(txid)
     });
     let unlock_height = channel_close_unlock_height(balances, channel_id);
+    let mut defer_finalize = false;
     let _ = activity
         .update_channel_close(channel_id, |existing, mut close_txs, _| {
             let entry = existing?;
@@ -1329,10 +1784,12 @@ async fn refresh_live_channel_close(
             } else {
                 CloseActivityStatus::Closing
             };
-            let finalized =
+            let ready_to_finalize =
                 channel_close_finalized(settled, closing_type, &close_txs, best_height, |txid| {
                     source.tx_status(txid)
                 });
+            let finalized = if defer { false } else { ready_to_finalize };
+            defer_finalize = defer && ready_to_finalize;
             let updated = ActivityEntry {
                 created_at_secs: entry.created_at_secs,
                 finalized,
@@ -1349,27 +1806,33 @@ async fn refresh_live_channel_close(
             Some((updated, close_txs))
         })
         .await?;
-    Ok(())
+    Ok(defer_finalize)
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "handles each OnchainSyncedTx variant and refreshes live entries in one pass"
 )]
 async fn apply_onchain_wallet_synced(
+    kv: &KvStore,
     activity: &ActivityStore,
     source: &impl ActivitySource,
     txs: &[OnchainSyncedTx],
     live: &[ActivityEntry],
     active_splice_ins: &HashSet<UserSpliceId>,
+    finalization: Phase1Finalization,
     now_secs: u64,
-) -> Result<(), ActivityHookError> {
+) -> Result<Vec<ActivityId>, ActivityHookError> {
+    let defer = finalization == Phase1Finalization::DeferToPhase2;
     let best_height = source.best_block_height();
     let unspent = source.list_unspent();
     let balances = source.list_balances();
     let channels = source.list_channels();
     let mut seen_deposit_pids = HashSet::new();
     let mut touched_deposits = HashSet::new();
+    let mut deferred_ids = HashSet::new();
+    let mut deferred_entries = Vec::new();
     let mut touched_anchors = BTreeSet::new();
     let mut touched_closes = BTreeSet::new();
 
@@ -1398,16 +1861,27 @@ async fn apply_onchain_wallet_synced(
                     DepositBuildOutcome::Skip => {}
                     DepositBuildOutcome::Entry(entry) => {
                         let id = entry.id();
+                        let should_finalize = entry.finalized;
                         let _ = activity
                             .modify_entry(id, |existing| {
-                                let created_at_secs =
-                                    existing.map_or(now_secs, |prev| prev.created_at_secs);
+                                let created_at_secs = existing
+                                    .as_ref()
+                                    .map_or(now_secs, |prev| prev.created_at_secs);
+                                let finalized = if defer {
+                                    existing.is_some_and(|prev| prev.finalized)
+                                } else {
+                                    entry.finalized
+                                };
                                 Some(ActivityEntry {
                                     created_at_secs,
+                                    finalized,
                                     ..entry
                                 })
                             })
                             .await?;
+                        if defer && should_finalize && deferred_ids.insert(id) {
+                            deferred_entries.push(id);
+                        }
                         touched_deposits.insert(payment_id);
                     }
                 }
@@ -1422,16 +1896,27 @@ async fn apply_onchain_wallet_synced(
                     None,
                     now_secs,
                 );
+                let should_finalize = built.finalized;
                 let _ = activity
                     .modify_entry(id, |existing| {
-                        let created_at_secs =
-                            existing.map_or(now_secs, |prev| prev.created_at_secs);
+                        let created_at_secs = existing
+                            .as_ref()
+                            .map_or(now_secs, |prev| prev.created_at_secs);
+                        let finalized = if defer {
+                            existing.is_some_and(|prev| prev.finalized)
+                        } else {
+                            built.finalized
+                        };
                         Some(ActivityEntry {
                             created_at_secs,
+                            finalized,
                             ..built
                         })
                     })
                     .await?;
+                if defer && should_finalize && deferred_ids.insert(id) {
+                    deferred_entries.push(id);
+                }
                 touched_anchors.insert(synced.txid);
             }
             (Some(TransactionType::CooperativeClose { channel_id, .. }), _) => {
@@ -1449,16 +1934,23 @@ async fn apply_onchain_wallet_synced(
                             fee: Some(Msat(0)),
                             is_coop_close: true,
                         });
-                attach_confirmed_tx_to_close(
+                if attach_confirmed_tx_to_close(
                     activity,
                     source,
                     *channel_id,
                     synced.txid,
                     attachment,
                     true,
+                    finalization,
                     now_secs,
                 )
-                .await?;
+                .await?
+                {
+                    let id = ActivityId::ChannelClose(*channel_id);
+                    if deferred_ids.insert(id) {
+                        deferred_entries.push(id);
+                    }
+                }
                 touched_closes.insert(*channel_id);
             }
             (Some(TransactionType::UnilateralClose { channel_id, .. }), _) => {
@@ -1468,16 +1960,23 @@ async fn apply_onchain_wallet_synced(
                 ) {
                     continue;
                 }
-                attach_confirmed_tx_to_close(
+                if attach_confirmed_tx_to_close(
                     activity,
                     source,
                     *channel_id,
                     synced.txid,
                     None,
                     true,
+                    finalization,
                     now_secs,
                 )
-                .await?;
+                .await?
+                {
+                    let id = ActivityId::ChannelClose(*channel_id);
+                    if deferred_ids.insert(id) {
+                        deferred_entries.push(id);
+                    }
+                }
                 touched_closes.insert(*channel_id);
             }
             (Some(TransactionType::Claim { channel_id, .. }), _) => {
@@ -1490,7 +1989,7 @@ async fn apply_onchain_wallet_synced(
                 let Some(delta) = source.tx_wallet_delta(&synced.txid) else {
                     continue;
                 };
-                attach_confirmed_tx_to_close(
+                if attach_confirmed_tx_to_close(
                     activity,
                     source,
                     *channel_id,
@@ -1501,9 +2000,16 @@ async fn apply_onchain_wallet_synced(
                         is_coop_close: false,
                     }),
                     false,
+                    finalization,
                     now_secs,
                 )
-                .await?;
+                .await?
+                {
+                    let id = ActivityId::ChannelClose(*channel_id);
+                    if deferred_ids.insert(id) {
+                        deferred_entries.push(id);
+                    }
+                }
                 touched_closes.insert(*channel_id);
             }
             (
@@ -1523,7 +2029,7 @@ async fn apply_onchain_wallet_synced(
                 };
                 if let [only] = sweep_chs.as_slice() {
                     let channel_id = only.channel_id;
-                    attach_confirmed_tx_to_close(
+                    if attach_confirmed_tx_to_close(
                         activity,
                         source,
                         channel_id,
@@ -1534,9 +2040,16 @@ async fn apply_onchain_wallet_synced(
                             is_coop_close: false,
                         }),
                         false,
+                        finalization,
                         now_secs,
                     )
-                    .await?;
+                    .await?
+                    {
+                        let id = ActivityId::ChannelClose(channel_id);
+                        if deferred_ids.insert(id) {
+                            deferred_entries.push(id);
+                        }
+                    }
                     touched_closes.insert(channel_id);
                 } else if sweep_chs.len() > 1 {
                     let channel_ids: Vec<ChannelId> =
@@ -1563,7 +2076,7 @@ async fn apply_onchain_wallet_synced(
                     };
                     let allocations = split_batch_sweep_fee(&inputs, total_fee);
                     for alloc in allocations {
-                        attach_confirmed_tx_to_close(
+                        if attach_confirmed_tx_to_close(
                             activity,
                             source,
                             alloc.channel_id,
@@ -1574,9 +2087,16 @@ async fn apply_onchain_wallet_synced(
                                 is_coop_close: false,
                             }),
                             false,
+                            finalization,
                             now_secs,
                         )
-                        .await?;
+                        .await?
+                        {
+                            let id = ActivityId::ChannelClose(alloc.channel_id);
+                            if deferred_ids.insert(id) {
+                                deferred_entries.push(id);
+                            }
+                        }
                         touched_closes.insert(alloc.channel_id);
                     }
                 }
@@ -1608,10 +2128,32 @@ async fn apply_onchain_wallet_synced(
                     DepositBuildOutcome::Corrupt => {
                         activity.mark_corrupt().await;
                     }
-                    DepositBuildOutcome::Entry(updated) if updated != *entry => {
-                        let _ = activity.upsert_entry(updated).await?;
+                    DepositBuildOutcome::Entry(mut updated) => {
+                        let should_finalize = updated.finalized;
+                        if defer {
+                            updated.finalized = entry.finalized;
+                        }
+                        let mut matched_unfinalized = false;
+                        if updated != *entry || (defer && should_finalize && !entry.finalized) {
+                            let _ = activity
+                                .modify_entry(entry.id(), |current| {
+                                    if current.as_ref() != Some(entry) {
+                                        return None;
+                                    }
+                                    matched_unfinalized = !entry.finalized;
+                                    (updated != *entry).then_some(updated)
+                                })
+                                .await?;
+                        }
+                        if defer
+                            && should_finalize
+                            && matched_unfinalized
+                            && deferred_ids.insert(entry.id())
+                        {
+                            deferred_entries.push(entry.id());
+                        }
                     }
-                    DepositBuildOutcome::Entry(_) | DepositBuildOutcome::Skip => {}
+                    DepositBuildOutcome::Skip => {}
                 }
             }
             ActivityKind::AnchorBump {
@@ -1620,7 +2162,7 @@ async fn apply_onchain_wallet_synced(
                 if touched_anchors.contains(&txid) {
                     continue;
                 }
-                let updated = build_anchor_bump_entry(
+                let mut updated = build_anchor_bump_entry(
                     txid,
                     channel_id,
                     source,
@@ -1628,8 +2170,28 @@ async fn apply_onchain_wallet_synced(
                     Some(entry.created_at_secs),
                     now_secs,
                 );
-                if updated != *entry {
-                    let _ = activity.upsert_entry(updated).await?;
+                let should_finalize = updated.finalized;
+                if defer {
+                    updated.finalized = entry.finalized;
+                }
+                let mut matched_unfinalized = false;
+                if updated != *entry || (defer && should_finalize && !entry.finalized) {
+                    let _ = activity
+                        .modify_entry(entry.id(), |current| {
+                            if current.as_ref() != Some(entry) {
+                                return None;
+                            }
+                            matched_unfinalized = !entry.finalized;
+                            (updated != *entry).then_some(updated)
+                        })
+                        .await?;
+                }
+                if defer
+                    && should_finalize
+                    && matched_unfinalized
+                    && deferred_ids.insert(entry.id())
+                {
+                    deferred_entries.push(entry.id());
                 }
             }
             // Its splice-in's reconciliation writes the row, across every candidate.
@@ -1676,22 +2238,44 @@ async fn apply_onchain_wallet_synced(
                     },
                 };
                 if updated != *entry {
-                    let _ = activity.upsert_entry(updated).await?;
+                    let _splice_in_guard = kv.splice_in_lock.lock().await;
+                    let has_active_record =
+                        match kv.read_splice_in(LdkUserSpliceId(user_splice_id.0)).await {
+                            Ok(Some(_)) | Err(KvError::CorruptRecord { .. }) => true,
+                            Ok(None) => false,
+                            Err(err) => {
+                                return Err(ActivityHookError::Store(ActivityStoreError::Kv(err)));
+                            }
+                        };
+                    if !has_active_record {
+                        let _ = activity
+                            .modify_entry(entry.id(), |current| {
+                                (current.as_ref() == Some(entry)).then_some(updated)
+                            })
+                            .await?;
+                    }
                 }
             }
             ActivityKind::ChannelClose { channel_id, .. } => {
                 if touched_closes.contains(&channel_id) {
                     continue;
                 }
-                refresh_live_channel_close(
+                if refresh_live_channel_close(
                     activity,
                     source,
                     channel_id,
                     &channels,
                     &balances,
                     best_height,
+                    finalization,
                 )
-                .await?;
+                .await?
+                {
+                    let id = ActivityId::ChannelClose(channel_id);
+                    if deferred_ids.insert(id) {
+                        deferred_entries.push(id);
+                    }
+                }
             }
             ActivityKind::LnReceive { .. }
             | ActivityKind::LnSend { .. }
@@ -1701,10 +2285,23 @@ async fn apply_onchain_wallet_synced(
         }
     }
 
-    Ok(())
+    Ok(deferred_entries)
 }
 
-/// Applies activity persistence hooks for one node event strictly before `event_handled()`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase1Finalization {
+    DeferToPhase2,
+    Immediate,
+}
+
+/// Phase 1 activity persistence outputs needed by Phase 2 once the engine commits.
+#[derive(Debug, Default)]
+pub(crate) struct ActivityEventOutcome {
+    pub(crate) closing_type: Option<ClosingType>,
+    pub(crate) finalize_onchain_entries: Vec<ActivityId>,
+}
+
+/// Applies activity persistence hooks for one node event strictly before engine commit.
 /// Returns the merged [`ClosingType`] for `Event::ChannelClosed` so emitted events match `cc_`.
 pub(crate) async fn handle_node_event_with(
     kv: &KvStore,
@@ -1719,7 +2316,18 @@ pub(crate) async fn handle_node_event_with(
         Vec::new()
     };
     let active = active_splice_ins(kv, event).await?;
-    handle_node_event_with_live(activity, source, event, &live, &active, now_secs).await
+    handle_node_event_with_live(
+        kv,
+        activity,
+        source,
+        event,
+        &live,
+        &active,
+        Phase1Finalization::Immediate,
+        now_secs,
+    )
+    .await
+    .map(|outcome| outcome.closing_type)
 }
 
 /// The splice-ins whose `tender / splice_ins` record owns their `si_` row (spec 03), for the one
@@ -1742,14 +2350,21 @@ async fn active_splice_ins(
         .collect())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "shares live snapshot, active splice-ins, and finalization policy across replay and live paths"
+)]
 async fn handle_node_event_with_live(
+    kv: &KvStore,
     activity: &ActivityStore,
     source: &impl ActivitySource,
     event: &Event,
     live: &[ActivityEntry],
     active_splice_ins: &HashSet<UserSpliceId>,
+    finalization: Phase1Finalization,
     now_secs: u64,
-) -> Result<Option<ClosingType>, ActivityHookError> {
+) -> Result<ActivityEventOutcome, ActivityHookError> {
     match event {
         Event::ChannelClosed {
             channel_id,
@@ -1758,21 +2373,43 @@ async fn handle_node_event_with_live(
             channel_funding_txo,
             ..
         } => {
-            let closing_type = apply_channel_close_event(
+            let (closing_type, defer_finalize) = apply_channel_close_event(
                 activity,
                 source,
                 *channel_id,
                 reason.as_ref(),
                 *last_local_balance_msat,
                 *channel_funding_txo,
+                finalization,
                 now_secs,
             )
             .await?;
-            return Ok(Some(closing_type));
+            let finalize_onchain_entries = if defer_finalize {
+                vec![ActivityId::ChannelClose(*channel_id)]
+            } else {
+                Vec::new()
+            };
+            return Ok(ActivityEventOutcome {
+                closing_type: Some(closing_type),
+                finalize_onchain_entries,
+            });
         }
         Event::OnchainWalletSynced { txs, .. } => {
-            apply_onchain_wallet_synced(activity, source, txs, live, active_splice_ins, now_secs)
-                .await?;
+            let finalize_onchain_entries = apply_onchain_wallet_synced(
+                kv,
+                activity,
+                source,
+                txs,
+                live,
+                active_splice_ins,
+                finalization,
+                now_secs,
+            )
+            .await?;
+            return Ok(ActivityEventOutcome {
+                closing_type: None,
+                finalize_onchain_entries,
+            });
         }
         Event::PaymentFailed {
             payment_id,
@@ -1794,24 +2431,36 @@ async fn handle_node_event_with_live(
             payment_hash,
             amount_msat,
             claim_id,
+            counterparty_skimmed_fee_msat,
             ..
         } => {
-            let fee = match read_payment_record_lenient(source, payment_id)
-                .map_err(ActivityHookError::Node)?
-            {
-                PaymentRecordLookup::Found(record) => skimmed_fee_msat(&record),
-                PaymentRecordLookup::Corrupt => {
-                    activity.mark_corrupt().await;
-                    Msat(0)
-                }
-                PaymentRecordLookup::Missing => Msat(0),
+            let fee = match counterparty_skimmed_fee_msat {
+                Some(fee) => Msat(*fee),
+                None => match read_payment_record_lenient(source, payment_id)
+                    .map_err(ActivityHookError::Node)?
+                {
+                    PaymentRecordLookup::Found(record) => skimmed_fee_msat(&record),
+                    PaymentRecordLookup::Corrupt => {
+                        activity.mark_corrupt().await;
+                        Msat(0)
+                    }
+                    PaymentRecordLookup::Missing => Msat(0),
+                },
+            };
+            let entry_claim_id = claim_id.unwrap_or(*payment_id);
+            let finalized = match finalization {
+                Phase1Finalization::DeferToPhase2 => false,
+                Phase1Finalization::Immediate => source
+                    .is_claim_committed(*payment_hash, entry_claim_id)
+                    .map_err(ActivityHookError::Node)?,
             };
             record_ln_receive(
                 activity,
-                claim_id.unwrap_or(*payment_id),
+                entry_claim_id,
                 *payment_hash,
                 *amount_msat,
                 fee,
+                finalized,
                 now_secs,
             )
             .await?;
@@ -1840,7 +2489,7 @@ async fn handle_node_event_with_live(
         }
         _ => {}
     }
-    Ok(None)
+    Ok(ActivityEventOutcome::default())
 }
 
 async fn handle_payment_failed(
@@ -1877,6 +2526,7 @@ async fn handle_payment_failed(
 /// Applies an event that ends a Lightning send, reading its payment record and writing its `ls_`
 /// entry under [`ActivityStore::lock_ln_send`].
 async fn handle_ln_send_event_locked<S, F>(
+    kv: &KvStore,
     activity: &ActivityStore,
     event: &Event,
     now_secs: u64,
@@ -1888,8 +2538,17 @@ where
 {
     let _guard = activity.lock_ln_send().await;
     let source = read_record().await?;
-    let _ = handle_node_event_with_live(activity, &source, event, &[], &HashSet::new(), now_secs)
-        .await?;
+    let _ = handle_node_event_with_live(
+        kv,
+        activity,
+        &source,
+        event,
+        &[],
+        &HashSet::new(),
+        Phase1Finalization::DeferToPhase2,
+        now_secs,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1926,6 +2585,14 @@ impl ActivitySource for SnapshotSource {
             | NodeEventSnapshot::OnchainWalletSynced { best_height, .. } => *best_height,
             _ => 0,
         }
+    }
+
+    fn is_claim_committed(
+        &self,
+        _payment_hash: PaymentHash,
+        _claim_id: PaymentId,
+    ) -> Result<bool, NodeError> {
+        Ok(false)
     }
 
     fn list_balances(&self) -> BalanceDetails {
@@ -2009,9 +2676,9 @@ fn empty_balances() -> BalanceDetails {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "collects one consistent blocking snapshot across all event variants"
+    reason = "collects one consistent snapshot asynchronously without spawn_blocking"
 )]
-fn snapshot_for_event(
+async fn snapshot_for_event_async(
     node: &Node,
     event: &Event,
     live: &[ActivityEntry],
@@ -2066,19 +2733,14 @@ fn snapshot_for_event(
                     .entry(txid)
                     .or_insert_with(|| onchain.tx_wallet_delta(&txid));
             };
+            let mut deposit_pids = Vec::new();
             for synced in txs {
                 fetch_tx(synced.txid);
                 if synced.tx_type.is_none()
                     && synced.direction == PaymentDirection::Inbound
                     && let Some(pid) = synced.payment_id
                 {
-                    let res = node.payment_record(&pid);
-                    if let Ok(Some(ref rec)) = res
-                        && let PaymentKind::Onchain { txid, .. } = rec.details.kind
-                    {
-                        fetch_tx(txid);
-                    }
-                    payment_records.insert(pid, res);
+                    deposit_pids.push(pid);
                 }
             }
             for sweep in &balances.pending_balances_from_channel_closures {
@@ -2096,18 +2758,22 @@ fn snapshot_for_event(
                         payment_id, txid, ..
                     } => {
                         fetch_tx(txid);
-                        let res = node.payment_record(&payment_id);
-                        if let Ok(Some(ref rec)) = res
-                            && let PaymentKind::Onchain {
-                                txid: auth_txid, ..
-                            } = rec.details.kind
-                        {
-                            fetch_tx(auth_txid);
-                        }
-                        payment_records.insert(payment_id, res);
+                        deposit_pids.push(payment_id);
                     }
                     _ => {}
                 }
+            }
+            for pid in deposit_pids {
+                if payment_records.contains_key(&pid) {
+                    continue;
+                }
+                let res = node.payment_record_async(&pid).await;
+                if let Ok(Some(ref rec)) = res
+                    && let PaymentKind::Onchain { txid, .. } = rec.details.kind
+                {
+                    fetch_tx(txid);
+                }
+                payment_records.insert(pid, res);
             }
             NodeEventSnapshot::OnchainWalletSynced {
                 balances,
@@ -2119,57 +2785,86 @@ fn snapshot_for_event(
                 unspent,
             }
         }
-        Event::PaymentFailed {
-            payment_id,
-            payment_hash: Some(_),
-            ..
-        }
-        | Event::PaymentReceived { payment_id, .. }
-        | Event::PaymentSuccessful { payment_id, .. } => NodeEventSnapshot::PaymentRecord {
-            payment_id: *payment_id,
-            record: node.payment_record(payment_id),
-        },
         _ => NodeEventSnapshot::None,
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "fast-paths payment events asynchronously without blocking and dispatches snapshots"
+)]
 pub(crate) async fn handle_node_event(
     node: &Arc<Node>,
     kv: &KvStore,
     activity: &ActivityStore,
     event: &Event,
     now_secs: u64,
-) -> Result<Option<ClosingType>, ActivityHookError> {
-    let needs_node = matches!(
-        event,
-        Event::ChannelClosed { .. }
-            | Event::OnchainWalletSynced { .. }
-            | Event::PaymentFailed {
-                payment_hash: Some(_),
-                ..
-            }
-            | Event::PaymentReceived { .. }
-            | Event::PaymentSuccessful { .. }
-    );
-    if !needs_node {
-        return Ok(None);
+) -> Result<ActivityEventOutcome, ActivityHookError> {
+    // Live PaymentReceived events carry counterparty_skimmed_fee_msat directly so Phase 1 makes
+    // zero Node calls and leaves finalized=false until Phase 2 runs post-commit.
+    if let Event::PaymentReceived {
+        payment_id,
+        payment_hash,
+        amount_msat,
+        claim_id,
+        counterparty_skimmed_fee_msat: Some(fee),
+        ..
+    } = event
+    {
+        record_ln_receive(
+            activity,
+            claim_id.unwrap_or(*payment_id),
+            *payment_hash,
+            *amount_msat,
+            Msat(*fee),
+            false,
+            now_secs,
+        )
+        .await?;
+        return Ok(ActivityEventOutcome::default());
     }
-    if matches!(
-        event,
-        Event::PaymentFailed { .. } | Event::PaymentSuccessful { .. }
-    ) {
-        let node = Arc::clone(node);
-        let event_clone = event.clone();
-        handle_ln_send_event_locked(activity, event, now_secs, || async move {
-            Handle::current()
-                .spawn_blocking(move || {
-                    SnapshotSource(snapshot_for_event(&node, &event_clone, &[], &[]))
-                })
-                .await
-                .map_err(ActivityHookError::Shutdown)
+    if let Event::PaymentReceived { payment_id, .. } = event {
+        let record = node.payment_record_async(payment_id).await;
+        let source = SnapshotSource(NodeEventSnapshot::PaymentRecord {
+            payment_id: *payment_id,
+            record,
+        });
+        return handle_node_event_with_live(
+            kv,
+            activity,
+            &source,
+            event,
+            &[],
+            &HashSet::new(),
+            Phase1Finalization::DeferToPhase2,
+            now_secs,
+        )
+        .await;
+    }
+    if let Event::PaymentFailed {
+        payment_id,
+        payment_hash: Some(_),
+        ..
+    }
+    | Event::PaymentSuccessful { payment_id, .. } = event
+    {
+        let payment_id = *payment_id;
+        handle_ln_send_event_locked(kv, activity, event, now_secs, || async move {
+            let record = node.payment_record_async(&payment_id).await;
+            Ok(SnapshotSource(NodeEventSnapshot::PaymentRecord {
+                payment_id,
+                record,
+            }))
         })
         .await?;
-        return Ok(None);
+        return Ok(ActivityEventOutcome::default());
+    }
+    let needs_node = matches!(
+        event,
+        Event::ChannelClosed { .. } | Event::OnchainWalletSynced { .. }
+    );
+    if !needs_node {
+        return Ok(ActivityEventOutcome::default());
     }
     let live = if matches!(event, Event::OnchainWalletSynced { .. }) {
         activity.live_entries().await
@@ -2212,22 +2907,16 @@ pub(crate) async fn handle_node_event(
     } else {
         activity.close_txids_for(&close_channels).await?
     };
-    let node = Arc::clone(node);
-    let event_clone = event.clone();
-    let live_for_snapshot = live.clone();
-    let snapshot = Handle::current()
-        .spawn_blocking(move || {
-            snapshot_for_event(&node, &event_clone, &live_for_snapshot, &extra_close_txids)
-        })
-        .await
-        .map_err(ActivityHookError::Shutdown)?;
+    let snapshot = snapshot_for_event_async(node, event, &live, &extra_close_txids).await;
     let active = active_splice_ins(kv, event).await?;
     handle_node_event_with_live(
+        kv,
         activity,
         &SnapshotSource(snapshot),
         event,
         &live,
         &active,
+        Phase1Finalization::DeferToPhase2,
         now_secs,
     )
     .await
@@ -2268,6 +2957,14 @@ struct OnchainSeedSnapshot {
 impl ActivitySource for OnchainSeedSnapshot {
     fn best_block_height(&self) -> u32 {
         self.best_height
+    }
+
+    fn is_claim_committed(
+        &self,
+        _payment_hash: PaymentHash,
+        _claim_id: PaymentId,
+    ) -> Result<bool, NodeError> {
+        Ok(false)
     }
 
     fn list_balances(&self) -> BalanceDetails {
@@ -3102,6 +3799,14 @@ mod tests {
             self.best_height
         }
 
+        fn is_claim_committed(
+            &self,
+            _payment_hash: PaymentHash,
+            _claim_id: PaymentId,
+        ) -> Result<bool, NodeError> {
+            Ok(true)
+        }
+
         fn list_balances(&self) -> BalanceDetails {
             self.balances.clone().unwrap_or_else(empty_balances)
         }
@@ -3563,14 +4268,24 @@ mod tests {
             }
         };
         match writer {
-            Writer::Event => handle_ln_send_event_locked(activity, event, 20, || async {
-                let mut source = MockSource::default();
-                source
-                    .payment_records
-                    .insert(PaymentId(hash.0), Ok(Some(read())));
-                wait().await;
-                Ok(source)
-            })
+            Writer::Event => handle_ln_send_event_locked(
+                &KvStore::from_store(
+                    tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSyncWrapper(
+                        Arc::new(crate::kv::Memory::default()),
+                    ),
+                ),
+                activity,
+                event,
+                20,
+                || async {
+                    let mut source = MockSource::default();
+                    source
+                        .payment_records
+                        .insert(PaymentId(hash.0), Ok(Some(read())));
+                    wait().await;
+                    Ok(source)
+                },
+            )
             .await
             .unwrap(),
             Writer::Sender => {
@@ -3694,6 +4409,7 @@ mod tests {
                 PaymentHash([150 + byte; 32]),
                 1_000,
                 Msat(0),
+                true,
                 30 + u64::from(byte),
             )
             .await
@@ -4711,7 +5427,7 @@ mod tests {
             .unwrap();
         block_on(async {
             wait_scan(&meta_activity).await;
-            record_ln_receive(&meta_activity, pid, hash, 10_000, Msat(0), 500)
+            record_ln_receive(&meta_activity, pid, hash, 10_000, Msat(0), true, 500)
                 .await
                 .unwrap();
             assert_eq!(
@@ -4810,6 +5526,7 @@ mod tests {
                 PaymentHash([91; 32]),
                 10_000,
                 Msat(0),
+                true,
                 202,
             )
             .await
@@ -5454,6 +6171,7 @@ mod tests {
                     PaymentHash([150 + i; 32]),
                     1_000,
                     Msat(0),
+                    true,
                     20 + u64::from(i),
                 )
                 .await
@@ -5615,8 +6333,12 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises concurrent scan and post-scan OnchainWalletSynced replay on attached close txs"
+    )]
     fn concurrent_scan_live_cc_entry_preserves_attached_close_txs() {
-        let (_, _, activity) = make_store();
+        let (_, kv, activity) = make_store();
         let ch = ChannelId([77; 32]);
         let close_tx = txid(41);
         let sweep_tx = txid(42);
@@ -5677,21 +6399,25 @@ mod tests {
             assert_eq!(live_after_scan.len(), 1);
 
             handle_node_event_with_live(
+                &kv,
                 &activity,
                 &empty_snapshot,
                 &sync_event,
                 &live_before_scan,
                 &HashSet::new(),
+                Phase1Finalization::Immediate,
                 101,
             )
             .await
             .unwrap();
             handle_node_event_with_live(
+                &kv,
                 &activity,
                 &empty_snapshot,
                 &sync_event,
                 &live_after_scan,
                 &HashSet::new(),
+                Phase1Finalization::Immediate,
                 102,
             )
             .await
@@ -6235,6 +6961,7 @@ mod tests {
                     PaymentHash([60 + i; 32]),
                     1_000,
                     Msat(0),
+                    true,
                     20 + u64::from(i),
                 )
                 .await
@@ -6776,4 +7503,350 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies deferral, checkpoint survival, and post-commit finalization in one sequence"
+    )]
+    fn finalize_committed_onchain_deposits_defers_while_unfinished_sync_is_pending() {
+        let (_, _, activity) = make_store();
+        let pid = PaymentId([0x61; 32]);
+        let deposit_txid = txid(0x61);
+        let max = MaxActivityEntries::new(tender_core::activity::PRUNE_BATCH).unwrap();
+
+        block_on(async {
+            wait_scan(&activity).await;
+            for i in 0..u8::try_from(tender_core::activity::PRUNE_BATCH - 1).unwrap() {
+                let mut id = [0_u8; 32];
+                id[0] = i + 1;
+                let _ = activity
+                    .upsert_entry(ActivityEntry {
+                        created_at_secs: u64::from(i) + 1,
+                        finalized: true,
+                        kind: ActivityKind::LnReceive {
+                            amount: Msat(1_000),
+                            fee: Msat(0),
+                            payment_hash: PaymentHash(id),
+                            payment_id: PaymentId(id),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            let _ = activity
+                .upsert_entry(ActivityEntry {
+                    created_at_secs: 60,
+                    finalized: false,
+                    kind: ActivityKind::LnSend {
+                        amount: Msat(2_000),
+                        failure: None,
+                        fee: None,
+                        payment_hash: PaymentHash([0xfd; 32]),
+                        status: LnSendActivityStatus::Pending,
+                    },
+                })
+                .await
+                .unwrap();
+            let _ = activity
+                .upsert_entry(ActivityEntry {
+                    created_at_secs: 100,
+                    finalized: false,
+                    kind: ActivityKind::OnchainDeposit {
+                        amount: Msat(25_000_000),
+                        confirmations: FINALIZATION_DEPTH,
+                        in_balance: true,
+                        payment_id: pid,
+                        status: OnchainActivityStatus::Confirmed,
+                        txid: deposit_txid,
+                    },
+                })
+                .await
+                .unwrap();
+
+            // While an unfinished sync is pending, committed statuses return None and post-scan
+            // finalization defers cleanly without finalizing the deposit.
+            let balances = empty_balances();
+            let outcome = finalize_committed_onchain_activity_with(
+                &activity,
+                &[],
+                &balances,
+                |_| true,
+                |_| None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, StartupOnchainFinalization::Deferred);
+            let still_unfinalized = activity
+                .read_entry(ActivityId::OnchainDeposit(pid))
+                .await
+                .unwrap()
+                .expect("deposit stays live");
+            assert!(!still_unfinalized.finalized);
+
+            // An intervening checkpoint must not fold or prune the unfinalized deposit.
+            activity.run_checkpoint_step(max, 200).await.unwrap();
+            let survived = activity
+                .read_entry(ActivityId::OnchainDeposit(pid))
+                .await
+                .unwrap()
+                .expect("unfinalized deposit survived checkpoint");
+            assert!(!survived.finalized);
+
+            // Once persisted statuses report the deposit at finalization depth, startup
+            // finalization completes and flips finalized to true.
+            let outcome = finalize_committed_onchain_activity_with(
+                &activity,
+                &[],
+                &balances,
+                |_| true,
+                |txids| {
+                    assert_eq!(txids, &[deposit_txid]);
+                    Some((
+                        110,
+                        vec![(
+                            deposit_txid,
+                            Some(OnchainTxStatus::Confirmed {
+                                block_hash: BlockHash::from_byte_array([0x61; 32]),
+                                confirmations: FINALIZATION_DEPTH,
+                                height: 105,
+                            }),
+                        )],
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, StartupOnchainFinalization::Completed);
+            let finalized = activity
+                .read_entry(ActivityId::OnchainDeposit(pid))
+                .await
+                .unwrap()
+                .expect("deposit present");
+            assert!(finalized.finalized);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sets up both pruned and live-finalized deposits to exercise stale live refresh"
+    )]
+    fn stale_live_refresh_cannot_resurrect_pruned_or_downgrade_finalized_onchain_deposit() {
+        let (_, kv, activity) = make_store();
+        let pruned_pid = PaymentId([0x62; 32]);
+        let pruned_txid = txid(0x62);
+        let finalized_pid = PaymentId([0x63; 32]);
+        let finalized_txid = txid(0x63);
+        let max = MaxActivityEntries::new(tender_core::activity::PRUNE_BATCH).unwrap();
+
+        let pruned_entry = ActivityEntry {
+            created_at_secs: 10,
+            finalized: false,
+            kind: ActivityKind::OnchainDeposit {
+                amount: Msat(15_000_000),
+                confirmations: FINALIZATION_DEPTH,
+                in_balance: true,
+                payment_id: pruned_pid,
+                status: OnchainActivityStatus::Confirmed,
+                txid: pruned_txid,
+            },
+        };
+        let finalized_entry = ActivityEntry {
+            created_at_secs: 200,
+            finalized: false,
+            kind: ActivityKind::OnchainDeposit {
+                amount: Msat(12_000_000),
+                confirmations: FINALIZATION_DEPTH,
+                in_balance: true,
+                payment_id: finalized_pid,
+                status: OnchainActivityStatus::Confirmed,
+                txid: finalized_txid,
+            },
+        };
+
+        let mut source = MockSource {
+            best_height: 111,
+            tx_statuses: BTreeMap::from([
+                (
+                    pruned_txid,
+                    OnchainTxStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x62; 32]),
+                        confirmations: FINALIZATION_DEPTH + 1,
+                        height: 105,
+                    },
+                ),
+                (
+                    finalized_txid,
+                    OnchainTxStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x63; 32]),
+                        confirmations: FINALIZATION_DEPTH + 1,
+                        height: 105,
+                    },
+                ),
+            ]),
+            unspent: vec![
+                UnspentOutput {
+                    confirmation_status: ConfirmationStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x62; 32]),
+                        height: 105,
+                        timestamp: 100,
+                    },
+                    is_internal: false,
+                    is_locked: false,
+                    outpoint: OutPoint::new(pruned_txid, 0),
+                    value_sats: 15_000,
+                },
+                UnspentOutput {
+                    confirmation_status: ConfirmationStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x63; 32]),
+                        height: 105,
+                        timestamp: 100,
+                    },
+                    is_internal: false,
+                    is_locked: false,
+                    outpoint: OutPoint::new(finalized_txid, 0),
+                    value_sats: 12_000,
+                },
+            ],
+            ..MockSource::default()
+        };
+        source.payment_records.insert(
+            pruned_pid,
+            Ok(Some(payment_record(
+                pruned_pid,
+                PaymentKind::Onchain {
+                    txid: pruned_txid,
+                    status: ConfirmationStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x62; 32]),
+                        height: 105,
+                        timestamp: 100,
+                    },
+                    tx_type: None,
+                },
+                Some(15_000_000),
+                None,
+                PaymentDirection::Inbound,
+                PaymentStatus::Succeeded,
+            ))),
+        );
+        source.payment_records.insert(
+            finalized_pid,
+            Ok(Some(payment_record(
+                finalized_pid,
+                PaymentKind::Onchain {
+                    txid: finalized_txid,
+                    status: ConfirmationStatus::Confirmed {
+                        block_hash: BlockHash::from_byte_array([0x63; 32]),
+                        height: 105,
+                        timestamp: 100,
+                    },
+                    tx_type: None,
+                },
+                Some(12_000_000),
+                None,
+                PaymentDirection::Inbound,
+                PaymentStatus::Succeeded,
+            ))),
+        );
+
+        block_on(async {
+            wait_scan(&activity).await;
+            let _ = activity.upsert_entry(pruned_entry.clone()).await.unwrap();
+            for i in 0..u8::try_from(tender_core::activity::PRUNE_BATCH).unwrap() {
+                let mut id = [0_u8; 32];
+                id[0] = i + 1;
+                let _ = activity
+                    .upsert_entry(ActivityEntry {
+                        created_at_secs: 50 + u64::from(i),
+                        finalized: true,
+                        kind: ActivityKind::LnReceive {
+                            amount: Msat(1_000),
+                            fee: Msat(0),
+                            payment_hash: PaymentHash(id),
+                            payment_id: PaymentId(id),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            let _ = activity
+                .upsert_entry(finalized_entry.clone())
+                .await
+                .unwrap();
+
+            // Snapshot live_entries as Phase 1 does before Phase 2 finalizes and prunes.
+            let stale_live = activity.live_entries().await;
+
+            // Phase 2 finalizes both deposits and checkpoints: pruned_pid (oldest) is folded and
+            // pruned, while finalized_pid remains live with finalized=true.
+            finalize_onchain_deposit(&activity, pruned_pid)
+                .await
+                .unwrap();
+            finalize_onchain_deposit(&activity, finalized_pid)
+                .await
+                .unwrap();
+            activity.run_checkpoint_step(max, 500).await.unwrap();
+
+            assert_eq!(
+                activity
+                    .read_entry(ActivityId::OnchainDeposit(pruned_pid))
+                    .await
+                    .unwrap(),
+                None
+            );
+            let live_finalized = activity
+                .read_entry(ActivityId::OnchainDeposit(finalized_pid))
+                .await
+                .unwrap()
+                .expect("newer deposit remains live");
+            assert!(live_finalized.finalized);
+
+            let meta_before = activity.read_meta().await.unwrap();
+            let snap_before = activity.index_snapshot().await;
+            assert!(snap_before.index_ready);
+            let total_before = meta_before.checkpoint_balance.0 + snap_before.settled_sum.0;
+
+            // Replay Phase 1 refresh using the stale snapshot at tip 111 (confirmations 7 != 6).
+            let deferred = apply_onchain_wallet_synced(
+                &kv,
+                &activity,
+                &source,
+                &[],
+                &stale_live,
+                &HashSet::new(),
+                Phase1Finalization::DeferToPhase2,
+                600,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(deferred, Vec::new());
+            assert_eq!(
+                activity
+                    .read_entry(ActivityId::OnchainDeposit(pruned_pid))
+                    .await
+                    .unwrap(),
+                None,
+                "pruned deposit must not be resurrected by stale live refresh"
+            );
+            let still_finalized = activity
+                .read_entry(ActivityId::OnchainDeposit(finalized_pid))
+                .await
+                .unwrap()
+                .expect("live finalized deposit remains present");
+            assert!(
+                still_finalized.finalized,
+                "finalized deposit must not be downgraded to unfinalized by stale live refresh"
+            );
+
+            let meta_after = activity.read_meta().await.unwrap();
+            let snap_after = activity.index_snapshot().await;
+            assert_eq!(
+                meta_after.checkpoint_balance.0 + snap_after.settled_sum.0,
+                total_before
+            );
+        });
+    }
+
 }

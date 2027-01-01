@@ -313,8 +313,10 @@ fn a_failed_publish_or_cold_tombstone_read_is_record_failed_and_the_daemon_serve
     let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (refused, refused_hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let (fresh, fresh_hash) = payer_invoice(&project, "1000sat")?;
-    // The rollback's event publish, then the reserve's read of a tombstone it has not cached.
-    let plan = format!("write //events 1 fail; read outbound_tombstones//{fresh_hash} 1 fail");
+    // The rollback's failed-send activity write, then the reserve's read of an uncached tombstone.
+    let plan = format!(
+        "write tender/activity/ls_{refused_hash} 1 fail; read outbound_tombstones//{fresh_hash} 1 fail"
+    );
     wallet.restart(&project, &faults.env(&plan))?;
     for (invoice, hash) in [(&refused, &refused_hash), (&fresh, &fresh_hash)] {
         let (status, _, problem) =

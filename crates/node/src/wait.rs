@@ -1,21 +1,28 @@
-//! Spec 01, The API: one loop over the node's events, translated into the wallet's and sent to
-//! every subscriber. What a payment now is comes from the node's payment store, which LDK Node
-//! updates before it queues an event, so a subscriber that starts late still finds a payment
-//! settled; why a payment to an invoice of the wallet's was failed back, or why a send of its
-//! own failed, it records before it sends.
+//! Spec 01, The API: direct `EventSink` Phase 1 delivery before engine commits, paired with a
+//! serialized Phase 2 post-commit worker that translates node events into wallet events and
+//! broadcasts them to every subscriber. Phase 1 persists wallet state (such as failure reasons and
+//! unfinalized receive rows) before the engine commits; Phase 2 runs post-commit work (including
+//! finalizing receives, settling open on-chain sends, and driving invoice expiry) once each
+//! producer releases its `EventCommit`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
-use tender_core::activity::{ClosingType, MaxActivityEntries, PendingCandidate, UserSpliceId};
+use tender_core::activity::{
+    ActivityId, ClosingType, MaxActivityEntries, PendingCandidate, UserSpliceId,
+};
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
 use tender_core::splice_in::HeldPart;
-use tender_ldk_engine::bitcoin::Txid;
+use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+use tender_ldk_engine::bitcoin::{OutPoint, Txid};
 use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
 use tender_ldk_engine::lightning::ln::types::ChannelId;
 use tender_ldk_engine::lightning_types::payment::PaymentHash;
@@ -23,22 +30,26 @@ use tender_ldk_engine::payment::{
     ConfirmationStatus, FailureProvenance, PaymentDirection, UnspentOutput,
 };
 use tender_ldk_engine::{
-    ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
+    ChannelDetails, Event, EventCommit, EventDelivery, EventSink, EventSinkError, Node, NodeError,
+    OnchainOperationId, OnchainSyncedTx, PaymentReceiveFailureReason, SpliceDiscardReason,
+    UserSpliceId as LdkUserSpliceId,
 };
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, watch};
+#[cfg(test)]
+use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::Wallet;
-use crate::activity::{self, ActivityHookError, ActivitySource};
+use crate::activity::{self, ActivityEventOutcome, ActivityHookError, ActivitySource};
 use crate::activity_store::{ActivityStore, ActivityStoreError, IndexScanTask};
 use crate::balance;
 use crate::hand_off::HandOffs;
 use crate::invoices::{
     self, BatchLookupError, Change, ExpireBatchError, ExpiryOutcome, RecordError, RepairError,
 };
-use crate::kv::{self, KvError, KvStore};
+use crate::kv::{self, KvError, KvOperation, KvStore};
 use crate::onchain_sends::{
     self, OnchainSendEvent, OnchainSendFailure, OnchainSendId, SendQuery, SendView, SettleError,
 };
@@ -52,6 +63,9 @@ use crate::splice_in::{
 const BACKLOG: usize = 256;
 /// How many new invoice deadlines may queue before a receive waits for the loop to drain them.
 const DEADLINE_CAPACITY: usize = 256;
+const PHASE2_RETRY_BASE: Duration = Duration::from_millis(250);
+const PHASE2_RETRY_CAP: Duration = Duration::from_secs(2);
+pub(crate) const PHASE2_STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// Why LDK Node or LDK refused a payment to the wallet, short of an overcharge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,8 +248,8 @@ fn format_invoices(hashes: &[PaymentHash]) -> String {
     }
 }
 
-/// What failed the wallet's event loop, leaving the event it was on unhandled so that it
-/// replays on the next start.
+/// An event-pipeline error in Phase 1 or Phase 2: transient errors retry with backoff, whereas a
+/// permanent error closes event subscribers (`EventsEnded` / HTTP 503) while Phase 2 stays alive.
 #[derive(Debug, thiserror::Error)]
 pub enum Unhandled {
     #[error("recording activity entry for a node event")]
@@ -248,11 +262,15 @@ pub enum Unhandled {
     Clock(#[source] SystemTimeError),
     #[error("marking an event of the node's handled")]
     EventHandled(#[source] NodeError),
-    #[error("telling whether {} expired", format_invoices(payment_hashes))]
+    #[error(
+        "telling whether {} expired (failed on invoice {failed})",
+        format_invoices(payment_hashes)
+    )]
     Expiry {
+        failed: PaymentHash,
         payment_hashes: Vec<PaymentHash>,
         #[source]
-        source: RecordError,
+        source: Box<RecordError>,
     },
     #[error(
         "telling whether {} expired: its task did not finish",
@@ -452,32 +470,644 @@ impl DeadlinePermit {
 }
 
 #[derive(Debug)]
-enum End {
+pub(crate) enum End {
     Failed(Arc<Unhandled>),
     /// It was told to.
     Stopped,
 }
 
-struct Running {
-    task: JoinHandle<()>,
-    stop: watch::Sender<bool>,
+/// Shared slot holding the sole Phase 2 work sender; taking it closes the channel immediately even
+/// if engine producers still hold unreleased `EventCommit` closures.
+pub(crate) type Phase2TxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<PostEventWork>>>>;
+/// Shared slot holding the sole subscriber broadcast sender so permanent errors can close
+/// subscribers (`EventsEnded` / HTTP 503) independently while Phase 2 stays alive.
+pub(crate) type SubscriberTxSlot = Arc<Mutex<Option<broadcast::Sender<WalletEvent>>>>;
+
+fn end_subscribers(end: &OnceLock<End>, subscriber_tx: &SubscriberTxSlot, reason: End) {
+    // Set `end` before closing `subscriber_tx` so `events_ended()` always sees the recorded cause.
+    let _ = end.set(reason);
+    let _ = subscriber_tx
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
 }
 
-/// The loop over the node's events, running from the node's start to its stop.
+fn broadcast_event(subscriber_tx: &SubscriberTxSlot, event: WalletEvent) {
+    let guard = subscriber_tx.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(sender) = guard.as_ref() {
+        let _ = sender.send(event);
+    }
+}
+
+fn send_phase2(slot: &Phase2TxSlot, work: PostEventWork) {
+    let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(sender) = guard.as_ref() {
+        let _ = sender.send(work);
+    }
+}
+
+pub(crate) fn close_phase2_slot(slot: &Phase2TxSlot) {
+    let _ = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+}
+
+const fn is_transient_kv(err: &KvError) -> bool {
+    match err {
+        KvError::Io { .. } => true,
+        KvError::CorruptRecord { .. }
+        | KvError::NewerMigration { .. }
+        | KvError::NewerSchema { .. }
+        | KvError::OrphanData { .. }
+        | KvError::TenderNamespaceMissing { .. }
+        | KvError::UnexpectedMigration { .. }
+        | KvError::WrongNetwork { .. } => false,
+    }
+}
+
+fn is_transient_join(err: &JoinError) -> bool {
+    err.is_cancelled()
+}
+
+fn is_transient_activity_store(err: &ActivityStoreError) -> bool {
+    match err {
+        ActivityStoreError::Arithmetic(_)
+        | ActivityStoreError::CorruptEntry { .. }
+        | ActivityStoreError::CorruptMeta(_)
+        | ActivityStoreError::InvalidEntry { .. } => false,
+        ActivityStoreError::Kv(kv) => is_transient_kv(kv),
+        ActivityStoreError::ScanTask(join) => is_transient_join(join),
+    }
+}
+
+const fn is_transient_node(err: &NodeError) -> bool {
+    !matches!(
+        err,
+        NodeError::CorruptPaymentRecord | NodeError::CorruptPreparedOnchainTx
+    )
+}
+
+fn is_transient_record_error(err: &RecordError) -> bool {
+    match err {
+        RecordError::Kv(kv) => is_transient_kv(kv),
+        RecordError::Payments(node) | RecordError::Send(node) => is_transient_node(node),
+        RecordError::SendUnfinished(join) => is_transient_join(join),
+    }
+}
+
+fn is_transient_settle(err: &SettleError) -> bool {
+    match err {
+        SettleError::Activity { source, .. } => is_transient_activity_store(source),
+        SettleError::Ask { source, .. } => is_transient_join(source),
+        SettleError::Broadcast { source, .. } | SettleError::Prepared { source, .. } => {
+            is_transient_node(source)
+        }
+        SettleError::CorruptPrepared { .. } => false,
+        SettleError::Kv(kv) => is_transient_kv(kv),
+    }
+}
+
+fn is_transient_splice_in(err: &SpliceInError) -> bool {
+    match err {
+        SpliceInError::Activity { source, .. } => is_transient_activity_store(source),
+        SpliceInError::Clock(_) | SpliceInError::DuplicateSpliceId { .. } => false,
+        SpliceInError::Entropy(_) => true,
+        SpliceInError::Kv(kv) => is_transient_kv(kv),
+        SpliceInError::ListChannels { source, .. }
+        | SpliceInError::ReconcileSigned { source, .. }
+        | SpliceInError::Snapshot { source, .. }
+        | SpliceInError::SpliceIn { source, .. } => is_transient_join(source),
+        SpliceInError::SettleOnchainSends(err) => is_transient_settle(err),
+    }
+}
+
+fn is_transient_unhandled(err: &Unhandled) -> bool {
+    match err {
+        Unhandled::Activity(err) => is_transient_activity_store(err),
+        Unhandled::ActivityNode(err) | Unhandled::EventHandled(err) => is_transient_node(err),
+        Unhandled::ActivityUnfinished(join)
+        | Unhandled::ExpiryUnfinished { source: join, .. }
+        | Unhandled::ListUnspent(join)
+        | Unhandled::LoopUnfinished(join) => is_transient_join(join),
+        Unhandled::Clock(_) | Unhandled::LoopDropped => false,
+        Unhandled::Expiry { source, .. } => is_transient_record_error(source),
+        Unhandled::OnchainSend(err) => is_transient_settle(err),
+        Unhandled::Record { source, .. } => is_transient_record_error(source),
+        Unhandled::SpliceIn(err) => is_transient_splice_in(err),
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum Phase1RetryKey {
+    ChannelClosed {
+        channel_id: ChannelId,
+    },
+    ChannelReady {
+        channel_id: ChannelId,
+        funding_txo: Option<OutPoint>,
+    },
+    SpliceDiscarded {
+        channel_id: ChannelId,
+        reason: SpliceDiscardReason,
+        txid: Option<Txid>,
+        user_splice_id: Option<LdkUserSpliceId>,
+    },
+    SpliceNegotiated {
+        channel_id: ChannelId,
+        txid: Txid,
+        user_splice_id: Option<LdkUserSpliceId>,
+    },
+    SpliceNegotiationFailed {
+        channel_id: ChannelId,
+        user_splice_id: Option<LdkUserSpliceId>,
+    },
+    WalletSync,
+}
+
+fn phase1_retry_key(event: &Event) -> Option<Phase1RetryKey> {
+    match event {
+        Event::ChannelClosed { channel_id, .. } => Some(Phase1RetryKey::ChannelClosed {
+            channel_id: *channel_id,
+        }),
+        Event::ChannelReady {
+            channel_id,
+            funding_txo,
+            ..
+        } => Some(Phase1RetryKey::ChannelReady {
+            channel_id: *channel_id,
+            funding_txo: *funding_txo,
+        }),
+        Event::OnchainWalletSynced { .. } => Some(Phase1RetryKey::WalletSync),
+        Event::SpliceDiscarded {
+            channel_id,
+            reason,
+            txid,
+            user_splice_id,
+        } => Some(Phase1RetryKey::SpliceDiscarded {
+            channel_id: *channel_id,
+            reason: *reason,
+            txid: *txid,
+            user_splice_id: *user_splice_id,
+        }),
+        Event::SpliceNegotiated {
+            channel_id,
+            new_funding_txo,
+            user_splice_id,
+            ..
+        } => Some(Phase1RetryKey::SpliceNegotiated {
+            channel_id: *channel_id,
+            txid: new_funding_txo.txid,
+            user_splice_id: *user_splice_id,
+        }),
+        Event::SpliceNegotiationFailed {
+            channel_id,
+            user_splice_id,
+            ..
+        } => Some(Phase1RetryKey::SpliceNegotiationFailed {
+            channel_id: *channel_id,
+            user_splice_id: *user_splice_id,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PostEventItem {
+    BroadcastPrepared {
+        id: OnchainSendId,
+        op_id: OnchainOperationId,
+    },
+    WalletEvent(WalletEvent),
+}
+
+fn merge_dedup(retained: Vec<PostEventItem>, current: Vec<PostEventItem>) -> Vec<PostEventItem> {
+    let mut merged = Vec::with_capacity(retained.len() + current.len());
+    for item in retained.into_iter().chain(current) {
+        if !merged.contains(&item) {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PostEventActivityStep {
+    CheckpointAndReconcile,
+    CheckpointOnly,
+    None,
+}
+
+#[derive(Default)]
+struct PendingPhase1Retry {
+    ambiguous_splice_events: Vec<(LdkUserSpliceId, SpliceInEvent)>,
+    items: Vec<PostEventItem>,
+}
+
+pub(crate) struct PostEventCommit {
+    activity_step: PostEventActivityStep,
+    finalize_ln_receive: Option<PaymentId>,
+    finalize_onchain_entries: Vec<ActivityId>,
+    items: Vec<PostEventItem>,
+    onchain_synced_txs: Option<Vec<OnchainSyncedTx>>,
+    remove_deadline: Option<PaymentHash>,
+    run_splice_in_drive: bool,
+    settle_open_sends: bool,
+}
+
+pub(crate) enum PostEventWork {
+    Commit(PostEventCommit),
+    Drain(oneshot::Sender<()>),
+    SpliceWatchChanged,
+}
+
+/// Handles created before `Node::start()` so `NodeEventSink` can enqueue commits from initial
+/// wallet syncs before `Events::start()` spawns the Phase 2 worker.
+pub(crate) struct EventChannels {
+    pub(crate) end: Arc<OnceLock<End>>,
+    pub(crate) phase2_rx: mpsc::UnboundedReceiver<PostEventWork>,
+    pub(crate) phase2_tx_slot: Phase2TxSlot,
+    pub(crate) splice_watch_pending: Arc<AtomicBool>,
+    pub(crate) subscriber_tx_slot: SubscriberTxSlot,
+    pub(crate) template: broadcast::Receiver<WalletEvent>,
+}
+
+impl EventChannels {
+    pub(crate) fn new() -> Self {
+        let (phase2_tx, phase2_rx) = mpsc::unbounded_channel();
+        let (subscriber_tx, template) = broadcast::channel(BACKLOG);
+        Self {
+            end: Arc::new(OnceLock::new()),
+            phase2_rx,
+            phase2_tx_slot: Arc::new(Mutex::new(Some(phase2_tx))),
+            splice_watch_pending: Arc::new(AtomicBool::new(false)),
+            subscriber_tx_slot: Arc::new(Mutex::new(Some(subscriber_tx))),
+            template,
+        }
+    }
+}
+
+/// Direct `EventSink` registered on `Node` before `Node::start()`. Holds `Weak<Node>` to avoid
+/// an `Arc<Node>` cycle and captures only `Phase2TxSlot` inside `EventCommit` closures.
+pub(crate) struct NodeEventSink {
+    activity: ActivityStore,
+    end: Arc<OnceLock<End>>,
+    kv: KvStore,
+    lsp: PublicKey,
+    node: Weak<Node>,
+    pending_retries: Mutex<HashMap<Phase1RetryKey, PendingPhase1Retry>>,
+    phase2_tx_slot: Phase2TxSlot,
+    splice_watch_pending: Arc<AtomicBool>,
+    subscriber_tx_slot: SubscriberTxSlot,
+}
+
+impl NodeEventSink {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wires pre-start shared slots, stores, and weak node handle into the sink"
+    )]
+    pub(crate) fn new(
+        node: Weak<Node>,
+        kv: KvStore,
+        activity: ActivityStore,
+        lsp: PublicKey,
+        phase2_tx_slot: Phase2TxSlot,
+        subscriber_tx_slot: SubscriberTxSlot,
+        end: Arc<OnceLock<End>>,
+        splice_watch_pending: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            activity,
+            end,
+            kv,
+            lsp,
+            node,
+            pending_retries: Mutex::new(HashMap::new()),
+            phase2_tx_slot,
+            splice_watch_pending,
+            subscriber_tx_slot,
+        })
+    }
+
+    async fn handle_pre_start(&self, node: &Arc<Node>, event: &Event) -> Result<(), Unhandled> {
+        if let Some(wallet_event) = translate(event) {
+            record(node, &self.kv, wallet_event).await?;
+        }
+        let _ = activity::handle_node_event(
+            node,
+            &self.kv,
+            &self.activity,
+            event,
+            activity::unix_now_secs(),
+        )
+        .await
+        .map_err(|err| match err {
+            ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
+            ActivityHookError::Store(source) => Unhandled::Activity(source),
+        })?;
+        let channels = node.list_channels();
+        onchain_sends::replay_event_async(node, &self.kv, &self.activity, event)
+            .await
+            .map_err(Unhandled::OnchainSend)?;
+        splice_in::replay_event(&self.kv, &self.activity, &channels, event)
+            .await
+            .map_err(|err| Unhandled::SpliceIn(SpliceInError::from(err)))?;
+        Ok(())
+    }
+
+    async fn handle_live(
+        &self,
+        node: &Arc<Node>,
+        event: &Event,
+    ) -> Result<EventCommit, EventSinkError> {
+        self.handle_live_with(
+            node,
+            event,
+            |node, kv, activity, event, now_secs| async move {
+                activity::handle_node_event(node, kv, activity, event, now_secs).await
+            },
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs Phase 1 durable handlers, per-event retry merging, and permanent error handling together"
+    )]
+    async fn handle_live_with<'a, F, Fut>(
+        &'a self,
+        node: &'a Arc<Node>,
+        event: &'a Event,
+        run_activity: F,
+    ) -> Result<EventCommit, EventSinkError>
+    where
+        F: FnOnce(&'a Arc<Node>, &'a KvStore, &'a ActivityStore, &'a Event, u64) -> Fut,
+        Fut: Future<Output = Result<ActivityEventOutcome, ActivityHookError>> + 'a,
+    {
+        let retry_key = phase1_retry_key(event);
+        let mut ambiguous_splice_events = retry_key
+            .as_ref()
+            .and_then(|key| {
+                self.pending_retries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(key)
+                    .map(|pending| pending.ambiguous_splice_events.clone())
+            })
+            .unwrap_or_default();
+        let mut local_items = Vec::new();
+        let mut onchain_events = Vec::new();
+        let mut broadcasts = Vec::new();
+        let mut splice_events = Vec::new();
+
+        let step_result: Result<
+            (ActivityEventOutcome, onchain_sends::Phase1OnchainOutcome),
+            Unhandled,
+        > = async {
+            if let Some(wallet_event) = translate(event) {
+                record(node, &self.kv, wallet_event).await?;
+                local_items.push(PostEventItem::WalletEvent(wallet_event));
+            }
+            let activity_outcome = run_activity(
+                node,
+                &self.kv,
+                &self.activity,
+                event,
+                activity::unix_now_secs(),
+            )
+            .await
+            .map_err(|err| match err {
+                ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
+                ActivityHookError::Store(source) => Unhandled::Activity(source),
+            })?;
+            if let (Event::ChannelClosed { channel_id, .. }, Some(closing_type)) =
+                (event, activity_outcome.closing_type)
+            {
+                local_items.push(PostEventItem::WalletEvent(WalletEvent::ChannelClosed {
+                    channel_id: *channel_id,
+                    closing_type,
+                }));
+            }
+            let onchain_outcome = onchain_sends::handle_event_phase1(
+                node,
+                &self.kv,
+                &self.activity,
+                event,
+                &mut onchain_events,
+                &mut broadcasts,
+            )
+            .await
+            .map_err(Unhandled::OnchainSend)?;
+            splice_in::handle_event_phase1(
+                node,
+                &self.kv,
+                &self.activity,
+                self.lsp,
+                event,
+                &mut splice_events,
+                &mut ambiguous_splice_events,
+            )
+            .await
+            .map_err(Unhandled::SpliceIn)?;
+            Ok((activity_outcome, onchain_outcome))
+        }
+        .await;
+
+        for splice_event in splice_events {
+            local_items.push(PostEventItem::WalletEvent(WalletEvent::from(splice_event)));
+        }
+        for send_event in onchain_events {
+            local_items.push(PostEventItem::WalletEvent(WalletEvent::from(send_event)));
+        }
+        for (id, op_id) in broadcasts {
+            local_items.push(PostEventItem::BroadcastPrepared { id, op_id });
+        }
+
+        match step_result {
+            Ok((activity_outcome, onchain_outcome)) => {
+                let retained = retry_key
+                    .as_ref()
+                    .and_then(|key| {
+                        self.pending_retries
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(key)
+                    })
+                    .map(|pending| pending.items)
+                    .unwrap_or_default();
+                let merged_items = merge_dedup(retained, local_items);
+                let (finalize_ln_receive, remove_deadline) = match event {
+                    Event::PaymentReceived {
+                        payment_id,
+                        payment_hash,
+                        claim_id,
+                        ..
+                    } => (Some(claim_id.unwrap_or(*payment_id)), Some(*payment_hash)),
+                    _ => (None, None),
+                };
+                let onchain_synced_txs = match event {
+                    Event::OnchainWalletSynced { txs, .. } if !txs.is_empty() => Some(txs.clone()),
+                    _ => None,
+                };
+                let settle_open_sends = matches!(
+                    event,
+                    Event::ChannelReady { .. }
+                        | Event::OnchainWalletSynced { .. }
+                        | Event::SpliceNegotiated { .. }
+                        | Event::SpliceNegotiationFailed { .. }
+                );
+                let activity_step = if triggers_activity_reconcile(event) {
+                    PostEventActivityStep::CheckpointAndReconcile
+                } else {
+                    PostEventActivityStep::CheckpointOnly
+                };
+                let commit = PostEventCommit {
+                    activity_step,
+                    finalize_ln_receive,
+                    finalize_onchain_entries: activity_outcome.finalize_onchain_entries,
+                    items: merged_items,
+                    onchain_synced_txs,
+                    remove_deadline,
+                    run_splice_in_drive: splice_in::runs_driver(event),
+                    settle_open_sends,
+                };
+                let phase2_tx_slot = Arc::clone(&self.phase2_tx_slot);
+                let kv = self.kv.clone();
+                let pending_report = onchain_outcome.pending_report;
+                Ok(EventCommit::new(move || {
+                    if let Some(report) = pending_report {
+                        kv.onchain_sends.publish_report(report);
+                    }
+                    send_phase2(&phase2_tx_slot, PostEventWork::Commit(commit));
+                }))
+            }
+            Err(unhandled) => {
+                let message = unhandled.to_string();
+                if is_transient_unhandled(&unhandled) {
+                    if let Some(key) = retry_key
+                        && (!local_items.is_empty() || !ambiguous_splice_events.is_empty())
+                    {
+                        let mut map = self
+                            .pending_retries
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let existing = map.remove(&key).unwrap_or_default();
+                        map.insert(
+                            key,
+                            PendingPhase1Retry {
+                                ambiguous_splice_events,
+                                items: merge_dedup(existing.items, local_items),
+                            },
+                        );
+                    }
+                    Err(EventSinkError::Transient(message))
+                } else {
+                    log::error!("permanent event sink error: {message}");
+                    end_subscribers(
+                        &self.end,
+                        &self.subscriber_tx_slot,
+                        End::Failed(Arc::new(unhandled)),
+                    );
+                    let retained = retry_key
+                        .as_ref()
+                        .and_then(|key| {
+                            self.pending_retries
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(key)
+                        })
+                        .map(|pending| pending.items)
+                        .unwrap_or_default();
+                    // Forward any captured direct broadcast intents so a signed tx is never stranded.
+                    let broadcasts_only: Vec<PostEventItem> = merge_dedup(retained, local_items)
+                        .into_iter()
+                        .filter(|item| matches!(item, PostEventItem::BroadcastPrepared { .. }))
+                        .collect();
+                    if !broadcasts_only.is_empty() {
+                        send_phase2(
+                            &self.phase2_tx_slot,
+                            PostEventWork::Commit(PostEventCommit {
+                                activity_step: PostEventActivityStep::None,
+                                finalize_ln_receive: None,
+                                finalize_onchain_entries: Vec::new(),
+                                items: broadcasts_only,
+                                onchain_synced_txs: None,
+                                remove_deadline: None,
+                                run_splice_in_drive: false,
+                                settle_open_sends: false,
+                            }),
+                        );
+                    }
+                    Err(EventSinkError::Permanent(message))
+                }
+            }
+        }
+    }
+}
+
+impl EventSink for NodeEventSink {
+    fn on_event<'a>(
+        &'a self,
+        event: &'a Event,
+        delivery: EventDelivery,
+    ) -> Pin<Box<dyn Future<Output = Result<EventCommit, EventSinkError>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(node) = self.node.upgrade() else {
+                return Err(EventSinkError::Transient("node dropped".into()));
+            };
+            match delivery {
+                EventDelivery::Live => self.handle_live(&node, event).await,
+                EventDelivery::PreStart => match self.handle_pre_start(&node, event).await {
+                    Ok(()) => Ok(EventCommit::empty()),
+                    Err(unhandled) => {
+                        let message = unhandled.to_string();
+                        if is_transient_unhandled(&unhandled) {
+                            Err(EventSinkError::Transient(message))
+                        } else {
+                            log::error!("permanent pre-start event sink error: {message}");
+                            end_subscribers(
+                                &self.end,
+                                &self.subscriber_tx_slot,
+                                End::Failed(Arc::new(unhandled)),
+                            );
+                            Err(EventSinkError::Permanent(message))
+                        }
+                    }
+                },
+            }
+        })
+    }
+
+    fn on_splice_watch_changed(&self) {
+        if !self.splice_watch_pending.swap(true, Ordering::AcqRel) {
+            send_phase2(&self.phase2_tx_slot, PostEventWork::SpliceWatchChanged);
+        }
+    }
+}
+
+pub(crate) struct Phase2Shutdown {
+    pub(crate) phase2_tx_slot: Phase2TxSlot,
+    pub(crate) task: JoinHandle<bool>,
+}
+
+struct Running {
+    phase2_tx_slot: Phase2TxSlot,
+    task: JoinHandle<bool>,
+}
+
+/// The Phase 2 post-commit worker and subscriber broadcast handle, running from start to stop.
 pub(crate) struct Events {
-    /// `None` once told to stop.
+    /// `None` once shutdown has been handed off.
     running: Option<Running>,
     /// Tells the loop of each new invoice's deadline.
     deadlines: mpsc::Sender<(PaymentHash, Duration)>,
-    /// Set before the loop's last sender drops; unset after then only if its task was dropped.
+    /// Set before `subscriber_tx_slot` drops; unset after then only if its task was dropped.
     end: Arc<OnceLock<End>>,
     /// Never received on: it makes subscribers and holds no sender, so it closes with the loop.
     template: broadcast::Receiver<WalletEvent>,
 }
 
-/// Startup repair outputs handed to the event loop when the node starts.
+/// Startup repair outputs handed to the Phase 2 worker when the node starts.
 pub(crate) struct StartupState {
     pub(crate) activity: ActivityStore,
+    pub(crate) channels: EventChannels,
     pub(crate) deadlines: Vec<(PaymentHash, Duration)>,
     pub(crate) hand_offs: HandOffs,
     pub(crate) index_scan: IndexScanTask,
@@ -497,38 +1127,70 @@ impl Events {
         splice_in_config: SpliceInConfig,
         splice_slot: SpliceSlot,
     ) -> Self {
-        let end = Arc::new(OnceLock::new());
-        // The loop holds the only senders, so however it ends, every subscriber sees it.
-        let (sender, template) = broadcast::channel(BACKLOG);
-        let (stop, mut stopping) = watch::channel(false);
-        let (deadlines, mut new_deadlines) = mpsc::channel(DEADLINE_CAPACITY);
-        let handling = sender.clone();
+        let EventChannels {
+            end,
+            phase2_rx,
+            phase2_tx_slot,
+            splice_watch_pending,
+            subscriber_tx_slot,
+            template,
+        } = startup.channels;
+        let (deadlines, new_deadlines) = mpsc::channel(DEADLINE_CAPACITY);
+        let work_subscriber_tx = Arc::clone(&subscriber_tx_slot);
+        let work_end = Arc::clone(&end);
         let work = runtime.spawn(async move {
-            handle(
+            handle_phase2(
                 &node,
                 &kv,
-                startup,
+                startup.activity,
+                startup.deadlines,
+                startup.hand_offs,
+                startup.index_scan,
+                startup.max_activity_entries,
+                startup.queued_onchain_send_events,
+                startup.seen_deposits,
+                startup.splice_events,
+                startup.wallet_started_at_secs,
                 Driver::new(splice_in_config, splice_slot),
-                &handling,
-                &mut stopping,
-                &mut new_deadlines,
+                work_subscriber_tx,
+                work_end,
+                splice_watch_pending,
+                phase2_rx,
+                new_deadlines,
             )
             .await
         });
-        let task = runtime.spawn(run(work, sender, Arc::clone(&end)));
+        let task = runtime.spawn(run_phase2(work, subscriber_tx_slot, Arc::clone(&end)));
         Self {
-            running: Some(Running { task, stop }),
+            running: Some(Running {
+                phase2_tx_slot,
+                task,
+            }),
             deadlines,
             end,
             template,
         }
     }
 
-    /// Ends the loop; what it returns resolves once the loop has, so nothing of it runs while
-    /// the node stops. `None` once ended before.
+    /// Hands off the Phase 2 sender slot and worker task for acknowledged 2-phase shutdown.
+    pub(crate) fn begin_shutdown(&mut self) -> Option<Phase2Shutdown> {
+        let Running {
+            phase2_tx_slot,
+            task,
+        } = self.running.take()?;
+        Some(Phase2Shutdown {
+            phase2_tx_slot,
+            task,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn end(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let Running { task, stop } = self.running.take()?;
-        let _ = stop.send(true);
+        let Phase2Shutdown {
+            phase2_tx_slot,
+            task,
+        } = self.begin_shutdown()?;
+        close_phase2_slot(&phase2_tx_slot);
         Some(async move {
             let _ = task.await;
         })
@@ -585,6 +1247,16 @@ fn send_failure(
     payment_hash: PaymentHash,
 ) -> Result<Option<FailureProvenance>, NodeError> {
     node.payment_record(&PaymentId(payment_hash.0))
+        .map(|record| record.and_then(|record| record.failure))
+}
+
+/// Async counterpart to [`send_failure`] so `EventSink::on_event` never needs `spawn_blocking`.
+async fn send_failure_async(
+    node: &Node,
+    payment_hash: PaymentHash,
+) -> Result<Option<FailureProvenance>, NodeError> {
+    node.payment_record_async(&PaymentId(payment_hash.0))
+        .await
         .map(|record| record.and_then(|record| record.failure))
 }
 
@@ -669,14 +1341,9 @@ async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<()
         source,
     };
     let failure = match failed_send(event) {
-        Some(payment_hash) => {
-            let node = Arc::clone(node);
-            Handle::current()
-                .spawn_blocking(move || send_failure(&node, payment_hash))
-                .await
-                .map_err(|source| failed(RecordError::SendUnfinished(source)))?
-                .map_err(|source| failed(RecordError::Send(source)))?
-        }
+        Some(payment_hash) => send_failure_async(node, payment_hash)
+            .await
+            .map_err(|source| failed(RecordError::Send(source)))?,
         None => None,
     };
     apply_record(kv, event, failure)
@@ -684,6 +1351,63 @@ async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<()
         .map_err(|source| failed(RecordError::Kv(source)))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replays one pre-start event across invoices, activity, on-chain sends, and splice-ins"
+)]
+fn replay_one_event(
+    kv: &KvStore,
+    activity: &ActivityStore,
+    channels: &[ChannelDetails],
+    runtime: &Handle,
+    source: &impl ActivitySource,
+    event: &Event,
+    failure: &impl Fn(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
+    ask: &impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
+) -> Result<(), RepairError> {
+    if let Some(wallet_event) = translate(event) {
+        let failure = failed_send(wallet_event)
+            .map(|payment_hash| {
+                failure(payment_hash).map_err(|source| RepairError::Send {
+                    payment_hash,
+                    source,
+                })
+            })
+            .transpose()?
+            .flatten();
+        runtime
+            .block_on(apply_record(kv, wallet_event, failure))
+            .map_err(RepairError::Kv)?;
+    }
+    runtime
+        .block_on(activity::handle_node_event_with(
+            kv,
+            activity,
+            source,
+            event,
+            activity::unix_now_secs(),
+        ))
+        .map_err(|err| match err {
+            ActivityHookError::Node(source) => RepairError::ActivityNode(source),
+            ActivityHookError::Store(source) => RepairError::Activity(source),
+        })?;
+    runtime
+        .block_on(onchain_sends::replay_event(kv, activity, event, ask))
+        .map_err(|source| match source {
+            SettleError::Activity { source, .. } => RepairError::Activity(*source),
+            SettleError::Kv(source) => RepairError::Kv(source),
+            source => RepairError::OnchainSend(source),
+        })?;
+    runtime
+        .block_on(splice_in::replay_event(kv, activity, channels, event))
+        .map_err(|err| match err {
+            SpliceInStoreError::Activity { source, .. } => RepairError::Activity(*source),
+            SpliceInStoreError::Kv(source) => RepairError::Kv(source),
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "replay hooks inject store, activity store, channels, runtime, event source, ack, failure lookup, and send oracle"
@@ -700,72 +1424,60 @@ fn replay_queued_events_with(
     ask: impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
 ) -> Result<(), RepairError> {
     while let Some(event) = next_event() {
-        if let Some(wallet_event) = translate(&event) {
-            let failure = failed_send(wallet_event)
-                .map(|payment_hash| {
-                    failure(payment_hash).map_err(|source| RepairError::Send {
-                        payment_hash,
-                        source,
-                    })
-                })
-                .transpose()?
-                .flatten();
-            runtime
-                .block_on(apply_record(kv, wallet_event, failure))
-                .map_err(RepairError::Kv)?;
-        }
-        runtime
-            .block_on(activity::handle_node_event_with(
-                kv,
-                activity,
-                source,
-                &event,
-                activity::unix_now_secs(),
-            ))
-            .map_err(|err| match err {
-                ActivityHookError::Node(source) => RepairError::ActivityNode(source),
-                ActivityHookError::Shutdown(_) => {
-                    unreachable!("sync startup replay never spawns blocking tasks")
-                }
-                ActivityHookError::Store(source) => RepairError::Activity(source),
-            })?;
-        runtime
-            .block_on(onchain_sends::replay_event(kv, activity, &event, &ask))
-            .map_err(|source| match source {
-                SettleError::Activity { source, .. } => RepairError::Activity(*source),
-                SettleError::Kv(source) => RepairError::Kv(source),
-                source => RepairError::OnchainSend(source),
-            })?;
-        runtime
-            .block_on(splice_in::replay_event(kv, activity, channels, &event))
-            .map_err(|err| match err {
-                SpliceInStoreError::Activity { source, .. } => RepairError::Activity(*source),
-                SpliceInStoreError::Kv(source) => RepairError::Kv(source),
-            })?;
+        replay_one_event(
+            kv, activity, channels, runtime, source, &event, &failure, &ask,
+        )?;
         event_handled().map_err(RepairError::EventHandled)?;
     }
     Ok(())
 }
 
-/// Replays and acknowledges queued LDK events before `Node::start` (spec 04).
-pub(crate) fn replay_queued_events(
+/// One-shot startup drain of any legacy `("", "", "events")` queue left from before the direct
+/// `EventSink` cutover, removing the key non-lazily only once every event replays cleanly.
+pub(crate) fn drain_legacy_events(
     node: &Node,
     kv: &KvStore,
     activity: &ActivityStore,
     runtime: &Handle,
 ) -> Result<(), RepairError> {
+    let Some(bytes) = runtime
+        .block_on(kv.read_optional("", "", "events"))
+        .map_err(|source| {
+            RepairError::Kv(kv::kv_io(
+                KvOperation::Read {
+                    primary: String::new(),
+                    secondary: String::new(),
+                    key: "events".to_string(),
+                },
+                source,
+            ))
+        })?
+    else {
+        return Ok(());
+    };
+    let events = tender_ldk_engine::decode_legacy_event_queue(&bytes)
+        .map_err(RepairError::LegacyEventsDecode)?;
     let channels = node.list_channels();
-    replay_queued_events_with(
-        kv,
-        activity,
-        &channels,
-        runtime,
-        node,
-        || node.next_event(),
-        || runtime.block_on(node.event_handled_async()),
-        |payment_hash| send_failure(node, payment_hash),
-        |id, query| onchain_sends::send_view_on_node(node, id, query),
-    )
+    let failure = |payment_hash| send_failure(node, payment_hash);
+    let ask = |id, query| onchain_sends::send_view_on_node(node, id, query);
+    for event in &events {
+        replay_one_event(
+            kv, activity, &channels, runtime, node, event, &failure, &ask,
+        )?;
+    }
+    runtime
+        .block_on(kv.remove("", "", "events"))
+        .map_err(|source| {
+            RepairError::Kv(kv::kv_io(
+                KvOperation::Remove {
+                    primary: String::new(),
+                    secondary: String::new(),
+                    key: "events".to_string(),
+                },
+                source,
+            ))
+        })?;
+    Ok(())
 }
 
 /// The time now, since the Unix epoch.
@@ -775,33 +1487,58 @@ fn now() -> Result<Duration, Unhandled> {
         .map_err(Unhandled::Clock)
 }
 
-/// Phase 3 of three-phase expiry: emits `InvoiceExpired` and re-arms `Open` on success (spec 04).
-fn apply_expiry_outcomes(
+fn apply_expiry_outcomes_slot(
+    due: &[(PaymentHash, Duration)],
     result: Result<Vec<(PaymentHash, ExpiryOutcome)>, ExpireBatchError>,
     deadlines: &mut Deadlines<PaymentHash>,
-    sender: &broadcast::Sender<WalletEvent>,
+    subscriber_tx: &SubscriberTxSlot,
 ) -> Result<(), Unhandled> {
-    let outcomes = result.map_err(|err| match err {
-        ExpireBatchError::Clock(source) => Unhandled::Clock(source),
-        ExpireBatchError::Failed {
-            payment_hashes,
-            source,
-        } => Unhandled::Expiry {
-            payment_hashes,
-            source,
-        },
-        ExpireBatchError::Unfinished {
-            payment_hashes,
-            source,
-        } => Unhandled::ExpiryUnfinished {
-            payment_hashes,
-            source,
-        },
-    })?;
+    let outcomes = match result {
+        Ok(outcomes) => outcomes,
+        Err(err) => {
+            let (failed, unhandled) = match err {
+                ExpireBatchError::Clock(source) => (None, Unhandled::Clock(source)),
+                ExpireBatchError::Failed {
+                    failed,
+                    payment_hashes,
+                    source,
+                } => (
+                    Some(failed),
+                    Unhandled::Expiry {
+                        failed,
+                        payment_hashes,
+                        source,
+                    },
+                ),
+                ExpireBatchError::Unfinished {
+                    payment_hashes,
+                    source,
+                } => (
+                    None,
+                    Unhandled::ExpiryUnfinished {
+                        payment_hashes,
+                        source,
+                    },
+                ),
+            };
+            if is_transient_unhandled(&unhandled) {
+                for &(payment_hash, deadline) in due {
+                    deadlines.add(payment_hash, deadline);
+                }
+            } else if let Some(failed_hash) = failed {
+                for &(payment_hash, deadline) in due {
+                    if payment_hash != failed_hash {
+                        deadlines.add(payment_hash, deadline);
+                    }
+                }
+            }
+            return Err(unhandled);
+        }
+    };
     for (payment_hash, outcome) in outcomes {
         match outcome {
             ExpiryOutcome::Expired => {
-                let _ = sender.send(WalletEvent::InvoiceExpired { payment_hash });
+                broadcast_event(subscriber_tx, WalletEvent::InvoiceExpired { payment_hash });
             }
             ExpiryOutcome::Open(deadline) => deadlines.add(payment_hash, deadline),
         }
@@ -809,17 +1546,30 @@ fn apply_expiry_outcomes(
     Ok(())
 }
 
-/// Expires due invoices via three-phase expiry (spec 04).
-async fn expire(
-    node: &Arc<Node>,
-    kv: &KvStore,
+/// Phase 3 of three-phase expiry: emits `InvoiceExpired` and re-arms `Open` on success (spec 04).
+#[cfg(test)]
+fn apply_expiry_outcomes(
+    due: &[(PaymentHash, Duration)],
+    result: Result<Vec<(PaymentHash, ExpiryOutcome)>, ExpireBatchError>,
     deadlines: &mut Deadlines<PaymentHash>,
     sender: &broadcast::Sender<WalletEvent>,
 ) -> Result<(), Unhandled> {
-    let due = deadlines.due(now()?);
-    if due.is_empty() {
+    let slot = Arc::new(Mutex::new(Some(sender.clone())));
+    apply_expiry_outcomes_slot(due, result, deadlines, &slot)
+}
+
+/// Expires due invoices via three-phase expiry (spec 04).
+async fn expire_slot(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    deadlines: &mut Deadlines<PaymentHash>,
+    subscriber_tx: &SubscriberTxSlot,
+) -> Result<(), Unhandled> {
+    let due_entries = deadlines.due_with_deadlines(now()?);
+    if due_entries.is_empty() {
         return Ok(());
     }
+    let due: Vec<PaymentHash> = due_entries.iter().map(|&(hash, _)| hash).collect();
     let node = Arc::clone(node);
     let result = invoices::expire_due_with(
         kv,
@@ -831,18 +1581,24 @@ async fn expire(
                     valid
                         .into_iter()
                         .map(|bolt11| {
-                            let lookup = node.inbound_payment_by_hash(&bolt11.payment_hash())?;
+                            let payment_hash = bolt11.payment_hash();
+                            let lookup = node
+                                .inbound_payment_by_hash(&payment_hash)
+                                .map_err(|source| (payment_hash, source))?;
                             Ok((bolt11, lookup))
                         })
                         .collect::<Result<Vec<_>, _>>()
                 })
                 .await
                 .map_err(BatchLookupError::Unfinished)?
-                .map_err(BatchLookupError::Payments)
+                .map_err(|(payment_hash, source)| BatchLookupError::Payments {
+                    failed: payment_hash,
+                    source,
+                })
         },
     )
     .await;
-    apply_expiry_outcomes(result, deadlines, sender)
+    apply_expiry_outcomes_slot(&due_entries, result, deadlines, subscriber_tx)
 }
 
 fn output_confirmation(output: &UnspentOutput) -> DepositConfirmation {
@@ -926,7 +1682,806 @@ struct LoopState {
     wallet_started_at_secs: u64,
 }
 
+fn phase2_backoff(step: u32) -> Duration {
+    let shift = step.saturating_sub(1).min(4);
+    let delay = PHASE2_RETRY_BASE.saturating_mul(1_u32 << shift);
+    delay.min(PHASE2_RETRY_CAP)
+}
+
+fn handle_phase2_error(
+    context: &str,
+    unhandled: Unhandled,
+    subscriber_tx: &SubscriberTxSlot,
+    end: &OnceLock<End>,
+    retry_needed: &mut bool,
+) {
+    if is_transient_unhandled(&unhandled) {
+        log::warn!("transient Phase 2 error ({context}): {unhandled}");
+        *retry_needed = true;
+    } else {
+        log::error!("permanent Phase 2 error ({context}): {unhandled}");
+        end_subscribers(end, subscriber_tx, End::Failed(Arc::new(unhandled)));
+    }
+}
+
+async fn flush_pending_finalizations(
+    activity: &ActivityStore,
+    pending_finalizations: &mut BTreeSet<[u8; 32]>,
+    subscriber_tx: &SubscriberTxSlot,
+    end: &OnceLock<End>,
+) -> bool {
+    let mut had_transient = false;
+    let ids: Vec<[u8; 32]> = pending_finalizations.iter().copied().collect();
+    for raw_id in ids {
+        match activity::finalize_ln_receive(activity, PaymentId(raw_id)).await {
+            Ok(()) => {
+                pending_finalizations.remove(&raw_id);
+            }
+            Err(err) => {
+                let mut transient = false;
+                handle_phase2_error(
+                    "finalize_ln_receive",
+                    Unhandled::Activity(err),
+                    subscriber_tx,
+                    end,
+                    &mut transient,
+                );
+                if transient {
+                    had_transient = true;
+                } else {
+                    pending_finalizations.remove(&raw_id);
+                }
+            }
+        }
+    }
+    had_transient
+}
+
+async fn flush_pending_onchain_finalizations(
+    node: &Arc<Node>,
+    activity: &ActivityStore,
+    pending_onchain_finalizations: &mut HashSet<ActivityId>,
+    subscriber_tx: &SubscriberTxSlot,
+    end: &OnceLock<End>,
+) -> bool {
+    let mut had_transient = false;
+    let ids: Vec<ActivityId> = pending_onchain_finalizations.iter().copied().collect();
+    for id in ids {
+        let res = match id {
+            ActivityId::AnchorBump(txid) => activity::finalize_anchor_bump(activity, txid)
+                .await
+                .map(|()| activity::ChannelCloseFinalization::Completed),
+            ActivityId::ChannelClose(channel_id) => {
+                activity::finalize_channel_close(node, activity, channel_id).await
+            }
+            ActivityId::OnchainDeposit(payment_id) => {
+                activity::finalize_onchain_deposit(activity, payment_id)
+                    .await
+                    .map(|()| activity::ChannelCloseFinalization::Completed)
+            }
+            ActivityId::LnReceive(_)
+            | ActivityId::LnSend(_)
+            | ActivityId::OnchainSend(_)
+            | ActivityId::SpliceIn(_)
+            | ActivityId::Unattributed(_) => {
+                pending_onchain_finalizations.remove(&id);
+                continue;
+            }
+        };
+        match res {
+            Ok(activity::ChannelCloseFinalization::Completed) => {
+                pending_onchain_finalizations.remove(&id);
+            }
+            Ok(activity::ChannelCloseFinalization::Deferred) => {
+                had_transient = true;
+            }
+            Err(err) => {
+                let mut transient = false;
+                handle_phase2_error(
+                    "finalize_onchain_entries",
+                    Unhandled::Activity(err),
+                    subscriber_tx,
+                    end,
+                    &mut transient,
+                );
+                if transient {
+                    had_transient = true;
+                } else {
+                    pending_onchain_finalizations.remove(&id);
+                }
+            }
+        }
+    }
+    had_transient
+}
+
+async fn flush_pending_broadcasts(
+    node: &Arc<Node>,
+    pending_broadcasts: &mut BTreeSet<(OnchainSendId, [u8; 32], u32)>,
+    subscriber_tx: &SubscriberTxSlot,
+    end: &OnceLock<End>,
+) -> bool {
+    let mut had_transient = false;
+    let items: Vec<(OnchainSendId, [u8; 32], u32)> = pending_broadcasts.iter().copied().collect();
+    for key @ (id, pid_bytes, version) in items {
+        let op_id = OnchainOperationId {
+            payment_id: PaymentId(pid_bytes),
+            version,
+        };
+        let node_ref = Arc::clone(node);
+        let res = Handle::current()
+            .spawn_blocking(move || onchain_sends::broadcast_prepared_on_node(&node_ref, id, op_id))
+            .await;
+        match res {
+            Ok(Ok(())) => {
+                pending_broadcasts.remove(&key);
+            }
+            Ok(Err(err)) => {
+                let mut transient = false;
+                handle_phase2_error(
+                    "broadcast_prepared",
+                    Unhandled::OnchainSend(err),
+                    subscriber_tx,
+                    end,
+                    &mut transient,
+                );
+                if transient {
+                    had_transient = true;
+                } else {
+                    pending_broadcasts.remove(&key);
+                }
+            }
+            Err(join) => {
+                let mut transient = false;
+                handle_phase2_error(
+                    "broadcast_prepared",
+                    Unhandled::OnchainSend(SettleError::Ask { id, source: join }),
+                    subscriber_tx,
+                    end,
+                    &mut transient,
+                );
+                if transient {
+                    had_transient = true;
+                } else {
+                    pending_broadcasts.remove(&key);
+                }
+            }
+        }
+    }
+    had_transient
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "runs Phase 2 post-commit open-send settling, splice-in drive, checkpoint, and reconcile"
+)]
+async fn run_phase2_post_commit_work(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    state: &mut LoopState,
+    subscriber_tx: &SubscriberTxSlot,
+    end: &OnceLock<End>,
+    pending_finalizations: &mut BTreeSet<[u8; 32]>,
+    pending_onchain_finalizations: &mut HashSet<ActivityId>,
+    pending_broadcasts: &mut BTreeSet<(OnchainSendId, [u8; 32], u32)>,
+    needs_settle: &mut bool,
+    needs_drive: &mut bool,
+    startup_ln_receives_finalized: &mut bool,
+    startup_onchain_finalized: &mut bool,
+    activity_step: PostEventActivityStep,
+) -> bool {
+    let mut had_transient = false;
+    if !pending_finalizations.is_empty()
+        && flush_pending_finalizations(&state.activity, pending_finalizations, subscriber_tx, end)
+            .await
+    {
+        had_transient = true;
+    }
+    if !pending_onchain_finalizations.is_empty()
+        && flush_pending_onchain_finalizations(
+            node,
+            &state.activity,
+            pending_onchain_finalizations,
+            subscriber_tx,
+            end,
+        )
+        .await
+    {
+        had_transient = true;
+    }
+    if !pending_broadcasts.is_empty()
+        && flush_pending_broadcasts(node, pending_broadcasts, subscriber_tx, end).await
+    {
+        had_transient = true;
+    }
+    if *needs_settle {
+        let mut send_events = Vec::new();
+        let mut broadcasts = Vec::new();
+        let res = onchain_sends::settle_open_sends_phase2(
+            node,
+            kv,
+            &state.activity,
+            &mut send_events,
+            &mut broadcasts,
+        )
+        .await;
+        // Broadcast partial events and capture deferred broadcasts even when a later send errors.
+        for send_event in send_events {
+            broadcast_event(subscriber_tx, WalletEvent::from(send_event));
+        }
+        for (id, op_id) in broadcasts {
+            pending_broadcasts.insert((id, op_id.payment_id.0, op_id.version));
+        }
+        match res {
+            Ok(()) => {
+                *needs_settle = false;
+            }
+            Err(err) => {
+                let mut transient = false;
+                handle_phase2_error(
+                    "settle_open_sends",
+                    Unhandled::OnchainSend(err),
+                    subscriber_tx,
+                    end,
+                    &mut transient,
+                );
+                if transient {
+                    had_transient = true;
+                } else {
+                    *needs_settle = false;
+                }
+            }
+        }
+        if !pending_broadcasts.is_empty()
+            && flush_pending_broadcasts(node, pending_broadcasts, subscriber_tx, end).await
+        {
+            had_transient = true;
+        }
+    }
+    while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
+        broadcast_event(subscriber_tx, WalletEvent::from(send_event));
+    }
+    if *needs_drive {
+        match splice_in::drive(node, kv, &state.activity, &mut state.driver).await {
+            Ok(maybe_event) => {
+                if let Some(splice_event) = maybe_event {
+                    broadcast_event(subscriber_tx, WalletEvent::from(splice_event));
+                }
+                *needs_drive = false;
+            }
+            Err(err) => {
+                let mut transient = false;
+                handle_phase2_error(
+                    "splice_in_drive",
+                    Unhandled::SpliceIn(err),
+                    subscriber_tx,
+                    end,
+                    &mut transient,
+                );
+                if transient {
+                    had_transient = true;
+                } else {
+                    *needs_drive = false;
+                }
+            }
+        }
+    }
+    if state.activity.index_snapshot().await.index_ready {
+        if !*startup_ln_receives_finalized {
+            match activity::finalize_committed_ln_receives(node, &state.activity).await {
+                Ok(()) => {
+                    *startup_ln_receives_finalized = true;
+                }
+                Err(err) => {
+                    let unhandled = match err {
+                        ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
+                        ActivityHookError::Store(source) => Unhandled::Activity(source),
+                    };
+                    let mut transient = false;
+                    handle_phase2_error(
+                        "finalize_committed_ln_receives",
+                        unhandled,
+                        subscriber_tx,
+                        end,
+                        &mut transient,
+                    );
+                    if transient {
+                        had_transient = true;
+                    } else {
+                        *startup_ln_receives_finalized = true;
+                    }
+                }
+            }
+        }
+        if !*startup_onchain_finalized {
+            match activity::finalize_committed_onchain_activity(node, &state.activity).await {
+                Ok(activity::StartupOnchainFinalization::Completed) => {
+                    *startup_onchain_finalized = true;
+                }
+                Ok(activity::StartupOnchainFinalization::Deferred) => {
+                    had_transient = true;
+                }
+                Err(err) => {
+                    let unhandled = match err {
+                        ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
+                        ActivityHookError::Store(source) => Unhandled::Activity(source),
+                    };
+                    let mut transient = false;
+                    handle_phase2_error(
+                        "finalize_committed_onchain_activity",
+                        unhandled,
+                        subscriber_tx,
+                        end,
+                        &mut transient,
+                    );
+                    if transient {
+                        had_transient = true;
+                    } else {
+                        *startup_onchain_finalized = true;
+                    }
+                }
+            }
+        }
+    } else {
+        state.index_scan.spawn(
+            &Handle::current(),
+            state.activity.clone(),
+            "activity index scan retry",
+        );
+    }
+    let run_checkpoint = !matches!(activity_step, PostEventActivityStep::None);
+    let triggers_reconcile = matches!(activity_step, PostEventActivityStep::CheckpointAndReconcile);
+    if run_checkpoint
+        && let Err(err) = state
+            .activity
+            .run_checkpoint_step(state.max_activity_entries, activity::unix_now_secs())
+            .await
+    {
+        log::warn!("activity checkpoint step failed: {err}");
+    }
+    if triggers_reconcile {
+        match balance::reconcile_balance_snapshot(
+            node,
+            kv,
+            &state.hand_offs,
+            state.splice_in_config,
+        )
+        .await
+        {
+            Ok(snapshot) => {
+                if let Err(err) = activity::reconcile_after_ack(
+                    node,
+                    kv,
+                    &state.activity,
+                    snapshot,
+                    state.wallet_started_at_secs,
+                    &mut state.pending_reconcile_candidate,
+                    activity::unix_now_secs(),
+                )
+                .await
+                {
+                    log::warn!("activity settled reconciliation failed: {err}");
+                }
+            }
+            Err(err) => {
+                log::warn!("reading balance snapshot for activity reconciliation failed: {err}");
+            }
+        }
+    }
+    had_transient
+}
+
+/// Phase 2 post-commit worker. Stays alive across both transient and permanent errors (closing
+/// `subscriber_tx` on permanent errors so `EventsEnded` / HTTP 503 fires immediately) and exits
+/// cleanly only on `phase2_rx` EOF during shutdown.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single Phase 2 worker loop coordinating drains, broadcasts, settling, drive, expiry, and retries"
+)]
+async fn handle_phase2(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    activity: ActivityStore,
+    initial_deadlines: Vec<(PaymentHash, Duration)>,
+    hand_offs: HandOffs,
+    index_scan: IndexScanTask,
+    max_activity_entries: MaxActivityEntries,
+    queued_onchain_send_events: mpsc::UnboundedReceiver<OnchainSendEvent>,
+    seen_deposits: HashMap<Txid, DepositConfirmation>,
+    splice_events: Vec<SpliceInEvent>,
+    wallet_started_at_secs: u64,
+    driver: Driver,
+    subscriber_tx: SubscriberTxSlot,
+    end: Arc<OnceLock<End>>,
+    splice_watch_pending: Arc<AtomicBool>,
+    mut phase2_rx: mpsc::UnboundedReceiver<PostEventWork>,
+    mut new_deadlines: mpsc::Receiver<(PaymentHash, Duration)>,
+) -> Result<(), Unhandled> {
+    let mut deadlines = Deadlines::default();
+    for (payment_hash, deadline) in initial_deadlines {
+        deadlines.add(payment_hash, deadline);
+    }
+    let splice_in_config = driver.config;
+    let index_ready_notify = index_scan.ready_notifier();
+    let mut state = LoopState {
+        activity,
+        deadlines,
+        driver,
+        hand_offs,
+        index_scan,
+        max_activity_entries,
+        pending_reconcile_candidate: None,
+        queued_onchain_send_events,
+        seen_deposits,
+        splice_in_config,
+        wallet_started_at_secs,
+    };
+    for splice_event in splice_events {
+        broadcast_event(&subscriber_tx, WalletEvent::from(splice_event));
+    }
+
+    let mut pending_finalizations = BTreeSet::new();
+    let mut pending_onchain_finalizations = HashSet::new();
+    let mut pending_broadcasts = BTreeSet::new();
+    let mut needs_settle = false;
+    let mut needs_drive = true;
+    let mut startup_ln_receives_finalized = false;
+    let mut startup_onchain_finalized = false;
+    let mut retry_step: u32 = 0;
+    let mut expiry_retry_step: u32 = 0;
+    let mut expiry_retry_at: Option<tokio::time::Instant> = None;
+    let mut draining = false;
+
+    let had_transient = run_phase2_post_commit_work(
+        node,
+        kv,
+        &mut state,
+        &subscriber_tx,
+        &end,
+        &mut pending_finalizations,
+        &mut pending_onchain_finalizations,
+        &mut pending_broadcasts,
+        &mut needs_settle,
+        &mut needs_drive,
+        &mut startup_ln_receives_finalized,
+        &mut startup_onchain_finalized,
+        PostEventActivityStep::None,
+    )
+    .await;
+    if had_transient {
+        retry_step = 1;
+    }
+
+    loop {
+        if draining {
+            match phase2_rx.recv().await {
+                Some(PostEventWork::Commit(commit)) => {
+                    if let Some(claim_id) = commit.finalize_ln_receive {
+                        pending_finalizations.insert(claim_id.0);
+                        let _ = flush_pending_finalizations(
+                            &state.activity,
+                            &mut pending_finalizations,
+                            &subscriber_tx,
+                            &end,
+                        )
+                        .await;
+                    }
+                    if !commit.finalize_onchain_entries.is_empty() {
+                        pending_onchain_finalizations.extend(commit.finalize_onchain_entries);
+                        let _ = flush_pending_onchain_finalizations(
+                            node,
+                            &state.activity,
+                            &mut pending_onchain_finalizations,
+                            &subscriber_tx,
+                            &end,
+                        )
+                        .await;
+                    }
+                    for item in commit.items {
+                        if let PostEventItem::WalletEvent(event) = item {
+                            broadcast_event(&subscriber_tx, event);
+                        }
+                    }
+                    while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
+                        broadcast_event(&subscriber_tx, WalletEvent::from(send_event));
+                    }
+                }
+                Some(PostEventWork::Drain(ack_tx)) => {
+                    let _ = ack_tx.send(());
+                }
+                Some(PostEventWork::SpliceWatchChanged) => {
+                    splice_watch_pending.store(false, Ordering::Release);
+                }
+                None => {
+                    while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
+                        broadcast_event(&subscriber_tx, WalletEvent::from(send_event));
+                    }
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+
+        // First on every pass, so a run of ready events cannot hold an expiry back.
+        let expiry_backoff_active =
+            expiry_retry_at.is_some_and(|at| at > tokio::time::Instant::now());
+        if !expiry_backoff_active {
+            expiry_retry_at = None;
+            match expire_slot(node, kv, &mut state.deadlines, &subscriber_tx).await {
+                Ok(()) => {
+                    expiry_retry_step = 0;
+                }
+                Err(err) => {
+                    let mut expiry_transient = false;
+                    handle_phase2_error("expire", err, &subscriber_tx, &end, &mut expiry_transient);
+                    if expiry_transient {
+                        expiry_retry_step = expiry_retry_step.saturating_add(1);
+                        expiry_retry_at =
+                            Some(tokio::time::Instant::now() + phase2_backoff(expiry_retry_step));
+                    } else {
+                        expiry_retry_step = 0;
+                    }
+                }
+            }
+        }
+        let expiry_wait = if let Some(retry_at) = expiry_retry_at {
+            // Backoff wins over already-past deadlines so transient expiry errors cannot spin.
+            Some(retry_at.saturating_duration_since(tokio::time::Instant::now()))
+        } else {
+            match now() {
+                Ok(ts) => state.deadlines.wait(ts),
+                Err(err) => {
+                    let mut clock_transient = false;
+                    handle_phase2_error("clock", err, &subscriber_tx, &end, &mut clock_transient);
+                    None
+                }
+            }
+        };
+        let retry_wait = (retry_step > 0).then(|| phase2_backoff(retry_step));
+        let sleep_wait = match (expiry_wait, retry_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+
+        tokio::select! {
+            biased;
+            work = phase2_rx.recv() => {
+                let Some(work) = work else {
+                    while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
+                        broadcast_event(&subscriber_tx, WalletEvent::from(send_event));
+                    }
+                    return Ok(());
+                };
+                match work {
+                    PostEventWork::Drain(ack_tx) => {
+                        draining = true;
+                        let _ = ack_tx.send(());
+                    }
+                    PostEventWork::SpliceWatchChanged => {
+                        splice_watch_pending.store(false, Ordering::Release);
+                        needs_settle = true;
+                        let had_transient = run_phase2_post_commit_work(
+                            node,
+                            kv,
+                            &mut state,
+                            &subscriber_tx,
+                            &end,
+                            &mut pending_finalizations,
+                            &mut pending_onchain_finalizations,
+                            &mut pending_broadcasts,
+                            &mut needs_settle,
+                            &mut needs_drive,
+                            &mut startup_ln_receives_finalized,
+                            &mut startup_onchain_finalized,
+                            PostEventActivityStep::CheckpointAndReconcile,
+                        )
+                        .await;
+                        retry_step = if had_transient { retry_step.saturating_add(1) } else { 0 };
+                    }
+                    PostEventWork::Commit(commit) => {
+                        let mut had_transient = false;
+                        if let Some(claim_id) = commit.finalize_ln_receive {
+                            pending_finalizations.insert(claim_id.0);
+                            if flush_pending_finalizations(
+                                &state.activity,
+                                &mut pending_finalizations,
+                                &subscriber_tx,
+                                &end,
+                            )
+                            .await
+                            {
+                                had_transient = true;
+                            }
+                        }
+                        if !commit.finalize_onchain_entries.is_empty() {
+                            pending_onchain_finalizations.extend(commit.finalize_onchain_entries);
+                            if flush_pending_onchain_finalizations(
+                                node,
+                                &state.activity,
+                                &mut pending_onchain_finalizations,
+                                &subscriber_tx,
+                                &end,
+                            )
+                            .await
+                            {
+                                had_transient = true;
+                            }
+                        }
+                        if let Some(payment_hash) = commit.remove_deadline {
+                            state.deadlines.remove(payment_hash);
+                        }
+                        if let Some(txs) = commit.onchain_synced_txs {
+                            let node_for_unspent = Arc::clone(node);
+                            match Handle::current()
+                                .spawn_blocking(move || {
+                                    node_for_unspent.onchain_payment().list_unspent()
+                                })
+                                .await
+                            {
+                                Ok(unspent) => {
+                                    // Before splice-in events: spec 03 orders `onchain_received` first.
+                                    for (txid, status) in detect_onchain_received(
+                                        &mut state.seen_deposits,
+                                        &txs,
+                                        &unspent,
+                                    ) {
+                                        broadcast_event(
+                                            &subscriber_tx,
+                                            WalletEvent::OnchainReceived { txid, status },
+                                        );
+                                    }
+                                }
+                                Err(join) => {
+                                    handle_phase2_error(
+                                        "list_unspent",
+                                        Unhandled::ListUnspent(join),
+                                        &subscriber_tx,
+                                        &end,
+                                        &mut had_transient,
+                                    );
+                                }
+                            }
+                        }
+                        for item in commit.items {
+                            match item {
+                                PostEventItem::BroadcastPrepared { id, op_id } => {
+                                    pending_broadcasts.insert((
+                                        id,
+                                        op_id.payment_id.0,
+                                        op_id.version,
+                                    ));
+                                }
+                                PostEventItem::WalletEvent(event) => {
+                                    broadcast_event(&subscriber_tx, event);
+                                }
+                            }
+                        }
+                        if commit.settle_open_sends {
+                            needs_settle = true;
+                        }
+                        if commit.run_splice_in_drive {
+                            needs_drive = true;
+                        }
+                        let post_transient = run_phase2_post_commit_work(
+                            node,
+                            kv,
+                            &mut state,
+                            &subscriber_tx,
+                            &end,
+                            &mut pending_finalizations,
+                            &mut pending_onchain_finalizations,
+                            &mut pending_broadcasts,
+                            &mut needs_settle,
+                            &mut needs_drive,
+                            &mut startup_ln_receives_finalized,
+                            &mut startup_onchain_finalized,
+                            commit.activity_step,
+                        )
+                        .await;
+                        had_transient |= post_transient;
+                        retry_step = if had_transient { retry_step.saturating_add(1) } else { 0 };
+                    }
+                }
+            }
+            Some(send_event) = state.queued_onchain_send_events.recv() => {
+                broadcast_event(&subscriber_tx, WalletEvent::from(send_event));
+            }
+            Some((payment_hash, deadline)) = new_deadlines.recv() => {
+                state.deadlines.add(payment_hash, deadline);
+            }
+            () = index_ready_notify.notified(), if !startup_ln_receives_finalized || !startup_onchain_finalized => {
+                let had_transient = run_phase2_post_commit_work(
+                    node,
+                    kv,
+                    &mut state,
+                    &subscriber_tx,
+                    &end,
+                    &mut pending_finalizations,
+                    &mut pending_onchain_finalizations,
+                    &mut pending_broadcasts,
+                    &mut needs_settle,
+                    &mut needs_drive,
+                    &mut startup_ln_receives_finalized,
+                    &mut startup_onchain_finalized,
+                    PostEventActivityStep::None,
+                )
+                .await;
+                retry_step = if had_transient { retry_step.saturating_add(1) } else { 0 };
+            }
+            () = tokio::time::sleep(sleep_wait.unwrap_or_default()), if sleep_wait.is_some() => {
+                if retry_step > 0 {
+                    let had_transient = run_phase2_post_commit_work(
+                        node,
+                        kv,
+                        &mut state,
+                        &subscriber_tx,
+                        &end,
+                        &mut pending_finalizations,
+                        &mut pending_onchain_finalizations,
+                        &mut pending_broadcasts,
+                        &mut needs_settle,
+                        &mut needs_drive,
+                        &mut startup_ln_receives_finalized,
+                        &mut startup_onchain_finalized,
+                        PostEventActivityStep::None,
+                    )
+                    .await;
+                    retry_step = if had_transient { retry_step.saturating_add(1) } else { 0 };
+                }
+            }
+            starting = state.driver.queued() => {
+                match splice_in::start(node, kv, &state.activity, &mut state.driver, starting).await {
+                    Ok(Some(splice_event)) => {
+                        broadcast_event(&subscriber_tx, WalletEvent::from(splice_event));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let mut transient = false;
+                        handle_phase2_error(
+                            "splice_in_start",
+                            Unhandled::SpliceIn(err),
+                            &subscriber_tx,
+                            &end,
+                            &mut transient,
+                        );
+                        if transient {
+                            needs_drive = true;
+                            retry_step = retry_step.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Waits for Phase 2's `work` to end, records `End::Stopped` (or `End::Failed` on panic/error)
+/// before closing `subscriber_tx_slot`, and returns `true` iff `work` exited `Ok(Ok(()))`.
+async fn run_phase2(
+    work: JoinHandle<Result<(), Unhandled>>,
+    subscriber_tx: SubscriberTxSlot,
+    end: Arc<OnceLock<End>>,
+) -> bool {
+    let (ended, clean) = match work.await {
+        Err(source) => (
+            End::Failed(Arc::new(Unhandled::LoopUnfinished(source))),
+            false,
+        ),
+        Ok(Err(unhandled)) => (End::Failed(Arc::new(unhandled)), false),
+        Ok(Ok(())) => (End::Stopped, true),
+    };
+    end_subscribers(&end, &subscriber_tx, ended);
+    clean
+}
+
 /// The loop's work from start to stop; it ends, with why, only on a failure.
+#[cfg(test)]
+#[expect(
+    dead_code,
+    reason = "retained for legacy unit tests while EventQueue remains"
+)]
 async fn handle(
     node: &Arc<Node>,
     kv: &KvStore,
@@ -936,6 +2491,7 @@ async fn handle(
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
 ) -> Result<(), Unhandled> {
+    let slot = Arc::new(Mutex::new(Some(sender.clone())));
     let mut deadlines = Deadlines::default();
     for (payment_hash, deadline) in startup.deadlines {
         deadlines.add(payment_hash, deadline);
@@ -964,10 +2520,8 @@ async fn handle(
         let _ = sender.send(WalletEvent::from(splice_event));
     }
     loop {
-        // First on every pass, so a run of ready events cannot hold an expiry back.
-        expire(node, kv, &mut state.deadlines, sender).await?;
+        expire_slot(node, kv, &mut state.deadlines, &slot).await?;
         let wait = state.deadlines.wait(now()?);
-        // Told to stop only between events, so no record is half done when the node stops.
         let event = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(()),
@@ -1015,6 +2569,7 @@ fn triggers_activity_reconcile(event: &Event) -> bool {
 }
 
 /// Applies `event` to the wallet, then calls `acknowledge`, unless applying it failed.
+#[cfg(test)]
 async fn on_event(
     node: &Arc<Node>,
     kv: &KvStore,
@@ -1125,22 +2680,6 @@ async fn on_event(
         }
     }
     Ok(())
-}
-
-/// Waits for the loop's `work` to end, then records how before `sender` drops, so every
-/// subscriber that sees the end finds why; a panic in `work` is kept as its end, not resumed.
-async fn run(
-    work: JoinHandle<Result<(), Unhandled>>,
-    sender: broadcast::Sender<WalletEvent>,
-    end: Arc<OnceLock<End>>,
-) {
-    let ended = match work.await {
-        Err(source) => End::Failed(Arc::new(Unhandled::LoopUnfinished(source))),
-        Ok(Err(unhandled)) => End::Failed(Arc::new(unhandled)),
-        Ok(Ok(())) => End::Stopped,
-    };
-    let _ = end.set(ended);
-    drop(sender);
 }
 
 impl Wallet {
@@ -1404,16 +2943,27 @@ mod tests {
     where
         F: Future<Output = Result<(), Unhandled>> + Send + 'static,
     {
-        let end = Arc::new(OnceLock::new());
-        let (sender, template) = broadcast::channel(BACKLOG);
+        let channels = EventChannels::new();
         let (stop, stopping) = watch::channel(false);
+        let mut phase2_rx = channels.phase2_rx;
+        tokio::spawn(async move {
+            while phase2_rx.recv().await.is_some() {}
+            let _ = stop.send(true);
+        });
         let (deadlines, _) = mpsc::channel(DEADLINE_CAPACITY);
-        let task = tokio::spawn(run(tokio::spawn(work(stopping)), sender, Arc::clone(&end)));
+        let task = tokio::spawn(run_phase2(
+            tokio::spawn(work(stopping)),
+            channels.subscriber_tx_slot,
+            Arc::clone(&channels.end),
+        ));
         Events {
-            running: Some(Running { task, stop }),
+            running: Some(Running {
+                phase2_tx_slot: channels.phase2_tx_slot,
+                task,
+            }),
             deadlines,
-            end,
-            template,
+            end: channels.end,
+            template: channels.template,
         }
     }
 
@@ -1539,7 +3089,10 @@ mod tests {
         let mut subscription = Subscription(template.resubscribe());
         let mut deadlines = Deadlines::default();
 
+        let past_b = Duration::from_secs(10);
+        let past_c = Duration::from_secs(20);
         apply_expiry_outcomes(
+            &[(hash_a, past_b), (hash_open, past_c)],
             Ok(vec![
                 (hash_a, ExpiryOutcome::Expired),
                 (hash_open, ExpiryOutcome::Open(later)),
@@ -1559,14 +3112,16 @@ mod tests {
             })
         );
         assert_eq!(
-            deadlines.due(later + Duration::from_secs(1)),
-            vec![hash_open]
+            deadlines.due_with_deadlines(later + Duration::from_secs(1)),
+            vec![(hash_open, later)]
         );
 
         let err = apply_expiry_outcomes(
+            &[(hash_b, past_b), (hash_c, past_c)],
             Err(ExpireBatchError::Failed {
+                failed: hash_b,
                 payment_hashes: vec![hash_b, hash_c],
-                source: RecordError::Payments(NodeError::NotRunning),
+                source: Box::new(RecordError::Payments(NodeError::NotRunning)),
             }),
             &mut deadlines,
             &sender,
@@ -1575,15 +3130,24 @@ mod tests {
         assert!(matches!(
             &err,
             Unhandled::Expiry {
+                failed,
                 payment_hashes,
-                source: RecordError::Payments(NodeError::NotRunning),
-            } if payment_hashes == &[hash_b, hash_c]
+                source,
+            } if failed == &hash_b
+                && payment_hashes == &[hash_b, hash_c]
+                && matches!(**source, RecordError::Payments(NodeError::NotRunning))
         ));
+        // Transient error restores every due hash with its original deadline.
+        assert_eq!(
+            deadlines.due_with_deadlines(past_c + Duration::from_secs(1)),
+            vec![(hash_b, past_b), (hash_c, past_c)]
+        );
         let rendered = err.to_string();
         assert!(rendered.contains(&hash_b.to_string()), "{rendered}");
         assert!(rendered.contains(&hash_c.to_string()), "{rendered}");
 
         let unfinished = apply_expiry_outcomes(
+            &[(hash_a, past_b), (hash_b, past_c)],
             Err(ExpireBatchError::Unfinished {
                 payment_hashes: vec![hash_a, hash_b],
                 source: crate::cancelled(),
@@ -1597,11 +3161,51 @@ mod tests {
             Unhandled::ExpiryUnfinished { payment_hashes, .. }
                 if payment_hashes == &[hash_a, hash_b]
         ));
+        // Cancelled join is transient, so both due hashes are restored.
+        assert_eq!(
+            deadlines.due_with_deadlines(past_c + Duration::from_secs(1)),
+            vec![(hash_a, past_b), (hash_b, past_c)]
+        );
         let rendered = unfinished.to_string();
         assert!(rendered.contains(&hash_a.to_string()), "{rendered}");
         assert!(rendered.contains(&hash_b.to_string()), "{rendered}");
         drop(sender);
         assert_eq!(runtime.block_on(subscription.next()), Next::Ended);
+    }
+
+    #[test]
+    fn phase3_permanent_expiry_error_restores_all_but_failed_hash() {
+        let hash_b = PaymentHash([2; 32]);
+        let hash_c = PaymentHash([3; 32]);
+        let past_b = Duration::from_secs(10);
+        let past_c = Duration::from_secs(20);
+        let (sender, _template) = broadcast::channel::<WalletEvent>(BACKLOG);
+        let mut deadlines = Deadlines::default();
+
+        let perm = apply_expiry_outcomes(
+            &[(hash_b, past_b), (hash_c, past_c)],
+            Err(ExpireBatchError::Failed {
+                failed: hash_b,
+                payment_hashes: vec![hash_b, hash_c],
+                source: Box::new(RecordError::Payments(NodeError::CorruptPaymentRecord)),
+            }),
+            &mut deadlines,
+            &sender,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &perm,
+            Unhandled::Expiry {
+                failed,
+                source,
+                ..
+            } if failed == &hash_b
+                && matches!(**source, RecordError::Payments(NodeError::CorruptPaymentRecord))
+        ));
+        assert_eq!(
+            deadlines.due_with_deadlines(past_c + Duration::from_secs(1)),
+            vec![(hash_c, past_c)]
+        );
     }
 
     #[test]
@@ -1748,6 +3352,14 @@ mod tests {
     impl ActivitySource for NoopSource {
         fn best_block_height(&self) -> u32 {
             0
+        }
+
+        fn is_claim_committed(
+            &self,
+            _payment_hash: PaymentHash,
+            _claim_id: PaymentId,
+        ) -> Result<bool, NodeError> {
+            Ok(false)
         }
 
         fn list_balances(&self) -> tender_ldk_engine::BalanceDetails {
@@ -2969,4 +4581,231 @@ mod tests {
             })
         );
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives Phase 2 with a fault-counting store for transient read and removal failures"
+    )]
+    fn assert_phase2_expiry_retries_once_without_spinning(fail_removal: bool) {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::kv::Capacity;
+
+        struct CountingFaultStore {
+            memory: Arc<Memory>,
+            fail_read_key: Option<(String, String)>,
+            fail_remove_key: Option<(String, String)>,
+            fail_once: AtomicBool,
+            target_attempts: AtomicUsize,
+            first_attempt: Arc<tokio::sync::Notify>,
+        }
+
+        impl KVStoreSync for CountingFaultStore {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                if let Some((ref fs, ref fk)) = self.fail_read_key
+                    && s == fs
+                    && k == fk
+                {
+                    let n = self.target_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        self.first_attempt.notify_one();
+                    }
+                    if self.fail_once.swap(false, Ordering::SeqCst) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "transient invoice read failure",
+                        ));
+                    }
+                }
+                self.memory.read(p, s, k)
+            }
+
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                self.memory.write(p, s, k, buf)
+            }
+
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                if let Some((ref fs, ref fk)) = self.fail_remove_key
+                    && s == fs
+                    && k == fk
+                {
+                    let n = self.target_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        self.first_attempt.notify_one();
+                    }
+                    if self.fail_once.swap(false, Ordering::SeqCst) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "transient open_invoice remove failure",
+                        ));
+                    }
+                }
+                self.memory.remove(p, s, k, lazy)
+            }
+
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+
+        impl PaginatedKVStoreSync for CountingFaultStore {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let now_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let past_ts = UNIX_EPOCH + now_ts - Duration::from_hours(6);
+            let hash_a = PaymentHash([0xa1; 32]);
+            let hash_b = PaymentHash([0xa2; 32]);
+            let hash_c = PaymentHash([0xa3; 32]);
+            let key_b = kv::payment_hash_key(hash_b);
+
+            let first_attempt = Arc::new(tokio::sync::Notify::new());
+            let memory = Arc::new(Memory::default());
+            let store = Arc::new(CountingFaultStore {
+                memory: Arc::clone(&memory),
+                fail_read_key: (!fail_removal)
+                    .then(|| (kv::INVOICES_SECONDARY.into(), key_b.clone())),
+                fail_remove_key: fail_removal.then(|| (kv::OPEN_INVOICES_SECONDARY.into(), key_b)),
+                fail_once: AtomicBool::new(true),
+                target_attempts: AtomicUsize::new(0),
+                first_attempt: Arc::clone(&first_attempt),
+            });
+            let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&store)));
+            let secp = tender_ldk_engine::bitcoin::secp256k1::Secp256k1::new();
+            let secret_key =
+                tender_ldk_engine::bitcoin::secp256k1::SecretKey::from_slice(&[0x55; 32]).unwrap();
+            let mut initial_deadlines = Vec::new();
+            for (idx, hash) in [(0_u8, hash_a), (1_u8, hash_b), (2_u8, hash_c)] {
+                let bolt11 = tender_ldk_engine::lightning_invoice::InvoiceBuilder::new(
+                    tender_ldk_engine::lightning_invoice::Currency::Regtest,
+                )
+                .description(format!("expire-retry-{idx}"))
+                .payment_hash(hash)
+                .payment_secret(tender_ldk_engine::lightning_types::payment::PaymentSecret(
+                    [0x60 + idx; 32],
+                ))
+                .timestamp(past_ts + Duration::from_secs(u64::from(idx)))
+                .min_final_cltv_expiry_delta(144)
+                .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &secret_key))
+                .unwrap();
+                let ends = tender_core::invoice::deadline(bolt11.expires_at().unwrap()).unwrap();
+                invoices::record(&kv, &bolt11, Capacity::Existing)
+                    .await
+                    .unwrap();
+                initial_deadlines.push((hash, ends));
+            }
+
+            let activity = ActivityStore::new(kv.clone());
+            let node = offline_node();
+            let channels = EventChannels::new();
+            let mut sub = Subscription(channels.template.resubscribe());
+            let config = SpliceInConfig {
+                lsp: node.node_id(),
+                max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+                max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            };
+            let mut events = Events::start(
+                &Handle::current(),
+                node,
+                kv.clone(),
+                StartupState {
+                    activity,
+                    channels,
+                    deadlines: initial_deadlines,
+                    hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+                    index_scan: IndexScanTask::default(),
+                    max_activity_entries: MaxActivityEntries::default(),
+                    queued_onchain_send_events: kv.onchain_sends.attach_events(),
+                    seen_deposits: HashMap::new(),
+                    splice_events: Vec::new(),
+                    wallet_started_at_secs: 0,
+                },
+                config,
+                SpliceSlot::default(),
+            );
+
+            // Wait for the first expiry attempt to run and hit the injected fault.
+            tokio::time::timeout(Duration::from_secs(5), first_attempt.notified())
+                .await
+                .expect("first expiry attempt did not run");
+            // Sleep well below PHASE2_RETRY_BASE (250 ms): backoff must win over already-past
+            // deadlines, so no 1 ms retry spin occurs.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(
+                store.target_attempts.load(Ordering::SeqCst),
+                1,
+                "expiry retry spun before backoff elapsed"
+            );
+            assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+            if fail_removal {
+                // `a` was already removed from open_invoices before `b`'s removal failed.
+                assert_eq!(kv.read_open_invoice(hash_a).await.unwrap(), None);
+                assert!(kv.read_open_invoice(hash_b).await.unwrap().is_some());
+                assert!(kv.read_open_invoice(hash_c).await.unwrap().is_some());
+            }
+
+            // After PHASE2_RETRY_BASE, retry runs once and emits InvoiceExpired once per invoice.
+            let mut emitted = Vec::new();
+            for _ in 0..3 {
+                let next = tokio::time::timeout(Duration::from_secs(5), sub.next())
+                    .await
+                    .expect("timed out waiting for retried InvoiceExpired");
+                match next {
+                    Next::Event(ev) => emitted.push(ev),
+                    other => panic!("unexpected event stream state: {other:?}"),
+                }
+            }
+            assert_eq!(
+                emitted,
+                vec![
+                    WalletEvent::InvoiceExpired {
+                        payment_hash: hash_a
+                    },
+                    WalletEvent::InvoiceExpired {
+                        payment_hash: hash_b
+                    },
+                    WalletEvent::InvoiceExpired {
+                        payment_hash: hash_c
+                    },
+                ]
+            );
+            assert_eq!(store.target_attempts.load(Ordering::SeqCst), 2);
+            for hash in [hash_a, hash_b, hash_c] {
+                assert_eq!(kv.read_open_invoice(hash).await.unwrap(), None);
+            }
+
+            // No duplicate emissions or extra attempts after the retry succeeds.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(store.target_attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(sub.0.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+            if let Some(end) = events.end() {
+                end.await;
+            }
+        });
+    }
+
+    #[test]
+    fn phase2_expiry_transient_read_error_retries_with_backoff_and_emits_once() {
+        assert_phase2_expiry_retries_once_without_spinning(false);
+    }
+
+    #[test]
+    fn phase2_expiry_transient_removal_error_retries_with_backoff_and_emits_all_once() {
+        assert_phase2_expiry_retries_once_without_spinning(true);
+    }
+
 }

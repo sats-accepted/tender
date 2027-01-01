@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,8 +14,11 @@ use bdk_chain::Merge;
 use bdk_wallet::{AsyncWalletPersister, ChangeSet, WalletEvent};
 use bitcoin::Txid;
 use lightning::impl_writeable_tlv_based;
+use lightning::ln::types::ChannelId;
 use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
+
+use crate::event::{EventCommit, SpliceDiscardReason};
 
 use crate::io::utils::{
     read_bdk_wallet_change_set, write_bdk_wallet_change_descriptor, write_bdk_wallet_descriptor,
@@ -29,7 +32,7 @@ use crate::io::{
 };
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::payment::OnchainOperationId;
-use crate::types::DynStore;
+use crate::types::{DynStore, UserSpliceId};
 use crate::wallet::prepared_tx::{prepared_tx_key, PreparedOnchainTxRecord};
 use crate::wallet::provenance::ChannelTxFacts;
 use crate::Error;
@@ -50,8 +53,17 @@ impl_writeable_tlv_based!(AddressPoolRecord, {
     (0, indices, required_vec),
 });
 
+/// Identity of a conflict `SpliceDiscarded` event already delivered during this sync attempt.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct DeliveredDiscardKey {
+    pub channel_id: ChannelId,
+    pub txid: Option<Txid>,
+    pub reason: SpliceDiscardReason,
+    pub user_splice_id: Option<UserSpliceId>,
+}
+
 /// A sync the in-memory wallet has applied but whose events have yet to reach the payment store
-/// and the event queue.
+/// and the event sink.
 ///
 /// `change_set` must not be staged before they have: a restart replays the events of a sync only
 /// while the persisted wallet does not contain it.
@@ -65,11 +77,17 @@ pub(super) struct UnfinishedSync {
     /// `self_role` facts for wallet-funded bump/claim transactions applied in this sync.
     pub bump_facts: Vec<ChannelTxFacts>,
     pub change_set: ChangeSet,
+    /// Phase 2 commits earned while draining this sync, staged atomically with `change_set`.
+    pub pending_commits: Vec<EventCommit>,
+    /// Conflict discards already delivered for this sync attempt so retries skip duplicates.
+    pub delivered_discards: HashSet<DeliveredDiscardKey>,
 }
 
 pub(crate) struct KVStoreWalletPersister {
     latest_change_set: Option<ChangeSet>,
     pending_change_set: ChangeSet,
+    /// Phase 2 commits staged alongside `pending_change_set`, released once persistence succeeds.
+    pending_event_commits: Vec<EventCommit>,
     /// In the order the wallet applied them, which is the order they must finish in.
     pub(super) unfinished_syncs: VecDeque<UnfinishedSync>,
     kv_store: Arc<DynStore>,
@@ -81,6 +99,7 @@ impl KVStoreWalletPersister {
         Self {
             latest_change_set: None,
             pending_change_set: ChangeSet::default(),
+            pending_event_commits: Vec::new(),
             unfinished_syncs: VecDeque::new(),
             kv_store,
             logger,
@@ -273,9 +292,15 @@ impl KVStoreWalletPersister {
         self.pending_change_set.merge(change_set);
     }
 
-    /// Whether a change set is pending, staged or kept from a failed persist.
+    /// Synchronously merges `change_set` and its earned Phase 2 commits together in one step.
+    pub(super) fn stage_with_commits(&mut self, change_set: ChangeSet, commits: Vec<EventCommit>) {
+        self.pending_change_set.merge(change_set);
+        self.pending_event_commits.extend(commits);
+    }
+
+    /// Whether a change set or staged event commit is pending.
     pub(super) fn has_pending(&self) -> bool {
-        !self.pending_change_set.is_empty()
+        !self.pending_change_set.is_empty() || !self.pending_event_commits.is_empty()
     }
 
     /// Queues a sync the in-memory wallet has just applied. Must be called under the wallet lock
@@ -289,7 +314,8 @@ impl KVStoreWalletPersister {
         !self.unfinished_syncs.is_empty()
     }
 
-    /// Persists the pending change set, retaining it for retry on failure.
+    /// Persists the pending change set, retaining it for retry on failure, then releases staged
+    /// event commits synchronously.
     pub(super) async fn persist_staged(&mut self) -> Result<(), std::io::Error> {
         Self::persist_inner(
             &mut self.latest_change_set,
@@ -299,6 +325,9 @@ impl KVStoreWalletPersister {
         )
         .await?;
         let _ = std::mem::take(&mut self.pending_change_set);
+        for commit in std::mem::take(&mut self.pending_event_commits) {
+            commit.release();
+        }
         Ok(())
     }
 

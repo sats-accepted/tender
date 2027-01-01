@@ -716,16 +716,17 @@ where
         Ok(removed)
     }
 
-    /// Settles `entry` at build (r3): drops a stale one, keeps one whose attempt LDK lists, and
-    /// otherwise writes Failed over its Pending record. Returns `Some(hash)` when it wrote Failed,
-    /// leaving the entry for the caller to end after it publishes (J6).
+    /// Settles `entry` at start (r3): drops a stale one, keeps one whose attempt LDK lists,
+    /// finishes an already-failed entry whose delivery was interrupted, and otherwise writes
+    /// Failed over its Pending record. Returns `Some((hash, reason))` when an event must be
+    /// emitted, leaving the entry for the caller to end after publishing (J6).
     pub(crate) async fn reconcile_entry(
         &self,
         entry: &ReservationEntry,
         listed: &std::collections::HashSet<PaymentId>,
         index: &ReservationIndex<L>,
         fail_stop: &FailStopCell,
-    ) -> Result<Option<Option<PaymentHash>>, Error> {
+    ) -> Result<Option<(Option<PaymentHash>, Option<PaymentFailureReason>)>, Error> {
         let mut released = None;
         let released_ref = &mut released;
         self.0
@@ -735,10 +736,14 @@ where
                         index.close(entry.id, entry.attempt, fail_stop).await?;
                         Ok(None)
                     }
+                    Reconcile::FinishRelease { hash, reason } => {
+                        *released_ref = Some((hash, reason));
+                        Ok(None)
+                    }
                     Reconcile::Keep => Ok(None),
                     Reconcile::Release { mut failed, hash } => {
                         failed.details.stamp();
-                        *released_ref = Some(hash);
+                        *released_ref = Some((hash, None));
                         Ok(Some((failed, FailStopOperation::ReconcileWrite)))
                     }
                 }

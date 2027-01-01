@@ -9,9 +9,9 @@
 //! deep, or which other transaction spent the funding it replaces, across reorgs and later
 //! splices of the channel.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bitcoin::block::Header;
 use bitcoin::{BlockHash, OutPoint, ScriptBuf, Transaction, Txid};
@@ -26,7 +26,7 @@ use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
 
 use crate::chain::ChainSource;
-use crate::event::{Event, EventQueue, SpliceParameters};
+use crate::event::{EventSink, SpliceParameters};
 use crate::io::{
     SPLICE_WATCH_LIVE_KEY, SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE,
     SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE, SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE,
@@ -581,15 +581,15 @@ struct Writer {
     // Clear during an update, and after one that did not get to its end, so the next writes the live
     // watches even if it changes nothing itself.
     live_persisted: bool,
-    // The txids to raise an event for, each kept until it is queued.
-    unraised: VecDeque<Txid>,
+    // Set when a status visible to callers changed and events are enabled; coalesced into one wakeup.
+    needs_wakeup: bool,
 }
 
 impl Writer {
     fn new(live_persisted: bool) -> Self {
         Self {
             live_persisted,
-            unraised: VecDeque::new(),
+            needs_wakeup: false,
         }
     }
 }
@@ -601,15 +601,15 @@ pub(crate) struct SpliceWatch {
     // Synchronous `Confirm` callbacks buffer here so an aborted sync never drops a confirmation
     // after `tx_sync` has already unregistered the watched output.
     pending_confirm_ops: Mutex<Vec<ConfirmOp>>,
-    // Held by one update at a time, across its events and writes. Taken before `state`.
+    // Held by one update at a time, across its writes. Taken before `state`.
     writer: tokio::sync::Mutex<Writer>,
-    // True whenever `live_persisted` is false or an unraised update remains; lets quiet-chain
+    // True whenever `live_persisted` is false or a wakeup remains; lets quiet-chain
     // syncs retry persistence even when `pending_confirm_ops` is empty.
     dirty: AtomicBool,
     kv_store: Arc<DynStore>,
     chain_source: Arc<ChainSource>,
-    // Where status changes are raised. Unraised while unset.
-    event_queue: Option<Arc<EventQueue<Arc<Logger>>>>,
+    emit_splice_events: bool,
+    event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
     runtime: Arc<Runtime>,
     logger: Arc<Logger>,
 }
@@ -619,7 +619,8 @@ impl SpliceWatch {
     pub(crate) async fn read(
         kv_store: Arc<DynStore>,
         chain_source: Arc<ChainSource>,
-        event_queue: Option<Arc<EventQueue<Arc<Logger>>>>,
+        emit_splice_events: bool,
+        event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
         runtime: Arc<Runtime>,
         logger: Arc<Logger>,
     ) -> Result<Self, io::Error> {
@@ -672,7 +673,8 @@ impl SpliceWatch {
             dirty: AtomicBool::new(!live_persisted),
             kv_store,
             chain_source,
-            event_queue,
+            emit_splice_events,
+            event_sink,
             runtime,
             logger,
         })
@@ -762,13 +764,10 @@ impl SpliceWatch {
             .any(|watch| watch.versions.iter().any(|version| txids.contains(version)))
     }
 
-    /// Applies `update`, raises [`Event::SpliceTxStatusChanged`] for each txid whose status
-    /// changed if events are enabled, then persists the result: each watch that settled under its
-    /// own key, and the live watches whenever they or, while any is live, their tip changed. As
-    /// the events precede the writes, a crash in between raises them again after a restart, and a
-    /// failed event fails the update before anything is written. The next update raises it again.
-    ///
-    /// The result is readable before the events are raised, so that whoever handles one finds it.
+    /// Applies `update`, persists the result, and wakes the event sink once `writer` is dropped if
+    /// any caller-visible status changed and events are enabled. Live `state` reflects the update
+    /// even when persistence fails, so the wakeup still runs while `dirty` stays set for the next
+    /// sync to retry persistence.
     async fn update_async(&self, update: impl FnOnce(&mut Live)) -> Result<(), io::Error> {
         let mut writer = self.writer.lock().await;
         // Cleared before the state changes, so that a panic or cancellation leaves it clear.
@@ -783,25 +782,10 @@ impl SpliceWatch {
             (previous, state.live.clone())
         };
 
-        if let Some(event_queue) = &self.event_queue {
-            for txid in changed(&previous.changes_seen(), &live.changes_seen()) {
-                if !writer.unraised.contains(&txid) {
-                    writer.unraised.push_back(txid);
-                }
-            }
-            while let Some(txid) = writer.unraised.front().copied() {
-                let event = Event::SpliceTxStatusChanged { txid };
-                if let Err(e) = event_queue.add_event(event).await {
-                    log_error!(
-                        self.logger,
-                        "Failed to raise SpliceTxStatusChanged for {}: {}",
-                        txid,
-                        e
-                    );
-                    return Err(io::Error::new(io::ErrorKind::Other, e));
-                }
-                writer.unraised.pop_front();
-            }
+        if self.emit_splice_events
+            && !changed(&previous.changes_seen(), &live.changes_seen()).is_empty()
+        {
+            writer.needs_wakeup = true;
         }
 
         let (settled, live) = live.split_settled();
@@ -811,36 +795,53 @@ impl SpliceWatch {
             || live.watches != previous.watches
             || (tip_moved && !live.watches.is_empty());
 
-        for watch in settled {
-            let written = KVStore::write(
-                &*self.kv_store,
-                SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
-                SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE,
-                &settled_key(&watch.spent),
-                watch.encode(),
-            )
-            .await;
-            // After a failure it stays live with every watch not yet written, so the next update
-            // writes them.
-            written?;
-            self.state.lock().expect("lock").settle(watch);
-        }
+        let persist_res: Result<(), io::Error> = async {
+            for watch in settled {
+                let written = KVStore::write(
+                    &*self.kv_store,
+                    SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
+                    SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE,
+                    &settled_key(&watch.spent),
+                    watch.encode(),
+                )
+                .await;
+                // After a failure it stays live with every watch not yet written, so the next update
+                // writes them.
+                written?;
+                self.state.lock().expect("lock").settle(watch);
+            }
 
-        if write_live {
-            KVStore::write(
-                &*self.kv_store,
-                SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
-                SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE,
-                SPLICE_WATCH_LIVE_KEY,
-                live.encode(),
-            )
-            .await?;
+            if write_live {
+                KVStore::write(
+                    &*self.kv_store,
+                    SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
+                    SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE,
+                    SPLICE_WATCH_LIVE_KEY,
+                    live.encode(),
+                )
+                .await?;
+            }
+            writer.live_persisted = true;
+            Ok(())
         }
-        writer.live_persisted = true;
-        if writer.unraised.is_empty() {
+        .await;
+
+        let sink = self.event_sink.get().cloned();
+        let wake = if sink.is_some() {
+            std::mem::take(&mut writer.needs_wakeup)
+        } else {
+            false
+        };
+        if writer.live_persisted && !writer.needs_wakeup {
             self.dirty.store(false, Ordering::Release);
         }
-        Ok(())
+        drop(writer);
+        if wake {
+            if let Some(sink) = sink {
+                sink.on_splice_watch_changed();
+            }
+        }
+        persist_res
     }
 
     /// Applies `update` from a synchronous chain callback, which has no caller to report a failed
@@ -969,7 +970,6 @@ impl Listen for SpliceWatch {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use bitcoin::hashes::Hash;
@@ -1781,16 +1781,25 @@ mod tests {
         assert_eq!(watch, old_watch());
     }
 
-    /// A node over `store` that raises [`Event::SpliceTxStatusChanged`].
-    fn node_over(store: SharedBarrierTestStore) -> TestNode {
+    /// A node over `store` that emits splice-watch wakeups to the returned sink.
+    fn node_over_with_sink(
+        store: SharedBarrierTestStore,
+    ) -> (TestNode, Arc<crate::event::tests::RecordingEventSink>) {
         let mut config = crate::Config::default();
         config.emit_splice_tx_status_changed_events = true;
         let mut builder = crate::Builder::from_config(config);
         builder.set_log_facade_logger();
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
         let node = builder.build_with_store(entropy, store).unwrap();
+        let sink = crate::event::tests::RecordingEventSink::new();
+        node.set_event_sink(Arc::clone(&sink) as Arc<dyn EventSink>)
+            .unwrap();
         let node = Arc::new(node);
-        node
+        (node, sink)
+    }
+
+    fn node_over(store: SharedBarrierTestStore) -> TestNode {
+        node_over_with_sink(store).0
     }
 
     fn follow(node: &TestNode, tx: &Transaction, id: u128) -> Result<(), io::Error> {
@@ -1882,18 +1891,6 @@ mod tests {
         );
     }
 
-    /// The queued events, which must all be status changes, taken off the queue.
-    fn take_status_changes(node: &TestNode) -> Vec<Txid> {
-        std::iter::from_fn(|| match node.next_event()? {
-            Event::SpliceTxStatusChanged { txid } => {
-                node.event_handled().unwrap();
-                Some(txid)
-            }
-            event => panic!("unexpected event {event:?}"),
-        })
-        .collect()
-    }
-
     fn header() -> Header {
         bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header
     }
@@ -1903,47 +1900,57 @@ mod tests {
     }
 
     /// A node with two versions that a third transaction, spending `funding()` with value 3, has
-    /// just beaten for good, whose events could not be queued, and the txids of the two.
-    fn node_with_due_events() -> (TestNode, Vec<Txid>) {
+    /// just beaten for good while splice-watch persistence failed.
+    fn node_with_unpersisted_settle() -> (
+        TestNode,
+        SharedBarrierTestStore,
+        Arc<crate::event::tests::RecordingEventSink>,
+        Vec<Txid>,
+    ) {
         let store = SharedBarrierTestStore::new();
-        let node = node_over(store.clone());
+        let (node, sink) = node_over_with_sink(store.clone());
         let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
         let both = vec![splice.compute_txid(), bump.compute_txid()];
         follow(&node, &splice, 1).unwrap();
         follow(&node, &bump, 2).unwrap();
+        assert!(sink.take_splice_watch_wakeups() >= 1);
         let deferred = DeferredConfirm::new(Arc::clone(&node.splice_watch));
         deferred.transactions_confirmed(&header(), &[(1, &spending(funding(), 3))], 1);
         deferred.best_block_updated(&header(), ANTI_REORG_DELAY - 1);
         node.runtime
             .block_on(node.splice_watch.apply_confirm_ops())
             .unwrap();
-        assert_eq!(
-            take_status_changes(&node),
-            [both.clone(), both.clone()].concat()
-        );
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
 
-        store.fail_event_writes.store(true, Ordering::SeqCst);
+        store.fail(
+            SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
+            KvCall::Write,
+            Fault::BeforeCommit,
+        );
         deferred.best_block_updated(&header(), ANTI_REORG_DELAY);
-        let _ = node.runtime.block_on(node.splice_watch.apply_confirm_ops());
-        store.fail_event_writes.store(false, Ordering::SeqCst);
-        assert_eq!(take_status_changes(&node), vec![]);
+        assert!(node
+            .runtime
+            .block_on(node.splice_watch.apply_confirm_ops())
+            .is_err());
+        store.reset_faults();
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
         assert_eq!(
             live_watches(&node),
             1,
-            "the watch was retired before its events were raised"
+            "the watch was retired before its settled state persisted"
         );
-        (node, both)
+        (node, store, sink, both)
     }
 
     #[test]
-    fn a_reorg_while_an_event_is_due_raises_it_once() {
-        let (node, both) = node_with_due_events();
+    fn a_reorg_after_failed_settle_persist_recovers_and_wakes() {
+        let (node, _store, sink, both) = node_with_unpersisted_settle();
         let deferred = DeferredConfirm::new(Arc::clone(&node.splice_watch));
         deferred.transaction_unconfirmed(&spending(funding(), 3).compute_txid());
         node.runtime
             .block_on(node.splice_watch.apply_confirm_ops())
             .unwrap();
-        assert_eq!(take_status_changes(&node), both);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
         assert_eq!(
             node.splice_tx_status(&both[0]),
             Some(SpliceTxStatus::Unconfirmed)
@@ -1952,32 +1959,35 @@ mod tests {
         node.runtime
             .block_on(node.splice_watch.apply_confirm_ops())
             .unwrap();
-        assert_eq!(take_status_changes(&node), vec![]);
+        assert_eq!(sink.take_splice_watch_wakeups(), 0);
         assert_eq!(live_watches(&node), 1);
     }
 
     #[test]
-    fn an_event_that_could_not_be_queued_is_raised_by_the_next_update() {
-        let (node, both) = node_with_due_events();
-        let deferred = DeferredConfirm::new(Arc::clone(&node.splice_watch));
-        deferred.best_block_updated(&header(), ANTI_REORG_DELAY + 1);
+    fn an_unpersisted_settle_is_retried_on_a_quiet_chain() {
+        let (node, store, sink, both) = node_with_unpersisted_settle();
+        // Zero new confirm ops: `dirty` makes `apply_confirm_ops` retry persistence anyway.
         node.runtime
             .block_on(node.splice_watch.apply_confirm_ops())
             .unwrap();
-        assert_eq!(take_status_changes(&node), both);
+        assert_eq!(sink.take_splice_watch_wakeups(), 0);
         assert_eq!(live_watches(&node), 0);
-        deferred.best_block_updated(&header(), ANTI_REORG_DELAY + 2);
-        node.runtime
-            .block_on(node.splice_watch.apply_confirm_ops())
-            .unwrap();
-        assert_eq!(take_status_changes(&node), vec![]);
+        assert!(matches!(
+            node.splice_tx_status(&both[0]),
+            Some(SpliceTxStatus::Conflicted { .. })
+        ));
+        let reloaded = node_over(store);
+        assert_eq!(live_watches(&reloaded), 0);
+        assert!(matches!(
+            reloaded.splice_tx_status(&both[0]),
+            Some(SpliceTxStatus::Conflicted { .. })
+        ));
     }
 
-    /// While one task writes the event queue, a sync that has a change to report waits for it. A
-    /// task that asks for a status, or follows a round, must not keep the only worker from the task
-    /// that both of them wait for.
+    /// While a sync persists a splice-watch update, `splice_tx_status` must not block behind the
+    /// KV write or starve the only runtime worker.
     #[test]
-    fn a_status_is_answered_while_a_sync_waits_for_the_event_queue() {
+    fn a_status_is_answered_while_a_sync_persists_splice_watch() {
         const DEADLINE: Duration = Duration::from_secs(10);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1992,15 +2002,8 @@ mod tests {
         let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
         follow(&node, &splice, 1).unwrap();
 
-        let (entered, release) = (
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        );
-        *store.event_write_barrier.lock().unwrap() = Some((Arc::clone(&entered), release.clone()));
-        let event_queue = Arc::clone(&node.event_queue);
-        let handling = runtime.spawn(async move { event_queue.event_handled().await });
-        runtime.block_on(entered.notified());
-
+        let (entered, release) =
+            store.gate(SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE, KvCall::Write);
         let syncing = {
             let (node, splice) = (Arc::clone(&node), splice.clone());
             std::thread::spawn(move || {
@@ -2010,20 +2013,7 @@ mod tests {
                 let _ = node.runtime.block_on(node.splice_watch.apply_confirm_ops());
             })
         };
-        // While the sync holds the state it is changing it, so a status asked for from then on waits
-        // for the change.
-        let has_begun = || {
-            let state = node.splice_watch.state.try_lock();
-            state.map_or(true, |state| state.live.watches[0].spend.is_some())
-        };
-        let deadline = std::time::Instant::now() + DEADLINE;
-        while !has_begun() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the sync never began its update"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        runtime.block_on(entered.notified());
 
         let (answered, answer) = std::sync::mpsc::channel();
         {
@@ -2049,7 +2039,6 @@ mod tests {
             Ok(Some(SpliceTxStatus::Confirmed { height: 1, .. }))
         ));
         assert_eq!(followed, Ok(true));
-        runtime.block_on(handling).unwrap().unwrap();
         syncing.join().unwrap();
     }
 
@@ -2166,9 +2155,9 @@ mod tests {
             .build()
             .unwrap();
         let store = SharedBarrierTestStore::new();
-        let node = {
+        let (node, sink) = {
             let _guard = runtime.enter();
-            node_over(store.clone())
+            node_over_with_sink(store.clone())
         };
 
         runtime.block_on(async {
@@ -2186,13 +2175,13 @@ mod tests {
                 .await
                 .unwrap();
         });
-        assert_eq!(take_status_changes(&node), vec![splice.compute_txid()]);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
 
-        let restarted = {
+        let (restarted, restarted_sink) = {
             let _guard = runtime.enter();
-            node_over(store.clone())
+            node_over_with_sink(store.clone())
         };
-        assert_eq!(take_status_changes(&restarted), vec![]);
+        assert_eq!(restarted_sink.take_splice_watch_wakeups(), 0);
         assert_eq!(
             restarted.splice_tx_status(&splice.compute_txid()),
             Some(SpliceTxStatus::Unconfirmed)
@@ -2221,7 +2210,7 @@ mod tests {
             confirm_task.await.unwrap().unwrap();
             watch_task.await.unwrap().unwrap();
         });
-        assert_eq!(take_status_changes(&node), both);
+        assert!(sink.take_splice_watch_wakeups() >= 1);
         let live_after_concurrent = stored_live(&store, &node).expect("live watch stored");
         assert_eq!(live_after_concurrent.watches[0].versions, both);
         assert_eq!(
@@ -2232,14 +2221,18 @@ mod tests {
             Some(splice.compute_txid())
         );
 
-        store.fail_event_writes.store(true, Ordering::SeqCst);
+        store.fail(
+            SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
+            KvCall::Write,
+            Fault::BeforeCommit,
+        );
         runtime.block_on(async {
             let deferred = DeferredConfirm::new(Arc::clone(&node.splice_watch));
             deferred.best_block_updated(&header(), 11 + ANTI_REORG_DELAY - 1);
             assert!(node.splice_watch.apply_confirm_ops().await.is_err());
         });
-        store.fail_event_writes.store(false, Ordering::SeqCst);
-        assert_eq!(take_status_changes(&node), vec![]);
+        store.reset_faults();
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
         assert_eq!(live_watches(&node), 1);
 
         runtime.block_on(async {
@@ -2247,7 +2240,7 @@ mod tests {
             deferred.transaction_unconfirmed(&splice.compute_txid());
             node.splice_watch.apply_confirm_ops().await.unwrap();
         });
-        assert_eq!(take_status_changes(&node), both);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
         assert_eq!(
             node.splice_tx_status(&splice.compute_txid()),
             Some(SpliceTxStatus::Unconfirmed)
@@ -2259,7 +2252,7 @@ mod tests {
             deferred.best_block_updated(&header(), 20 + ANTI_REORG_DELAY - 1);
             node.splice_watch.apply_confirm_ops().await.unwrap();
         });
-        assert_eq!(take_status_changes(&node), both);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
         assert_eq!(live_watches(&node), 0);
 
         let after_settle = {
@@ -2285,9 +2278,9 @@ mod tests {
             .build()
             .unwrap();
         let store = SharedBarrierTestStore::new();
-        let node = {
+        let (node, sink) = {
             let _guard = runtime.enter();
-            node_over(store.clone())
+            node_over_with_sink(store.clone())
         };
         let splice = spending(funding(), 1);
         runtime.block_on(async {
@@ -2296,7 +2289,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        assert_eq!(take_status_changes(&node), vec![splice.compute_txid()]);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
 
         // Simulate a sync aborted after `transactions_confirmed` fired, before `apply_confirm_ops`.
         {
@@ -2310,7 +2303,7 @@ mod tests {
                 .spend,
             None
         );
-        assert_eq!(take_status_changes(&node), vec![]);
+        assert_eq!(sink.take_splice_watch_wakeups(), 0);
         assert_eq!(
             node.splice_tx_status(&splice.compute_txid()),
             Some(SpliceTxStatus::Confirmed {
@@ -2344,7 +2337,7 @@ mod tests {
                 confirmations: 0,
             })
         );
-        assert_eq!(take_status_changes(&node), vec![splice.compute_txid()]);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
     }
 
     #[test]
@@ -2355,9 +2348,9 @@ mod tests {
             .build()
             .unwrap();
         let store = SharedBarrierTestStore::new();
-        let node = {
+        let (node, sink) = {
             let _guard = runtime.enter();
-            node_over(store.clone())
+            node_over_with_sink(store.clone())
         };
         let splice = spending(funding(), 1);
         let splice_txid = splice.compute_txid();
@@ -2368,14 +2361,14 @@ mod tests {
                 .await
                 .unwrap();
         });
-        assert_eq!(take_status_changes(&node), vec![splice_txid]);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
         runtime.block_on(async {
             let deferred = DeferredConfirm::new(Arc::clone(&node.splice_watch));
             deferred.transactions_confirmed(&header(), &[(1, &splice)], 11);
             deferred.best_block_updated(&header(), 11);
             node.splice_watch.apply_confirm_ops().await.unwrap();
         });
-        assert_eq!(take_status_changes(&node), vec![splice_txid]);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
         assert_eq!(
             node.splice_watch.get_relevant_txids(),
             vec![(splice_txid, 11, Some(header().block_hash()))]
@@ -2410,7 +2403,7 @@ mod tests {
         runtime
             .block_on(node.splice_watch.apply_confirm_ops())
             .unwrap();
-        assert_eq!(take_status_changes(&node), vec![splice_txid]);
+        assert_eq!(sink.take_splice_watch_wakeups(), 1);
         assert_eq!(live_watches(&node), 1);
         assert_eq!(
             node.splice_tx_status(&splice_txid),

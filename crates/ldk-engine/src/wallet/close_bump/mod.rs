@@ -819,6 +819,8 @@ impl Wallet {
                     unlock_confirmed: false,
                     bump_facts: self_facts.into_iter().collect(),
                     change_set,
+                    pending_commits: Vec::new(),
+                    delivered_discards: std::collections::HashSet::new(),
                 });
         }
     }
@@ -2705,9 +2707,14 @@ mod tests {
             config.emit_onchain_wallet_synced_events = true;
             config.storage_dir_path = random_storage_path().to_str().unwrap().to_owned();
             let builder = NodeBuilder::from_config(config);
-            builder
+            let node = builder
                 .build_with_store(NodeEntropy::from_seed_bytes([7; 64]), store)
-                .unwrap()
+                .unwrap();
+            node.set_event_sink(crate::event::tests::EventQueueBridgeSink::new(Arc::clone(
+                &node.event_queue,
+            )))
+            .unwrap();
+            node
         }
 
         fn test_node() -> Node {

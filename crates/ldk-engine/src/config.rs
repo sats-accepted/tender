@@ -391,11 +391,11 @@ pub struct Config {
     ///
     /// [`Event::OnchainWalletSynced`]: crate::Event::OnchainWalletSynced
     pub emit_onchain_wallet_synced_events: bool,
-    /// Whether to raise [`Event::SpliceTxStatusChanged`] when the on-chain status of a transaction
-    /// of one of this node's splice-outs changes. [`Node::splice_tx_status`] reports the status
-    /// either way.
+    /// Whether to invoke [`EventSink::on_splice_watch_changed`] when the on-chain status of a
+    /// transaction of one of this node's splice-outs changes. [`Node::splice_tx_status`] reports
+    /// the status either way.
     ///
-    /// [`Event::SpliceTxStatusChanged`]: crate::Event::SpliceTxStatusChanged
+    /// [`EventSink::on_splice_watch_changed`]: crate::EventSink::on_splice_watch_changed
     /// [`Node::splice_tx_status`]: crate::Node::splice_tx_status
     pub emit_splice_tx_status_changed_events: bool,
     /// Whether to read the [`NetworkGraph`] from the [`KVStore`] at startup and persist it during

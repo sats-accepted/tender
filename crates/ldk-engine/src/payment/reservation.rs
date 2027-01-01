@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lightning::events::PaymentFailureReason;
 use lightning::impl_writeable_tlv_based;
@@ -23,7 +23,7 @@ use lightning::ln::outbound_payment::RetryableSendFailure;
 use lightning_types::payment::PaymentHash;
 
 use crate::data_store::{DataStore, KeepAllEntries, StorableObject};
-use crate::event::{Event, EventQueue};
+use crate::event::{Event, EventCommit, EventDelivery, EventSink, EventSinkError};
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::payment::attempt::{
@@ -334,11 +334,17 @@ pub(crate) fn may_end(record: Option<&StoredPaymentDetails>, attempt: u32, ended
     }
 }
 
-/// What a build does with an open entry (r3).
+/// What a start does with an open entry (r3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reconcile {
-    /// The record is gone, or no longer Pending at the entry's attempt: the entry goes.
+    /// The record is gone, or no longer at the entry's attempt or already succeeded: the entry goes.
     DropEntry,
+    /// The record is already `Failed` at the entry's attempt while the entry stayed open after an
+    /// interrupted delivery: re-emit `PaymentFailed` and close the entry.
+    FinishRelease {
+        hash: Option<PaymentHash>,
+        reason: Option<PaymentFailureReason>,
+    },
     /// LDK lists the attempt's hand-off ID, so it may be in flight or have succeeded (J0).
     Keep,
     /// LDK does not list the attempt: write `failed`, publish, then the entry goes.
@@ -348,33 +354,44 @@ pub(crate) enum Reconcile {
     },
 }
 
-/// Decides an open entry at build, against the IDs LDK's restored state lists (J0, J7).
+fn payment_hash_of(kind: &PaymentKind) -> Option<PaymentHash> {
+    match kind {
+        PaymentKind::Bolt11 { hash, .. } | PaymentKind::Spontaneous { hash, .. } => Some(*hash),
+        PaymentKind::Bolt12Offer { hash, .. } | PaymentKind::Bolt12Refund { hash, .. } => *hash,
+        PaymentKind::Onchain { .. } => None,
+    }
+}
+
+/// Decides an open entry at start, against the IDs LDK's restored state lists (J0, J7).
 pub(crate) fn reconcile(
     record: Option<&StoredPaymentDetails>,
     entry: &ReservationEntry,
     listed: &HashSet<PaymentId>,
 ) -> Reconcile {
-    let reserved = record.filter(|record| {
-        is_outbound_lightning(record)
-            && record.details.status == PaymentStatus::Pending
-            && record.attempt == Some(entry.attempt)
-    });
-    let Some((record, hand_off)) =
-        reserved.and_then(|record| Some((record, hand_off_id(record, entry.attempt)?)))
+    let Some(record) = record
+        .filter(|record| is_outbound_lightning(record) && record.attempt == Some(entry.attempt))
     else {
+        return Reconcile::DropEntry;
+    };
+    let Some(hand_off) = hand_off_id(record, entry.attempt) else {
         return Reconcile::DropEntry;
     };
     if listed.contains(&hand_off) {
         return Reconcile::Keep;
     }
-    let mut failed = record.clone();
-    failed.details.status = PaymentStatus::Failed;
-    let hash = match failed.details.kind {
-        PaymentKind::Bolt11 { hash, .. } | PaymentKind::Spontaneous { hash, .. } => Some(hash),
-        PaymentKind::Bolt12Offer { hash, .. } | PaymentKind::Bolt12Refund { hash, .. } => hash,
-        PaymentKind::Onchain { .. } => None,
-    };
-    Reconcile::Release { failed, hash }
+    match record.details.status {
+        PaymentStatus::Failed => Reconcile::FinishRelease {
+            hash: payment_hash_of(&record.details.kind),
+            reason: record.failure_reason,
+        },
+        PaymentStatus::Pending => {
+            let mut failed = record.clone();
+            failed.details.status = PaymentStatus::Failed;
+            let hash = payment_hash_of(&failed.details.kind);
+            Reconcile::Release { failed, hash }
+        }
+        PaymentStatus::Succeeded => Reconcile::DropEntry,
+    }
 }
 
 /// The ID of each payment LDK lists, in any state.
@@ -447,7 +464,7 @@ pub(crate) struct Reservations {
     payment_store: Arc<PaymentStore>,
     tombstones: Arc<TombstoneStore>,
     index: Arc<ReservationIndex<Arc<Logger>>>,
-    event_queue: Arc<EventQueue<Arc<Logger>>>,
+    event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
     channel_manager: Arc<ChannelManager>,
     fail_stop: Arc<FailStopCell>,
     logger: Arc<Logger>,
@@ -458,7 +475,7 @@ impl Reservations {
         payment_store: Arc<PaymentStore>,
         tombstones: Arc<TombstoneStore>,
         index: Arc<ReservationIndex<Arc<Logger>>>,
-        event_queue: Arc<EventQueue<Arc<Logger>>>,
+        event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
         channel_manager: Arc<ChannelManager>,
         fail_stop: Arc<FailStopCell>,
         logger: Arc<Logger>,
@@ -467,10 +484,31 @@ impl Reservations {
             payment_store,
             tombstones,
             index,
-            event_queue,
+            event_sink,
             channel_manager,
             fail_stop,
             logger,
+        }
+    }
+
+    async fn emit_event(
+        &self,
+        event: &Event,
+        delivery: EventDelivery,
+    ) -> Result<EventCommit, Error> {
+        let Some(sink) = self.event_sink.get() else {
+            return Err(Error::InvalidInput);
+        };
+        match sink.on_event(event, delivery).await {
+            Ok(commit) => Ok(commit),
+            Err(EventSinkError::Transient(msg)) => {
+                log_error!(self.logger, "Transient event sink failure: {}", msg);
+                Err(Error::PersistenceFailed)
+            }
+            Err(EventSinkError::Permanent(msg)) => {
+                log_error!(self.logger, "Permanent event sink failure: {}", msg);
+                Ok(EventCommit::empty())
+            }
         }
     }
 
@@ -584,15 +622,18 @@ impl Reservations {
             payment_hash: hash,
             reason,
         };
-        if let Err(e) = self.event_queue.add_event(event).await {
-            log_error!(
-                self.logger,
-                "Failed to publish the rollback of payment {}: {}",
-                id,
-                e
-            );
-            return Error::PersistenceFailed;
-        }
+        let commit = match self.emit_event(&event, EventDelivery::Live).await {
+            Ok(commit) => commit,
+            Err(e) => {
+                log_error!(
+                    self.logger,
+                    "Failed to publish the rollback of payment {}: {}",
+                    id,
+                    e
+                );
+                return Error::PersistenceFailed;
+            }
+        };
         if let Err(e) = self.end(id, attempt, Ended::Released).await {
             log_error!(
                 self.logger,
@@ -601,19 +642,22 @@ impl Reservations {
                 e
             );
         }
+        commit.release();
         error
     }
 
-    /// Settles every open entry against the `ChannelManager` this build just read (r3). Runs
-    /// only in the build, before any send through the node can begin (J5).
+    /// Settles every open entry against the `ChannelManager` this start just read (r3). Runs
+    /// inside `Node::start()` before background tasks spawn or sends begin (J5).
     pub(crate) async fn reconcile(&self) -> Result<(), Error> {
         let listed = listed_ids(&self.channel_manager.list_recent_payments());
         for entry in self.index.entries().await {
-            let hash = self
+            let released = self
                 .payment_store
                 .reconcile_entry(&entry, &listed, &self.index, &self.fail_stop)
                 .await?;
-            let Some(hash) = hash else { continue };
+            let Some((hash, reason)) = released else {
+                continue;
+            };
             log_info!(
                 self.logger,
                 "Payment {} failed at attempt {}, which LDK does not list.",
@@ -623,17 +667,22 @@ impl Reservations {
             let event = Event::PaymentFailed {
                 payment_id: entry.id,
                 payment_hash: hash,
-                reason: None,
+                reason,
             };
-            if let Err(e) = self.event_queue.add_event(event).await {
-                log_error!(
-                    self.logger,
-                    "Failed to publish the release of payment {}: {}",
-                    entry.id,
+            let commit = self
+                .emit_event(&event, EventDelivery::PreStart)
+                .await
+                .map_err(|e| {
+                    log_error!(
+                        self.logger,
+                        "Failed to publish the release of payment {}: {}",
+                        entry.id,
+                        e
+                    );
                     e
-                );
-            }
+                })?;
             self.end(entry.id, entry.attempt, Ended::Released).await?;
+            commit.release();
         }
         Ok(())
     }
@@ -972,7 +1021,6 @@ mod tests {
         let none = HashSet::new();
         let stale = [
             None,
-            Some(outbound(PaymentStatus::Failed, Some(1))),
             Some(outbound(PaymentStatus::Succeeded, Some(1))),
             Some(outbound(PaymentStatus::Pending, Some(2))),
             Some(outbound(PaymentStatus::Pending, None)),
@@ -988,6 +1036,20 @@ mod tests {
                 Reconcile::DropEntry
             );
         }
+        let mut failed_record = outbound(PaymentStatus::Failed, Some(1));
+        failed_record.failure_reason = Some(PaymentFailureReason::RouteNotFound);
+        assert_eq!(
+            reconcile(Some(&failed_record), &entry(1), &none),
+            Reconcile::FinishRelease {
+                hash: Some(HASH),
+                reason: Some(PaymentFailureReason::RouteNotFound),
+            }
+        );
+        let listed: HashSet<_> = [attempt_id(&HASH, 1)].into_iter().collect();
+        assert_eq!(
+            reconcile(Some(&failed_record), &entry(1), &listed),
+            Reconcile::Keep
+        );
         let mut onchain = outbound(PaymentStatus::Pending, Some(0));
         onchain.details.kind = PaymentKind::Onchain {
             txid: <bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([1; 32]),

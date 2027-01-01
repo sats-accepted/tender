@@ -107,15 +107,16 @@ impl<K: Copy + Ord> Deadlines<K> {
         }
     }
 
-    /// The keys whose deadline has passed at `now`, in deadline order, which it stops watching.
-    pub fn due(&mut self, now: Duration) -> Vec<K> {
-        let due: Vec<K> = self
+    /// The `(key, deadline)` pairs whose deadline has passed at `now`, in deadline order, which it
+    /// stops watching.
+    pub fn due_with_deadlines(&mut self, now: Duration) -> Vec<(K, Duration)> {
+        let due: Vec<(K, Duration)> = self
             .by_time
             .iter()
             .take_while(|(deadline, _)| now > *deadline)
-            .map(|&(_, key)| key)
+            .map(|&(deadline, key)| (key, deadline))
             .collect();
-        for &key in &due {
+        for &(key, _) in &due {
             self.remove(key);
         }
         due
@@ -270,9 +271,12 @@ mod tests {
         let mut deadlines = Deadlines::default();
         deadlines.add('a', secs(100));
         deadlines.add('b', secs(50));
-        assert_eq!(deadlines.due(secs(50)), Vec::<char>::new());
-        assert_eq!(deadlines.due(secs(101)), ['b', 'a']);
-        assert_eq!(deadlines.due(secs(200)), Vec::<char>::new());
+        assert_eq!(deadlines.due_with_deadlines(secs(50)), Vec::new());
+        assert_eq!(
+            deadlines.due_with_deadlines(secs(101)),
+            [('b', secs(50)), ('a', secs(100))]
+        );
+        assert_eq!(deadlines.due_with_deadlines(secs(200)), Vec::new());
     }
 
     #[test]
@@ -288,7 +292,7 @@ mod tests {
         let mut deadlines = Deadlines::default();
         deadlines.add('a', secs(100));
         deadlines.remove('a');
-        assert_eq!(deadlines.due(secs(200)), Vec::<char>::new());
+        assert_eq!(deadlines.due_with_deadlines(secs(200)), Vec::new());
         assert_eq!(deadlines.wait(secs(0)), None);
     }
 
@@ -297,8 +301,8 @@ mod tests {
         let mut deadlines = Deadlines::default();
         deadlines.add('a', secs(100));
         deadlines.add('a', secs(300));
-        assert_eq!(deadlines.due(secs(200)), Vec::<char>::new());
-        assert_eq!(deadlines.due(secs(301)), ['a']);
+        assert_eq!(deadlines.due_with_deadlines(secs(200)), Vec::new());
+        assert_eq!(deadlines.due_with_deadlines(secs(301)), [('a', secs(300))]);
     }
 
     #[test]
@@ -481,10 +485,10 @@ mod tests {
                 .map(|(&key, &at)| (at, key))
                 .collect();
             due.sort_unstable();
-            let due: Vec<_> = due.into_iter().map(|(_, key)| key).collect();
-            latest.retain(|key, _| !due.contains(key));
-            prop_assert_eq!(deadlines.due(now), due);
-            prop_assert_eq!(deadlines.due(now), Vec::<u8>::new());
+            let due: Vec<_> = due.into_iter().map(|(at, key)| (key, at)).collect();
+            latest.retain(|key, _| !due.iter().any(|(due_key, _)| due_key == key));
+            prop_assert_eq!(deadlines.due_with_deadlines(now), due);
+            prop_assert_eq!(deadlines.due_with_deadlines(now), Vec::new());
             prop_assert_eq!(deadlines.wait(now).map(|wait| wait.as_nanos()), sleep(&latest));
         }
     }

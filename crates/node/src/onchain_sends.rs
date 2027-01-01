@@ -2152,6 +2152,27 @@ pub(crate) struct SendLock {
     _held: OwnedMutexGuard<()>,
 }
 
+/// A `SpliceNegotiationFailed` report withheld until `EventCommit::release()` publishes it
+/// strictly after LDK drains `ChannelManager::pending_events`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingSpliceReport {
+    pub(crate) id: OnchainSendId,
+    ended: Ended,
+}
+
+/// Phase 1 durable outcome for an owning-send splice event.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Phase1OnchainOutcome {
+    pub(crate) pending_report: Option<PendingSpliceReport>,
+}
+
+/// Whether `change_asked_send` executes `broadcast_prepared` inline or defers `(id, op_id)` to
+/// Phase 2 immediately after `write_onchain_send` succeeds.
+enum BroadcastMode<'a> {
+    Defer(&'a mut Vec<(OnchainSendId, OnchainOperationId)>),
+    Immediate,
+}
+
 impl Sends {
     pub(crate) async fn lock(&self, id: OnchainSendId) -> SendLock {
         let lock = {
@@ -2217,8 +2238,12 @@ impl Sends {
     }
 
     fn report(&self, held: &SendLock, ended: Ended) {
+        self.report_by_id(held.id, ended);
+    }
+
+    fn report_by_id(&self, id: OnchainSendId, ended: Ended) {
         let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
-        let of_send = reported.entry(held.id).or_default();
+        let of_send = reported.entry(id).or_default();
         if let Some(existing) = of_send
             .iter_mut()
             .find(|existing| existing.user_splice_id == ended.user_splice_id)
@@ -2227,6 +2252,11 @@ impl Sends {
         } else {
             of_send.push(ended);
         }
+    }
+
+    pub(crate) fn publish_report(&self, report: PendingSpliceReport) {
+        self.accept(report.ended.user_splice_id);
+        self.report_by_id(report.id, report.ended);
     }
 
     pub(crate) fn attach_events(&self) -> mpsc::UnboundedReceiver<OnchainSendEvent> {
@@ -2443,28 +2473,68 @@ impl KvStore {
 
     /// Changes `send`, read under `held`, by what `oracle` returns for its attempts, unless
     /// `change` is `None`; returns it as it is then, with that answer.
-    async fn change_asked_send<O: SendOracle<Error = SettleError>>(
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "passes observe, broadcast deferral, and reported-splice clearing alongside lock, send, and oracle"
+    )]
+    async fn change_asked_send_with<O: SendOracle<Error = SettleError>>(
         &self,
         activity: &ActivityStore,
         held: &SendLock,
         send: OnchainSend,
         observe: Observe<'_>,
+        broadcast_mode: BroadcastMode<'_>,
+        clear_reported_pending: &[UserSpliceId],
         oracle: &O,
         change: impl FnOnce(OnchainSend, &SendView) -> Option<OnchainSend>,
     ) -> Result<(OnchainSend, SendView), SettleError> {
+        let mut observe = observe;
+        let mut broadcast_mode = broadcast_mode;
         let was_negotiating = send.recorded == Recorded::Negotiating;
         let pending_direct_op = send.pending_direct_op_id(held.id);
         let was_pending_direct_bump = send.pending_direct_bump();
         let was_open = self.onchain_sends.is_open(held);
-        let view = oracle.ask(held.id, send.query(held.id)).await?;
+        let mut view = oracle.ask(held.id, send.query(held.id)).await?;
         let prior_closed_seen = (!was_open).then(|| send.stored_seen(&view)).flatten();
+        let mut pending_broadcast = None;
+        let mut captured_failed = false;
         let send = match change(send.clone(), &view) {
             None => send,
             Some(changed) => {
                 self.write_onchain_send(held, &changed).await?;
+                // Capture durable transitions immediately after KV write, strictly before
+                // fallible `record_send_activity`, so a retry cannot lose them.
+                if let Some(op_id) = pending_direct_op
+                    && matches!(view.direct.prepared, PreparedState::Found(_))
+                    && changed.pending_direct_op_id(held.id).is_none()
+                {
+                    pending_broadcast = Some((held.id, op_id));
+                    if let BroadcastMode::Defer(ref mut deferred) = broadcast_mode {
+                        deferred.push((held.id, op_id));
+                    }
+                }
+                if was_negotiating
+                    && let Recorded::Failed(reason) = changed.recorded
+                    && let Observe::Collect(ref mut events) = observe
+                {
+                    events.push(OnchainSendEvent::Failed {
+                        id: held.id,
+                        reason,
+                    });
+                    captured_failed = true;
+                }
                 changed
             }
         };
+        if !clear_reported_pending.is_empty() && matches!(send.recorded, Recorded::Failed(_)) {
+            // `SpliceNegotiationFailed` is still in `ChannelManager::pending_events` during
+            // Phase 1, so strip already-reported splices once `Recorded::Failed` is durable so
+            // `os_<id>` writes `Failed, finalized: true` in one KV write and closes the send.
+            view.splices
+                .pending
+                .retain(|splice| !clear_reported_pending.contains(splice));
+        }
         if view.direct.prepared == PreparedState::Corrupt {
             log::warn!(
                 "passing over send {} with corrupt prepared transaction record",
@@ -2510,17 +2580,17 @@ impl KvStore {
             strict,
         )
         .await?;
-        if let Some(op_id) = pending_direct_op
-            && matches!(view.direct.prepared, PreparedState::Found(_))
-            && send.pending_direct_op_id(held.id).is_none()
+        if let BroadcastMode::Immediate = broadcast_mode
+            && let Some((id, op_id)) = pending_broadcast
         {
-            oracle.broadcast_prepared(held.id, op_id).await?;
+            oracle.broadcast_prepared(id, op_id).await?;
         }
         self.record_open_and_observe(
             held,
             &send,
             &view,
             was_negotiating,
+            captured_failed,
             direct_signed_now,
             direct_bump_signed_now,
             stays_open,
@@ -2541,6 +2611,7 @@ impl KvStore {
         send: &OnchainSend,
         view: &SendView,
         was_negotiating: bool,
+        captured_failed: bool,
         direct_signed_now: bool,
         direct_bump_signed_now: bool,
         stays_open: bool,
@@ -2569,7 +2640,10 @@ impl KvStore {
             Observe::Collect(events) => match send.shown(view) {
                 OnchainSendState::Failed(_) | OnchainSendState::Negotiating => {
                     self.onchain_sends.clear_seen(held);
-                    if was_negotiating && let Recorded::Failed(reason) = send.recorded {
+                    if !captured_failed
+                        && was_negotiating
+                        && let Recorded::Failed(reason) = send.recorded
+                    {
                         events.push(OnchainSendEvent::Failed {
                             id: held.id,
                             reason,
@@ -2629,13 +2703,13 @@ impl KvStore {
         }
     }
 
-    /// Settles the send of `id`, if its record can be read. An attempt ends in no other way.
-    async fn settle_onchain_send<O: SendOracle<Error = SettleError>>(
+    async fn settle_onchain_send_with<O: SendOracle<Error = SettleError>>(
         &self,
         activity: &ActivityStore,
         id: OnchainSendId,
         queued: Queued,
         observe: Observe<'_>,
+        broadcast_mode: BroadcastMode<'_>,
         oracle: &O,
     ) -> Result<Option<(OnchainSend, SendView, bool)>, SettleError> {
         // Held from before the read: an answer older than another task's write could fail what it
@@ -2651,13 +2725,97 @@ impl KvStore {
             Stored::Send(send) => {
                 let was_pending_direct = send.pending_direct_op_id(id).is_some();
                 let (settled, view) = self
-                    .settle_held_send(activity, &held, *send, None, queued, observe, oracle)
+                    .settle_held_send_with(
+                        activity,
+                        &held,
+                        *send,
+                        None,
+                        queued,
+                        observe,
+                        broadcast_mode,
+                        oracle,
+                    )
                     .await?;
                 let already_broadcast =
                     was_pending_direct && matches!(view.direct.prepared, PreparedState::Found(_));
                 Ok(Some((settled, view, already_broadcast)))
             }
         }
+    }
+
+    /// Settles the send of `id`, if its record can be read. An attempt ends in no other way.
+    async fn settle_onchain_send<O: SendOracle<Error = SettleError>>(
+        &self,
+        activity: &ActivityStore,
+        id: OnchainSendId,
+        queued: Queued,
+        observe: Observe<'_>,
+        oracle: &O,
+    ) -> Result<Option<(OnchainSend, SendView, bool)>, SettleError> {
+        self.settle_onchain_send_with(
+            activity,
+            id,
+            queued,
+            observe,
+            BroadcastMode::Immediate,
+            oracle,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps activity store alongside lock, send, settle mode, broadcast mode, and oracle"
+    )]
+    async fn settle_held_send_with<O: SendOracle<Error = SettleError>>(
+        &self,
+        activity: &ActivityStore,
+        held: &SendLock,
+        send: OnchainSend,
+        ended: Option<EndedAttempt>,
+        queued: Queued,
+        observe: Observe<'_>,
+        broadcast_mode: BroadcastMode<'_>,
+        oracle: &O,
+    ) -> Result<(OnchainSend, SendView), SettleError> {
+        let mut reported = self.onchain_sends.reported(held);
+        if queued == Queued::SinceTheStart
+            && let Some(EndedAttempt::Splice(local_ended)) = ended
+        {
+            if let Some(existing) = reported
+                .iter_mut()
+                .find(|existing| existing.user_splice_id == local_ended.user_splice_id)
+            {
+                *existing = local_ended;
+            } else {
+                reported.push(local_ended);
+            }
+        }
+        let clear_reported_pending: Vec<UserSpliceId> =
+            if queued == Queued::SinceTheStart && matches!(ended, Some(EndedAttempt::Splice(_))) {
+                reported.iter().map(|entry| entry.user_splice_id).collect()
+            } else {
+                Vec::new()
+            };
+        let accepted = self.onchain_sends.accepted_of(&send);
+        let mode = match queued {
+            Queued::BeforeTheStart => Settle::AtStart,
+            Queued::SinceTheStart => Settle::Live {
+                accepted: &accepted,
+                reported: &reported,
+            },
+        };
+        self.change_asked_send_with(
+            activity,
+            held,
+            send,
+            observe,
+            broadcast_mode,
+            &clear_reported_pending,
+            oracle,
+            |send, view| send.settled(view, ended, mode),
+        )
+        .await
     }
 
     #[expect(
@@ -2674,28 +2832,27 @@ impl KvStore {
         observe: Observe<'_>,
         oracle: &O,
     ) -> Result<(OnchainSend, SendView), SettleError> {
-        let reported = self.onchain_sends.reported(held);
-        let accepted = self.onchain_sends.accepted_of(&send);
-        let mode = match queued {
-            Queued::BeforeTheStart => Settle::AtStart,
-            Queued::SinceTheStart => Settle::Live {
-                accepted: &accepted,
-                reported: &reported,
-            },
-        };
-        self.change_asked_send(activity, held, send, observe, oracle, |send, view| {
-            send.settled(view, ended, mode)
-        })
+        self.settle_held_send_with(
+            activity,
+            held,
+            send,
+            ended,
+            queued,
+            observe,
+            BroadcastMode::Immediate,
+            oracle,
+        )
         .await
     }
 
-    /// Settles every open send other than `skip`.
-    async fn settle_open_sends<O: SendOracle<Error = SettleError>>(
+    /// Settles every open send other than `skip`, deferring prepared direct broadcasts when asked.
+    async fn settle_open_sends_with<O: SendOracle<Error = SettleError>>(
         &self,
         activity: &ActivityStore,
         skip: Option<OnchainSendId>,
         queued: Queued,
         mut events: Option<&mut Vec<OnchainSendEvent>>,
+        mut deferred_broadcasts: Option<&mut Vec<(OnchainSendId, OnchainOperationId)>>,
         oracle: &O,
     ) -> Result<(), SettleError> {
         for id in self.onchain_sends.open() {
@@ -2704,11 +2861,35 @@ impl KvStore {
                     Some(events) => Observe::Collect(events),
                     None => Observe::Replay,
                 };
-                self.settle_onchain_send(activity, id, queued, observe, oracle)
-                    .await?;
+                let broadcast_mode = match deferred_broadcasts.as_deref_mut() {
+                    Some(deferred) => BroadcastMode::Defer(deferred),
+                    None => BroadcastMode::Immediate,
+                };
+                self.settle_onchain_send_with(
+                    activity,
+                    id,
+                    queued,
+                    observe,
+                    broadcast_mode,
+                    oracle,
+                )
+                .await?;
             }
         }
         Ok(())
+    }
+
+    /// Settles every open send other than `skip`.
+    async fn settle_open_sends<O: SendOracle<Error = SettleError>>(
+        &self,
+        activity: &ActivityStore,
+        skip: Option<OnchainSendId>,
+        queued: Queued,
+        events: Option<&mut Vec<OnchainSendEvent>>,
+        oracle: &O,
+    ) -> Result<(), SettleError> {
+        self.settle_open_sends_with(activity, skip, queued, events, None, oracle)
+            .await
     }
 
     pub(crate) async fn has_negotiating_onchain_send(&self) -> Result<bool, KvError> {
@@ -3109,7 +3290,8 @@ impl KvStore {
         })
     }
 
-    /// The send with an attempt of `user_splice_id`, read newest first until it is found.
+    /// The send with an attempt of `user_splice_id`, scanning without `SendLock` and locking only
+    /// the candidate to confirm ownership.
     async fn onchain_send_of(&self, user_splice_id: UserSpliceId) -> Result<Owner, KvError> {
         let mut page = None;
         let mut unreadable = 0_usize;
@@ -3117,10 +3299,16 @@ impl KvStore {
             let read = self.onchain_sends_page(page).await?;
             unreadable += read.unreadable;
             for id in read.ids {
-                let held = self.onchain_sends.lock(id).await;
-                match self.stored_onchain_send(&held).await? {
+                match self.stored_record(id).await? {
                     Stored::Send(send) if send.holds(user_splice_id) => {
-                        return Ok(Owner::Send(held, send));
+                        let held = self.onchain_sends.lock(id).await;
+                        match self.stored_onchain_send(&held).await? {
+                            Stored::Send(confirmed) if confirmed.holds(user_splice_id) => {
+                                return Ok(Owner::Send(held, confirmed));
+                            }
+                            Stored::Missing | Stored::Send(_) => {}
+                            Stored::Unreadable => unreadable += 1,
+                        }
                     }
                     Stored::Missing | Stored::Send(_) => {}
                     Stored::Unreadable => unreadable += 1,
@@ -3349,11 +3537,66 @@ pub(crate) fn send_view_on_node(
             }
         },
     };
+    Ok(finish_send_view_on_node(
+        node,
+        best_height,
+        splices,
+        prepared,
+        query.stored_txids,
+    ))
+}
+
+/// Async counterpart to [`send_view_on_node`] that awaits `prepared_onchain_tx_async` directly
+/// without `spawn_blocking` or `Runtime::block_on`.
+pub(crate) async fn send_view_on_node_async(
+    node: &Node,
+    id: OnchainSendId,
+    query: SendQuery,
+) -> Result<SendView, SettleError> {
+    let onchain = node.onchain_payment();
+    let best_height = onchain.best_block_height();
+    let splices = if query.user_splice_ids.is_empty() {
+        Splices::default()
+    } else {
+        splices_on_node(node, query.user_splice_ids)
+    };
+    // Read `prepared` before `fail_stop` so a fail-stop racing with prepare never settles as failed.
+    let prepared = match query.direct_op {
+        None => PreparedState::Absent,
+        Some(op) => match onchain.prepared_onchain_tx_async(op).await {
+            Ok(None) => PreparedState::Absent,
+            Ok(Some(prepared)) => PreparedState::Found(prepared),
+            Err(NodeError::CorruptPreparedOnchainTx) => PreparedState::Corrupt,
+            Err(source) => {
+                return Err(SettleError::Prepared {
+                    id,
+                    version: op.version,
+                    source,
+                });
+            }
+        },
+    };
+    Ok(finish_send_view_on_node(
+        node,
+        best_height,
+        splices,
+        prepared,
+        query.stored_txids,
+    ))
+}
+
+fn finish_send_view_on_node(
+    node: &Node,
+    best_height: u32,
+    splices: Splices,
+    prepared: PreparedState,
+    stored_txids: Vec<Txid>,
+) -> SendView {
+    let onchain = node.onchain_payment();
     let fail_stopped = node.fail_stop().is_some();
     let mut tx_statuses = HashMap::new();
     let mut tx_deltas = HashMap::new();
-    for txid in query
-        .stored_txids
+    for txid in stored_txids
         .into_iter()
         .chain(prepared.found().map(|prepared| prepared.txid))
     {
@@ -3376,7 +3619,7 @@ pub(crate) fn send_view_on_node(
             tx_deltas.insert(round.txid, delta);
         }
     }
-    Ok(SendView {
+    SendView {
         direct: DirectView {
             best_height,
             fail_stopped,
@@ -3385,7 +3628,7 @@ pub(crate) fn send_view_on_node(
         },
         splices,
         tx_deltas,
-    })
+    }
 }
 
 fn classify_startup_broadcast(
@@ -3591,11 +3834,13 @@ async fn record_event<O: SendOracle<Error = SettleError>>(
                             Some(events) => Observe::Collect(events),
                             None => Observe::Replay,
                         };
-                        kv.change_asked_send(
+                        kv.change_asked_send_with(
                             activity,
                             &held,
                             *send,
                             observe,
+                            BroadcastMode::Immediate,
+                            &[],
                             oracle,
                             |send, view| {
                                 send.with_negotiated_round(id, *user_splice_id, txid, view)
@@ -3664,7 +3909,8 @@ async fn record_event<O: SendOracle<Error = SettleError>>(
     }
 }
 
-/// Live `SendOracle` backed by an `Arc<Node>`, offloading blocking calls onto the blocking pool.
+/// Live `SendOracle` backed by an `Arc<Node>`, reading prepared records asynchronously without
+/// `spawn_blocking`.
 pub(crate) struct NodeOracle(Arc<Node>);
 
 pub(crate) fn node_oracle(node: &Arc<Node>) -> NodeOracle {
@@ -3675,11 +3921,7 @@ impl SendOracle for NodeOracle {
     type Error = SettleError;
 
     async fn ask(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError> {
-        let node = Arc::clone(&self.0);
-        Handle::current()
-            .spawn_blocking(move || send_view_on_node(&node, id, query))
-            .await
-            .map_err(|source| SettleError::Ask { id, source })?
+        send_view_on_node_async(&self.0, id, query).await
     }
 
     async fn broadcast_prepared(
@@ -3701,6 +3943,25 @@ impl SendOracle for NodeOracle {
                 Ok(())
             }
         }
+    }
+}
+
+/// Pre-start `SendOracle` backed by `Arc<Node>` with async reads and no-op broadcasts.
+struct PreStartNodeOracle(Arc<Node>);
+
+impl SendOracle for PreStartNodeOracle {
+    type Error = SettleError;
+
+    async fn ask(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError> {
+        send_view_on_node_async(&self.0, id, query).await
+    }
+
+    fn broadcast_prepared(
+        &self,
+        _id: OnchainSendId,
+        _op_id: OnchainOperationId,
+    ) -> impl Future<Output = Result<(), SettleError>> {
+        ready(Ok(()))
     }
 }
 
@@ -3735,7 +3996,115 @@ where
     }
 }
 
+/// Phase 1 durable handling for an owning on-chain send on `SpliceNegotiated` and
+/// `SpliceNegotiationFailed` only. Defers prepared direct broadcasts and fences
+/// `kv.onchain_sends.report()` into `EventCommit::release()`.
+pub(crate) async fn handle_event_phase1(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    activity: &ActivityStore,
+    event: &Event,
+    out_events: &mut Vec<OnchainSendEvent>,
+    out_broadcasts: &mut Vec<(OnchainSendId, OnchainOperationId)>,
+) -> Result<Phase1OnchainOutcome, SettleError> {
+    let oracle = node_oracle(node);
+    match event {
+        Event::SpliceNegotiated {
+            new_funding_txo,
+            user_splice_id: Some(user_splice_id),
+            ..
+        } => {
+            let txid = new_funding_txo.txid;
+            match kv.onchain_send_of(*user_splice_id).await? {
+                Owner::NoneReadable { unreadable } => {
+                    if unreadable > 0 {
+                        log::error!(
+                            "splice {user_splice_id} is signed as {txid} and may be of a send \
+                             whose record cannot be read"
+                        );
+                    }
+                }
+                Owner::Send(held, send) => {
+                    let id = held.id;
+                    kv.change_asked_send_with(
+                        activity,
+                        &held,
+                        *send,
+                        Observe::Collect(out_events),
+                        BroadcastMode::Defer(out_broadcasts),
+                        &[],
+                        &oracle,
+                        |send, view| send.with_negotiated_round(id, *user_splice_id, txid, view),
+                    )
+                    .await?;
+                }
+            }
+            Ok(Phase1OnchainOutcome::default())
+        }
+        Event::SpliceNegotiationFailed {
+            reason,
+            user_splice_id: Some(user_splice_id),
+            ..
+        } => {
+            let mut pending_report = None;
+            if let Owner::Send(held, send) = kv.onchain_send_of(*user_splice_id).await? {
+                let id = held.id;
+                let ended = Ended {
+                    user_splice_id: *user_splice_id,
+                    why: reason.as_ref().into(),
+                };
+                let (settled, view) = kv
+                    .settle_held_send_with(
+                        activity,
+                        &held,
+                        *send,
+                        Some(EndedAttempt::Splice(ended)),
+                        Queued::SinceTheStart,
+                        Observe::Collect(out_events),
+                        BroadcastMode::Defer(out_broadcasts),
+                        &oracle,
+                    )
+                    .await?;
+                if matches!(settled.recorded, Recorded::Negotiating) {
+                    pending_report = Some(PendingSpliceReport { id, ended });
+                }
+                if should_emit_bump_failed(Queued::SinceTheStart, &settled, *user_splice_id, &view)
+                {
+                    out_events.push(OnchainSendEvent::BumpFailed {
+                        id,
+                        bump_id: public_bump_id(*user_splice_id),
+                        reason: ended.why,
+                    });
+                }
+            }
+            Ok(Phase1OnchainOutcome { pending_report })
+        }
+        _ => Ok(Phase1OnchainOutcome::default()),
+    }
+}
+
+/// Phase 2 open-send settling, preserving partial events and deferred broadcasts across errors.
+pub(crate) async fn settle_open_sends_phase2(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    activity: &ActivityStore,
+    out_events: &mut Vec<OnchainSendEvent>,
+    out_broadcasts: &mut Vec<(OnchainSendId, OnchainOperationId)>,
+) -> Result<(), SettleError> {
+    let oracle = node_oracle(node);
+    kv.settle_open_sends_with(
+        activity,
+        None,
+        Queued::SinceTheStart,
+        Some(out_events),
+        Some(out_broadcasts),
+        &oracle,
+    )
+    .await
+}
+
 /// Applies an event of the running `node`, which may be acknowledged only once this returns `Ok`.
+#[cfg(test)]
 pub(crate) async fn handle_event(
     node: &Arc<Node>,
     kv: &KvStore,
@@ -3745,6 +4114,7 @@ pub(crate) async fn handle_event(
     handle_event_with(kv, activity, event, &node_oracle(node)).await
 }
 
+#[cfg(test)]
 async fn handle_event_with<O: SendOracle<Error = SettleError>>(
     kv: &KvStore,
     activity: &ActivityStore,
@@ -3775,6 +4145,17 @@ pub(crate) async fn replay_event(
         ask,
         broadcast: |_, _| Ok(()),
     };
+    record_event(kv, activity, event, Queued::BeforeTheStart, None, &oracle).await
+}
+
+/// Async pre-start replay for `EventDelivery::PreStart` inside `EventSink::on_event`.
+pub(crate) async fn replay_event_async(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    activity: &ActivityStore,
+    event: &Event,
+) -> Result<(), SettleError> {
+    let oracle = PreStartNodeOracle(Arc::clone(node));
     record_event(kv, activity, event, Queued::BeforeTheStart, None, &oracle).await
 }
 
@@ -5071,6 +5452,7 @@ pub(crate) mod tests {
                     PaymentHash([150 + byte; 32]),
                     1_000,
                     Msat(0),
+                    true,
                     20 + u64::from(byte),
                 )
                 .await
@@ -5134,6 +5516,7 @@ pub(crate) mod tests {
                     PaymentHash([byte; 32]),
                     1_000,
                     Msat(0),
+                    true,
                     u64::MAX - 500 + u64::from(byte),
                 )
                 .await

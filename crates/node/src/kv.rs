@@ -109,6 +109,7 @@ impl<S: PaginatedKVStore + Send + Sync + 'static> SharedStore<S> {
             KvStore {
                 store: shared,
                 onchain_sends: Sends::default(),
+                splice_in_lock: Arc::new(tokio::sync::Mutex::new(())),
             },
         )
     }
@@ -259,6 +260,7 @@ impl<S: PaginatedKVStore + Send + Sync + 'static> DynKv for S {
 pub(crate) struct KvStore {
     store: Arc<dyn DynKv>,
     pub(crate) onchain_sends: Sends,
+    pub(crate) splice_in_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl KvStore {

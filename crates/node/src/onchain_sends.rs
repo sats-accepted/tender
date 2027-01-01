@@ -1004,7 +1004,8 @@ pub struct OnchainPayment {
     /// What the latest attempt bid.
     pub rate: ResolvedRate,
     pub state: OnchainSendState,
-    /// The latest splice fee bump recorded at the send, which its `BumpFailed` names.
+    /// On ordinary reads, the latest splice fee bump recorded at the send; only a successful
+    /// [`crate::Wallet::bump_onchain`] handover response establishes the active bump ID to follow.
     pub bump_id: Option<BumpId>,
 }
 
@@ -4086,6 +4087,8 @@ pub(crate) mod tests {
         pub(crate) pending: Vec<UserSpliceId>,
         pub(crate) prepared: HashMap<OnchainOperationId, Result<PreparedState, NodeError>>,
         pub(crate) rounds: Vec<(UserSpliceId, SpliceOutRound)>,
+        /// Rounds omitted during `read_splices`'s per-id pass and visible only in its combined query.
+        pub(crate) rounds_on_combined_only: Vec<(UserSpliceId, SpliceOutRound)>,
         pub(crate) tx_statuses: HashMap<Txid, OnchainTxStatus>,
     }
 
@@ -4119,8 +4122,15 @@ pub(crate) mod tests {
                 &self.channels,
                 |splice| self.pending.contains(&splice),
                 |ids| {
+                    let combined = ids.len() > 1;
                     self.rounds
                         .iter()
+                        .chain(
+                            combined
+                                .then_some(self.rounds_on_combined_only.as_slice())
+                                .into_iter()
+                                .flatten(),
+                        )
                         .filter(|(splice, _)| ids.contains(splice))
                         .map(|(_, round)| round.clone())
                         .collect()

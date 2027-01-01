@@ -8,36 +8,37 @@ use tender_node::{
     ActivityArithmeticError, ActivityCursor, ActivityDecodeError, ActivityEntry,
     ActivityEntryError, ActivityId, ActivityIdError, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, ActivityPageNext, ActivityStatus, ActivityStoreError, ActivityTagField,
-    ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpOnchainError,
-    BumpOnchainReason, CashuRequest, ChainQuery, ChainRequestError, Channel, ChannelId,
-    CheckpointSummary, CloseAccepted, CloseActivityStatus, CloseChannelError, CloseError,
-    CloseFundingNeeded, CloseMode, ClosingType, CorruptMetaError, CorruptRowError, CreationError,
-    Currency, CursorError, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, Destination,
-    DuplicateSend, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl,
-    ExactAmount, FINALIZATION_DEPTH, FailStop, FailStopCause, FailStopOperation, FailStopRecord,
-    FailedBack, FeePriority, FeeRate, FeeSelection, Found, GraphSyncBoundError, HeldCoin, HeldPart,
-    InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd, InvoiceEntry,
-    InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError, LeftOut,
-    LightningSyncInterval, LnSendActivityStatus, LockReport, LockReportError, LogFilePath,
-    LogLevel, LogSink, LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed,
-    MaxActivityEntries, MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee,
-    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method,
-    Mnemonic, Msat, NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError,
-    NotExactAmount, NotFailedBack, NotMsat, NotNetwork, NotSendFailure, OnchainActivityStatus,
-    OnchainAmount, OnchainFeeEstimates, OnchainPayee, OnchainPayment, OnchainPreflight,
-    OnchainRefused, OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
-    OnchainSendReason, OnchainSendSource, OnchainSendState, OnchainSyncInterval,
-    OnchainTierPreflight, OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError,
-    ParseOrSemanticError, ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId,
-    PaymentSizes, PendingPart, Ppm, PreviewedRecoverySweep, Priced, PublicKey, QuoteRefusal,
-    RateRefused, Receivable, ReceiveError, RecordAccess, RecordDecodeError, RecoverError,
-    RecoveredSweep, Refusal, ResolvedRate, RetrySet, RgsLimits, RgsSyncStatus, RgsTimeout, RgsUrl,
-    Sat, SatPerKvb, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat,
-    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInActivityStatus,
-    SpliceInError, SpliceInFailure, StartError, StaticRemoteRecoveryReport, StuckSendAfter,
-    TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId,
-    VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin,
-    destination, ldk_network, receive_qr,
+    ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpEnd,
+    BumpOnchainError, BumpOnchainReason, CashuRequest, ChainQuery, ChainRequestError, Channel,
+    ChannelId, CheckpointSummary, CloseAccepted, CloseActivityStatus, CloseChannelError,
+    CloseError, CloseFundingNeeded, CloseMode, ClosingType, CorruptMetaError, CorruptRowError,
+    CreationError, Currency, CursorError, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation,
+    Destination, DuplicateSend, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency,
+    EsploraUrl, ExactAmount, FINALIZATION_DEPTH, FailStop, FailStopCause, FailStopOperation,
+    FailStopRecord, FailedBack, FeePriority, FeeRate, FeeSelection, FollowBumpError,
+    FollowOnchainError, Found, GraphSyncBoundError, HeldCoin, HeldPart, InvalidCursorCause,
+    Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd, InvoiceEntry, InvoiceEntryError,
+    InvoiceError, InvoicePage, InvoiceState, InvoicesError, LeftOut, LightningSyncInterval,
+    LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
+    LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed, MaxActivityEntries,
+    MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate,
+    MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
+    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
+    NotNetwork, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainFeeEstimates,
+    OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused, OnchainSendActivityStatus,
+    OnchainSendEnd, OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason,
+    OnchainSendSource, OnchainSendState, OnchainSyncInterval, OnchainTierPreflight,
+    OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError, ParseOrSemanticError,
+    ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart,
+    Ppm, PreviewedRecoverySweep, Priced, PublicKey, QuoteRefusal, RateRefused, Receivable,
+    ReceiveError, RecordAccess, RecordDecodeError, RecoverError, RecoveredSweep, Refusal,
+    ResolvedRate, RetrySet, RgsLimits, RgsSyncStatus, RgsTimeout, RgsUrl, Sat, SatPerKvb, SatPerVb,
+    ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat, SignedSend, SignedSplice,
+    SocketAddress, SocketAddressParseError, SpliceInActivityStatus, SpliceInError, SpliceInFailure,
+    StartError, StaticRemoteRecoveryReport, StuckSendAfter, Subscription, TierQuoteOutcome,
+    ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId,
+    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, destination,
+    ldk_network, receive_qr,
 };
 use tender_node::{
     Bolt11SendAllError, LnurlError, LnurlSendError, LnurlTransportError, NameHint,
@@ -258,10 +259,40 @@ async fn send_on_chain(
         .map(|sent| sent.state);
     let bumped: Result<OnchainPayment, BumpOnchainError> = wallet.bump_onchain(id, rate).await;
     let _bump_reason: Option<BumpOnchainReason> = bumped.err().map(BumpOnchainError::into_reason);
+    let follow_onchain: Result<OnchainSendEnd, FollowOnchainError> = wallet
+        .follow_onchain(id, Some(Duration::from_secs(3)))
+        .await;
+    if let Err(err) = &follow_onchain {
+        let _: ErrorKind = err.kind();
+    }
     Ok(match state {
         Some(OnchainSendState::Signed(signed)) => (built_amount, payment.rate, Some(signed)),
         _ => (built_amount, payment.rate, None),
     })
+}
+
+async fn follow_onchain_bump(
+    wallet: &Wallet,
+    events: Subscription,
+    returned: Box<OnchainPayment>,
+    prior_txid: bitcoin::Txid,
+) -> Result<BumpEnd, ErrorKind> {
+    wallet
+        .follow_bump(events, returned, prior_txid, Some(Duration::from_secs(3)))
+        .await
+        .map_err(|err: FollowBumpError| {
+            let _: bool = matches!(
+                err,
+                FollowBumpError::Ended { .. }
+                    | FollowBumpError::Lagged { .. }
+                    | FollowBumpError::MissingAfterBumpFailed { .. }
+                    | FollowBumpError::NoBumpInProgress { .. }
+                    | FollowBumpError::NoSend { .. }
+                    | FollowBumpError::ReadAfterBumpFailed { .. }
+                    | FollowBumpError::Send(_)
+            );
+            err.kind()
+        })
 }
 
 fn onchain_refusal(error: &OnchainSendError) -> (ErrorKind, Option<(Sat, Option<FeeRate>)>) {
@@ -705,7 +736,12 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         match_invoice_entry_error,
     );
     let _ = "invoices.".parse::<InvoiceCursor>().unwrap_err() as CursorError;
-    let _ = (send_on_chain, preflight_on_chain, onchain_refusal);
+    let _ = (
+        send_on_chain,
+        follow_onchain_bump,
+        preflight_on_chain,
+        onchain_refusal,
+    );
     let _ = preflight_tiers_on_chain;
     let _ = Wallet::onchain_fee_estimates as fn(&Wallet) -> OnchainFeeEstimates;
     let _ = Wallet::onchain_fee_estimate as fn(&Wallet) -> SatPerVb;

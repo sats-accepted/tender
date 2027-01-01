@@ -190,7 +190,7 @@ detection.
   | `/onchain-payments/preflight-tiers` | `POST` | Prices the send at the low, medium and high priorities from one read of the funds and estimates, without sending (`OnchainPaymentTierPreflight` in `crates/api`; spec 03) |
   | `/onchain-fee-estimates` | `GET` | The wallet's estimate at each priority (`OnchainFeeEstimates` in `crates/api`; spec 03, Fee rate) |
   | `/onchain-payments/{id}` | `GET` | An on-chain send's state (`negotiating`, `confirming`, `confirmed`, `conflicted`, `failed`), fee estimate, and tx details once signed |
-  | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send at `fee_rate_sat_per_kvb` (spec 03), returning `200 OK` (for a direct send, after recording and best-effort broadcast; for a splice-out, the pre-bump payment while negotiating) |
+  | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send at `fee_rate_sat_per_kvb` (spec 03), returning `200 OK` (for a direct send, after recording and best-effort broadcast; for a splice-out, the payment refreshed against prior splice rounds while negotiating) |
   | `/recover` | `POST` | Sweeps the outputs of force-closed channels that the seed alone finds (Recovering from the seed) |
   | `/events` | `GET` | The Server-Sent Events stream |
   | `/openapi.json` | `GET` | OpenAPI document generated from the routes served |
@@ -469,10 +469,34 @@ detection.
   which event arrived. `onchain_payment_bump_failed` is emitted only live
   (never on startup replay), only for a bump id recorded in `bump_splices`
   whose round is unsigned or dead, and only while the send still reads as
-  `confirming`. It carries the `bump_id` it is about, and an on-chain payment's
-  `bump_id` is the latest splice fee bump recorded at the send, so a client
-  waiting for one bump ignores another's failure. A client re-reads the
-  resource an event names, and never counts an event as money.
+  `confirming`. It carries the `bump_id` it is about. On ordinary reads an
+  on-chain payment's `bump_id` is the latest splice fee bump recorded at the
+  send, whereas only a successful `bump_onchain` handover response establishes
+  the active bump id to follow: it refreshes and persists newly signed splice
+  rounds against the full splice set, returns terminal states directly, and
+  queries the prior splice ids (excluding the new bump id) whenever the full
+  view is still confirming so an earlier round signing before handover neither
+  masks the new bump nor disagrees with subsequent reads, while the new bump
+  signing before refresh still reads as bumped. A client waiting for one bump
+  ignores another's failure. A client re-reads the resource an event names, and
+  never counts an event as money.
+- For embedded surfaces, the library provides boxed async followers for
+  on-chain sends (`Wallet::follow_onchain`) and fee bumps
+  (`Wallet::follow_bump`). `follow_onchain` subscribes before its first read
+  and follows until the send signs or fails; `follow_bump` takes a
+  pre-subscribed `Subscription`, the handover `OnchainPayment` and the
+  confirming `prior_txid` read before bumping, using the handover's confirming
+  txid as baseline when `bump_id` is set and `prior_txid` otherwise, and
+  preserving the failure reason after a matching `OnchainPaymentBumpFailed`
+  both if reading fails (`ReadAfterBumpFailed`) and if the send is missing
+  (`MissingAfterBumpFailed`). Both accept an optional `repoll` interval that
+  re-reads without dropping the subscription, and both perform an unconditional
+  final read after the event loop ends. Fail-stop leaves a negotiating direct
+  send unsettled and does not end the event loop, so hosts installing a
+  fail-stop handler must race followers against fail-stop; if a direct send
+  signs while its record write fails (`SignedUnrecorded`), no confirming event
+  fires immediately, so hosts that need bounded convergence pass a `repoll`
+  interval.
 - A client too slow to keep up with the stream is told it fell behind, by
   an event of type `lagged`, and disconnected. It reconnects and reads
   again.

@@ -57,7 +57,9 @@ pub use channels::{
     Funding,
 };
 use detached::{DETACHED_STOP_WAIT, DetachedTasks};
-pub use follow::{FollowError, InvoiceEnd, SendEnd};
+pub use follow::{
+    BumpEnd, FollowBumpError, FollowError, FollowOnchainError, InvoiceEnd, OnchainSendEnd, SendEnd,
+};
 use hand_off::HandOffs;
 pub use invoices::{
     InvalidCursorCause, Invoice, InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage,

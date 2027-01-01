@@ -498,7 +498,7 @@ pub(super) async fn fee_estimates(State(served): State<Served>) -> Json<OnchainF
     params(("id" = String, Path, description = "The send's id, as 64 lowercase hex characters")),
     request_body = BumpOnchainPayment,
     responses(
-        (status = OK, description = "The send after recording the bump (or the pre-bump send while a splice bump negotiates)", body = OnchainPaymentResource),
+        (status = OK, description = "The send after recording the bump (or the send refreshed against prior splice rounds while a splice bump negotiates)", body = OnchainPaymentResource),
         (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
         (status = NOT_FOUND, body = ProblemDetails, content_type = "application/problem+json"),
         (status = CONFLICT, body = ProblemDetails, content_type = "application/problem+json"),

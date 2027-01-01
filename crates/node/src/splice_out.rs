@@ -1794,13 +1794,88 @@ async fn bump_direct<N: SpliceOutNode>(
     settle_after_direct_refusal(&activity, &kv, &node, &held, send, why).await
 }
 
+async fn refresh_full_splice_view<N: SpliceOutNode>(
+    kv: &KvStore,
+    node: &N,
+    held: &crate::onchain_sends::SendLock,
+    send: &mut OnchainSend,
+) -> Result<OnchainPayment, SettleError> {
+    let id = held.id;
+    let query = send.query(id);
+    let full_view = blocking(node, move |node| node.send_view(id, query))
+        .await
+        .map_err(|source| SettleError::Ask { id, source })??;
+    let full_send = send.clone().with_signed_rounds(&full_view.splices);
+    if full_send != *send {
+        kv.write_onchain_send(held, &full_send).await?;
+        kv.onchain_sends.clear_settled(held, &full_send);
+        kv.onchain_sends.set_open(held, true);
+        full_send.log_replaced_signed_rounds(id, send, &full_view.splices);
+        *send = full_send;
+    }
+    Ok(send.payment(id, &full_view))
+}
+
+/// Once LDK holds `bump_id`, refreshes and persists newly signed splice rounds against the full
+/// splice set so subsequent reads agree with the handover baseline. Returns terminal states
+/// directly; whenever the full view is still confirming, queries the prior splice ids (excluding
+/// `bump_id`) for the handover baseline, re-reading the full set if the send settled in between.
+async fn refresh_splice_bump_baseline<N: SpliceOutNode>(
+    kv: &KvStore,
+    node: &N,
+    held: &crate::onchain_sends::SendLock,
+    materialized: &OnchainSend,
+    mut send: OnchainSend,
+    bump_id: UserSpliceId,
+) -> Result<OnchainPayment, SettleError> {
+    let id = held.id;
+    let full_payment = refresh_full_splice_view(kv, node, held, &mut send).await?;
+    if !matches!(
+        full_payment.state,
+        OnchainSendState::Signed(SignedSend {
+            state: SignedState::Confirming,
+            ..
+        })
+    ) {
+        return Ok(OnchainPayment {
+            bump_id: Some(public_bump_id(bump_id)),
+            ..full_payment
+        });
+    }
+    let prior_query = materialized.query(id);
+    let prior_view = blocking(node, move |node| node.send_view(id, prior_query))
+        .await
+        .map_err(|source| SettleError::Ask { id, source })??;
+    let prior_payment = materialized
+        .clone()
+        .with_signed_rounds(&prior_view.splices)
+        .payment(id, &prior_view);
+    if matches!(
+        prior_payment.state,
+        OnchainSendState::Signed(SignedSend {
+            state: SignedState::Confirming,
+            ..
+        })
+    ) {
+        return Ok(OnchainPayment {
+            bump_id: Some(public_bump_id(bump_id)),
+            ..prior_payment
+        });
+    }
+    let refreshed_full = refresh_full_splice_view(kv, node, held, &mut send).await?;
+    Ok(OnchainPayment {
+        bump_id: Some(public_bump_id(bump_id)),
+        ..refreshed_full
+    })
+}
+
 async fn pop_bump_splice_id<N: SpliceOutNode>(
     kv: &KvStore,
     node: &N,
     held: &crate::onchain_sends::SendLock,
+    materialized: &OnchainSend,
     mut send: OnchainSend,
     bump_id: UserSpliceId,
-    payment: OnchainPayment,
     why: BumpOnchainReason,
 ) -> Result<OnchainPayment, BumpOnchainError> {
     let id = held.id;
@@ -1821,10 +1896,17 @@ async fn pop_bump_splice_id<N: SpliceOutNode>(
         }
     };
     if in_ldk {
-        return Ok(OnchainPayment {
-            bump_id: Some(public_bump_id(bump_id)),
-            ..payment
-        });
+        return refresh_splice_bump_baseline(kv, node, held, materialized, send, bump_id)
+            .await
+            .map_err(|source| {
+                BumpOnchainError::new(
+                    id,
+                    BumpOnchainReason::Unsettled {
+                        source,
+                        why: Box::new(why),
+                    },
+                )
+            });
     }
     if let Recorded::Signed(signed) = &mut send.recorded
         && signed.bump_splices.last() == Some(&bump_id)
@@ -1963,10 +2045,14 @@ async fn bump_splice<N: SpliceOutNode>(
     let why = match answer {
         Err(source) => return Err(BumpOnchainError::new(id, BumpOnchainReason::Lost(source))),
         Ok(Ok(SpliceBumpOutcome::Bumped(_))) => {
-            return Ok(OnchainPayment {
-                bump_id: Some(public_bump_id(bump_id)),
-                ..payment
-            });
+            return refresh_splice_bump_baseline(&kv, &node, &held, &materialized, send, bump_id)
+                .await
+                .map_err(|err| match err {
+                    SettleError::Ask { source, .. } => {
+                        BumpOnchainError::new(id, BumpOnchainReason::Lost(source))
+                    }
+                    source => BumpOnchainError::new(id, BumpOnchainReason::Unread(source)),
+                });
         }
         Ok(Ok(SpliceBumpOutcome::FeeRateTooLow {
             min_fee_rate_sat_per_kwu,
@@ -1991,7 +2077,7 @@ async fn bump_splice<N: SpliceOutNode>(
         }
         Ok(Err((None, source))) => BumpOnchainReason::CannotBumpSplice { fee_rate, source },
     };
-    pop_bump_splice_id(&kv, &node, &held, send, bump_id, payment, why).await
+    pop_bump_splice_id(&kv, &node, &held, &materialized, send, bump_id, why).await
 }
 
 /// `to`, if it is of `network`.
@@ -2161,9 +2247,11 @@ impl Wallet {
     /// For a direct send, prepares, records, and best-effort broadcasts a replacement transaction
     /// without shrinking recipient outputs, returning the updated payment (or the refreshed state
     /// if broadcast was skipped because the send had already resolved). For a splice-out, queues a
-    /// channel-only replacement splice with the LSP and returns the pre-bump payment; the
-    /// replacement transaction or bump failure arrives via [`crate::WalletEvent::OnchainPaymentConfirming`]
-    /// or [`crate::WalletEvent::OnchainPaymentBumpFailed`].
+    /// channel-only replacement splice with the LSP, persists any newly signed rounds, and returns
+    /// the refreshed payment (holding the baseline at the prior confirming txid while still
+    /// confirming, or returning a terminal state directly); the replacement transaction or bump
+    /// failure arrives via [`crate::WalletEvent::OnchainPaymentConfirming`] or
+    /// [`crate::WalletEvent::OnchainPaymentBumpFailed`].
     ///
     /// Waits up to 10 s while capacity is bought, another splice starts, or an earlier request for
     /// the send holds it. A future dropped while waiting for the splice slot bumps nothing; one
@@ -2174,7 +2262,9 @@ impl Wallet {
     /// The send does not exist, is not confirming, cannot be bumped, the channel is offline,
     /// unusable, or busy with another splice, no channel is listed while a closed channel is still
     /// unresolved, the fee rate is below the replacement minimum, funds are insufficient, LDK Node
-    /// refuses or has fail-stopped, the store fails, or the runtime shuts down.
+    /// refuses or has fail-stopped, the store fails, or the runtime shuts down. For a splice-out,
+    /// a baseline refresh failure (`Lost`, `Unread`, or `Unsettled`) can occur even after LDK
+    /// accepted the bump, so the bump may already be in flight.
     pub async fn bump_onchain(
         &self,
         id: OnchainSendId,
@@ -2285,11 +2375,20 @@ pub(crate) mod tests {
         TakesAndRefuses,
     }
 
+    type BumpEffect = Box<dyn FnOnce(&mut Ldk, UserSpliceId) + Send>;
+    type ViewEffect = Box<dyn FnMut(&mut Ldk, &SendQuery) + Send>;
+
     pub(crate) struct Fake {
         pub(crate) answer: Answer,
         asked: Vec<(SpliceOut, UserSpliceId)>,
         bump_answer: SpliceBumpAnswer,
         bump_asked: Vec<(ChannelTarget, Vec<UserSpliceId>, FeeRate, UserSpliceId)>,
+        /// Mutates `ldk` when `bump_splice_out_fee` runs, simulating concurrent round signing.
+        on_bump: Option<BumpEffect>,
+        /// Mutates `ldk` before `send_view` reads it, simulating transitions between reads.
+        on_view: Option<ViewEffect>,
+        /// Error returned by the next `send_view` call after `bump_splice_out_fee` ran.
+        view_error_after_bump: Option<NodeError>,
         direct_answer: DirectAnswer,
         direct_asked: Vec<(OnchainOperationId, DirectSend)>,
         direct_broadcasts: Vec<OnchainOperationId>,
@@ -2345,6 +2444,9 @@ pub(crate) mod tests {
                 asked: Vec::new(),
                 bump_answer: SpliceBumpAnswer::Bumped,
                 bump_asked: Vec::new(),
+                on_bump: None,
+                on_view: None,
+                view_error_after_bump: None,
                 direct_answer: DirectAnswer::Prepares(direct_prepared(7, 50_000, 700, ESTIMATE)),
                 direct_asked: Vec::new(),
                 direct_broadcasts: Vec::new(),
@@ -2599,6 +2701,9 @@ pub(crate) mod tests {
             let mut fake = self.fake();
             fake.bump_asked
                 .push((target, expected_prior_ids, fee_rate, user_splice_id));
+            if let Some(effect) = fake.on_bump.take() {
+                effect(&mut fake.ldk, user_splice_id);
+            }
             let answer = fake.bump_answer.clone();
             match answer {
                 SpliceBumpAnswer::Bumped => {
@@ -2667,7 +2772,20 @@ pub(crate) mod tests {
         }
 
         fn send_view(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError> {
-            let fake = self.fake();
+            let mut fake = self.fake();
+            if !fake.bump_asked.is_empty()
+                && let Some(source) = fake.view_error_after_bump.take()
+            {
+                return Err(SettleError::Prepared {
+                    id,
+                    version: 0,
+                    source,
+                });
+            }
+            if let Some(mut effect) = fake.on_view.take() {
+                effect(&mut fake.ldk, &query);
+                fake.on_view = Some(effect);
+            }
             fake.ldk.view(id, &query, fake.fail_stop.is_some())
         }
 
@@ -5427,6 +5545,449 @@ pub(crate) mod tests {
             bump(&kv, &ready, ID, 10).unwrap_err().reason(),
             BumpOnchainReason::NotBumpable { .. }
         ));
+    }
+
+    fn signed_conflicted_round(tx_byte: u8, by_byte: u8) -> tender_ldk_engine::SpliceOutRound {
+        tender_ldk_engine::SpliceOutRound {
+            state: Signed,
+            ..conflicted_round(tx_byte, by_byte)
+        }
+    }
+
+    #[test]
+    fn bump_onchain_splice_refreshes_and_persists_prior_and_self_signed_rounds() {
+        let s0 = UserSpliceId(1);
+        let b1 = UserSpliceId(2);
+        let t0 = Txid::from_byte_array([7; 32]);
+        let t1 = Txid::from_byte_array([8; 32]);
+        let t2 = Txid::from_byte_array([9; 32]);
+
+        for answer in [SpliceBumpAnswer::Bumped, SpliceBumpAnswer::TakesAndRefuses] {
+            for b2_also_signs in [false, true] {
+                let (_, kv) = store();
+                let mut record =
+                    crate::onchain_sends::SignedRecord::one(crate::onchain_sends::SignedVersion {
+                        txid: t0,
+                        cost: None,
+                    });
+                record.bump_splices.push(b1);
+                seed_splice_confirming(&kv, s0, Recorded::Signed(record));
+                let node = FakeNode::over(Ldk {
+                    channels: vec![channel(vec![candidate(s0, negotiated(7))])],
+                    rounds: vec![(s0, round(7, Signed))],
+                    ..Ldk::default()
+                });
+                node.set(|fake| {
+                    fake.bump_answer = answer.clone();
+                    fake.on_bump = Some(Box::new(move |ldk, b2| {
+                        ldk.rounds.push((b1, round(8, Signed)));
+                        let mut candidates =
+                            vec![candidate(s0, negotiated(7)), candidate(b1, negotiated(8))];
+                        if b2_also_signs {
+                            ldk.rounds.push((b2, round(9, Signed)));
+                            candidates.push(candidate(b2, negotiated(9)));
+                        }
+                        ldk.channels = vec![channel(candidates)];
+                    }));
+                });
+
+                let handover = bump(&kv, &node, ID, 10).unwrap();
+                let stored = read(&kv, ID);
+                let b2 = *stored.bump_splices().last().unwrap();
+                assert_eq!(handover.bump_id, Some(public_bump_id(b2)));
+                assert!(
+                    matches!(
+                        handover.state,
+                        OnchainSendState::Signed(SignedSend {
+                            state: SignedState::Confirming,
+                            version,
+                        }) if version.txid == t1
+                    ),
+                    "{answer:?} b2_also_signs={b2_also_signs}: {handover:?}"
+                );
+
+                let read_back = block_on(kv.onchain_payment(ID, &oracle(&node)))
+                    .unwrap()
+                    .unwrap();
+                let expected_read_txid = if b2_also_signs { t2 } else { t1 };
+                assert!(
+                    matches!(
+                        read_back.state,
+                        OnchainSendState::Signed(SignedSend {
+                            state: SignedState::Confirming,
+                            version,
+                        }) if version.txid == expected_read_txid
+                    ),
+                    "{answer:?} b2_also_signs={b2_also_signs}: {read_back:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bump_onchain_splice_reports_confirmed_bump_on_refresh() {
+        let s0 = UserSpliceId(1);
+        let b1 = UserSpliceId(2);
+        let t0 = Txid::from_byte_array([7; 32]);
+        let t2 = Txid::from_byte_array([9; 32]);
+
+        for answer in [SpliceBumpAnswer::Bumped, SpliceBumpAnswer::TakesAndRefuses] {
+            let (_, kv) = store();
+            let mut record =
+                crate::onchain_sends::SignedRecord::one(crate::onchain_sends::SignedVersion {
+                    txid: t0,
+                    cost: None,
+                });
+            record.bump_splices.push(b1);
+            seed_splice_confirming(&kv, s0, Recorded::Signed(record));
+            let node = FakeNode::over(Ldk {
+                channels: vec![channel(vec![candidate(s0, negotiated(7))])],
+                rounds: vec![(s0, round(7, Signed))],
+                ..Ldk::default()
+            });
+            node.set(|fake| {
+                fake.bump_answer = answer.clone();
+                fake.on_bump = Some(Box::new(move |ldk, b2| {
+                    ldk.rounds = vec![
+                        (s0, signed_conflicted_round(7, 9)),
+                        (b1, signed_conflicted_round(8, 9)),
+                        (b2, confirmed_round(9)),
+                    ];
+                }));
+            });
+            let handover = bump(&kv, &node, ID, 10).unwrap();
+            let stored = read(&kv, ID);
+            let b2 = *stored.bump_splices().last().unwrap();
+            assert_eq!(handover.bump_id, Some(public_bump_id(b2)));
+            assert!(
+                matches!(
+                    handover.state,
+                    OnchainSendState::Signed(SignedSend {
+                        state: SignedState::Confirmed { confirmations, .. },
+                        version,
+                    }) if confirmations.get() == 1 && version.txid == t2
+                ),
+                "{answer:?}: {handover:?}"
+            );
+            let read_back = block_on(kv.onchain_payment(ID, &oracle(&node)))
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    read_back.state,
+                    OnchainSendState::Signed(SignedSend {
+                        state: SignedState::Confirmed { confirmations, .. },
+                        version,
+                    }) if confirmations.get() == 1 && version.txid == t2
+                ),
+                "{answer:?}: {read_back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bump_onchain_splice_returns_conflicted_when_foreign_tx_beats_all_rounds() {
+        let s0 = UserSpliceId(1);
+        let b1 = UserSpliceId(2);
+        let t0 = Txid::from_byte_array([7; 32]);
+
+        for answer in [SpliceBumpAnswer::Bumped, SpliceBumpAnswer::TakesAndRefuses] {
+            let (_, kv) = store();
+            let mut record =
+                crate::onchain_sends::SignedRecord::one(crate::onchain_sends::SignedVersion {
+                    txid: t0,
+                    cost: None,
+                });
+            record.bump_splices.push(b1);
+            seed_splice_confirming(&kv, s0, Recorded::Signed(record));
+            let node = FakeNode::over(Ldk {
+                channels: vec![channel(vec![candidate(s0, negotiated(7))])],
+                rounds: vec![(s0, round(7, Signed))],
+                ..Ldk::default()
+            });
+            node.set(|fake| {
+                fake.bump_answer = answer.clone();
+                fake.on_bump = Some(Box::new(move |ldk, b2| {
+                    ldk.rounds = vec![
+                        (s0, signed_conflicted_round(7, 0xfe)),
+                        (b1, signed_conflicted_round(8, 0xfe)),
+                        (b2, signed_conflicted_round(9, 0xfe)),
+                    ];
+                }));
+            });
+            let handover = bump(&kv, &node, ID, 10).unwrap();
+            assert!(
+                matches!(
+                    handover.state,
+                    OnchainSendState::Signed(SignedSend {
+                        state: SignedState::Conflicted,
+                        ..
+                    })
+                ),
+                "{answer:?}: {handover:?}"
+            );
+            let read_back = block_on(kv.onchain_payment(ID, &oracle(&node)))
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    read_back.state,
+                    OnchainSendState::Signed(SignedSend {
+                        state: SignedState::Conflicted,
+                        ..
+                    })
+                ),
+                "{answer:?}: {read_back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bump_onchain_splice_handles_torn_read_where_bump_signs_after_per_id_summary() {
+        let s0 = UserSpliceId(1);
+        let b1 = UserSpliceId(2);
+        let t0 = Txid::from_byte_array([7; 32]);
+        let t1 = Txid::from_byte_array([8; 32]);
+        let t2 = Txid::from_byte_array([9; 32]);
+
+        for answer in [SpliceBumpAnswer::Bumped, SpliceBumpAnswer::TakesAndRefuses] {
+            let (_, kv) = store();
+            let mut record =
+                crate::onchain_sends::SignedRecord::one(crate::onchain_sends::SignedVersion {
+                    txid: t0,
+                    cost: None,
+                });
+            record.bump_splices.push(b1);
+            seed_splice_confirming(&kv, s0, Recorded::Signed(record));
+            let node = FakeNode::over(Ldk {
+                channels: vec![channel(vec![candidate(s0, negotiated(7))])],
+                rounds: vec![(s0, round(7, Signed))],
+                ..Ldk::default()
+            });
+            node.set(|fake| {
+                fake.bump_answer = answer.clone();
+                fake.on_bump = Some(Box::new(move |ldk, b2| {
+                    ldk.rounds.push((b1, round(8, Signed)));
+                    ldk.rounds_on_combined_only.push((b2, round(9, Signed)));
+                    ldk.channels = vec![channel(vec![
+                        candidate(s0, negotiated(7)),
+                        candidate(b1, negotiated(8)),
+                        candidate(b2, negotiated(9)),
+                    ])];
+                }));
+            });
+
+            let handover = bump(&kv, &node, ID, 10).unwrap();
+            let stored = read(&kv, ID);
+            let b2 = *stored.bump_splices().last().unwrap();
+            assert_eq!(handover.bump_id, Some(public_bump_id(b2)));
+            assert!(
+                matches!(
+                    handover.state,
+                    OnchainSendState::Signed(SignedSend {
+                        state: SignedState::Confirming,
+                        version,
+                    }) if version.txid == t1
+                ),
+                "{answer:?}: {handover:?}"
+            );
+
+            let read_back = block_on(kv.onchain_payment(ID, &oracle(&node)))
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    read_back.state,
+                    OnchainSendState::Signed(SignedSend {
+                        state: SignedState::Confirming,
+                        version,
+                    }) if version.txid == t2
+                ),
+                "{answer:?}: {read_back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bump_onchain_splice_handles_confirmation_between_full_and_prior_refresh() {
+        let s0 = UserSpliceId(1);
+        let b1 = UserSpliceId(2);
+        let t0 = Txid::from_byte_array([7; 32]);
+        let t2 = Txid::from_byte_array([9; 32]);
+
+        for answer in [SpliceBumpAnswer::Bumped, SpliceBumpAnswer::TakesAndRefuses] {
+            let (_, kv) = store();
+            let mut record =
+                crate::onchain_sends::SignedRecord::one(crate::onchain_sends::SignedVersion {
+                    txid: t0,
+                    cost: None,
+                });
+            record.bump_splices.push(b1);
+            seed_splice_confirming(&kv, s0, Recorded::Signed(record));
+            let node = FakeNode::over(Ldk {
+                channels: vec![channel(vec![candidate(s0, negotiated(7))])],
+                rounds: vec![(s0, round(7, Signed))],
+                ..Ldk::default()
+            });
+            let bump_id_slot = Arc::new(Mutex::new(None));
+            let bump_id_for_bump = Arc::clone(&bump_id_slot);
+            let bump_id_for_view = Arc::clone(&bump_id_slot);
+            node.set(|fake| {
+                fake.bump_answer = answer.clone();
+                fake.on_bump = Some(Box::new(move |ldk, b2| {
+                    *bump_id_for_bump.lock().unwrap() = Some(b2);
+                    ldk.rounds = vec![
+                        (s0, round(7, Signed)),
+                        (b1, round(8, Signed)),
+                        (b2, round(9, Signed)),
+                    ];
+                }));
+                fake.on_view = Some(Box::new(move |ldk, query| {
+                    if let Some(b2) = *bump_id_for_view.lock().unwrap()
+                        && !query.user_splice_ids.contains(&b2)
+                    {
+                        ldk.rounds = vec![
+                            (s0, signed_conflicted_round(7, 9)),
+                            (b1, signed_conflicted_round(8, 9)),
+                            (b2, confirmed_round(9)),
+                        ];
+                    }
+                }));
+            });
+
+            let handover = bump(&kv, &node, ID, 10).unwrap();
+            let stored = read(&kv, ID);
+            let b2 = *stored.bump_splices().last().unwrap();
+            assert_eq!(handover.bump_id, Some(public_bump_id(b2)));
+            assert!(
+                matches!(
+                    handover.state,
+                    OnchainSendState::Signed(SignedSend {
+                        state: SignedState::Confirmed { confirmations, .. },
+                        version,
+                    }) if confirmations.get() == 1 && version.txid == t2
+                ),
+                "{answer:?}: {handover:?}"
+            );
+            let read_back = block_on(kv.onchain_payment(ID, &oracle(&node)))
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    read_back.state,
+                    OnchainSendState::Signed(SignedSend {
+                        state: SignedState::Confirmed { confirmations, .. },
+                        version,
+                    }) if confirmations.get() == 1 && version.txid == t2
+                ),
+                "{answer:?}: {read_back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bump_onchain_splice_preserves_bump_id_and_refusal_when_baseline_refresh_fails() {
+        let s0 = UserSpliceId(1);
+        let b1 = UserSpliceId(2);
+        let t0 = Txid::from_byte_array([7; 32]);
+
+        for answer in [SpliceBumpAnswer::Bumped, SpliceBumpAnswer::TakesAndRefuses] {
+            let (_, kv) = store();
+            seed_splice_confirming(&kv, s0, Recorded::Negotiating);
+            let node = FakeNode::over(Ldk {
+                channels: vec![channel(vec![candidate(s0, negotiated(7))])],
+                rounds: vec![(s0, round(7, Signed))],
+                ..Ldk::default()
+            });
+            node.set(|fake| {
+                fake.bump_answer = answer.clone();
+                fake.view_error_after_bump = Some(NodeError::PersistenceFailed);
+            });
+            let err = bump(&kv, &node, ID, 10).unwrap_err();
+            assert_eq!(read(&kv, ID).bump_splices().len(), 1);
+            match answer {
+                SpliceBumpAnswer::Bumped => assert!(
+                    matches!(
+                        err.reason(),
+                        BumpOnchainReason::Unread(SettleError::Prepared {
+                            source: NodeError::PersistenceFailed,
+                            ..
+                        })
+                    ),
+                    "{err:?}"
+                ),
+                SpliceBumpAnswer::TakesAndRefuses => assert!(
+                    matches!(
+                        err.reason(),
+                        BumpOnchainReason::Unsettled {
+                            source: SettleError::Prepared {
+                                source: NodeError::PersistenceFailed,
+                                ..
+                            },
+                            why,
+                        } if matches!(
+                            **why,
+                            BumpOnchainReason::CannotBumpSplice {
+                                source: NodeError::ChannelSplicingFailed,
+                                ..
+                            }
+                        )
+                    ),
+                    "{err:?}"
+                ),
+                _ => unreachable!(),
+            }
+
+            let memory = Arc::new(Memory::default());
+            let seed_kv = interleaved(&memory, usize::MAX);
+            let mut record =
+                crate::onchain_sends::SignedRecord::one(crate::onchain_sends::SignedVersion {
+                    txid: t0,
+                    cost: None,
+                });
+            record.bump_splices.push(b1);
+            seed_splice_confirming(&seed_kv, s0, Recorded::Signed(record));
+            let node = FakeNode::over(Ldk {
+                channels: vec![channel(vec![candidate(s0, negotiated(7))])],
+                rounds: vec![(s0, round(7, Signed))],
+                ..Ldk::default()
+            });
+            node.set(|fake| {
+                fake.bump_answer = answer.clone();
+                fake.on_bump = Some(Box::new(move |ldk, _| {
+                    ldk.rounds.push((b1, round(8, Signed)));
+                }));
+            });
+            let fail_refresh_write = interleaved(&memory, 1);
+            let err = bump(&fail_refresh_write, &node, ID, 10).unwrap_err();
+            assert_eq!(read(&seed_kv, ID).bump_splices().len(), 2);
+            match answer {
+                SpliceBumpAnswer::Bumped => assert!(
+                    matches!(
+                        err.reason(),
+                        BumpOnchainReason::Unread(SettleError::Kv(KvError::Io { .. }))
+                    ),
+                    "{err:?}"
+                ),
+                SpliceBumpAnswer::TakesAndRefuses => assert!(
+                    matches!(
+                        err.reason(),
+                        BumpOnchainReason::Unsettled {
+                            source: SettleError::Kv(KvError::Io { .. }),
+                            why,
+                        } if matches!(
+                            **why,
+                            BumpOnchainReason::CannotBumpSplice {
+                                source: NodeError::ChannelSplicingFailed,
+                                ..
+                            }
+                        )
+                    ),
+                    "{err:?}"
+                ),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

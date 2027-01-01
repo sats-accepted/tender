@@ -251,8 +251,9 @@ state transitions and error semantics.
   replaces a `confirming` send's transaction at the fee rate it gives and
   returns `200 OK` with the `OnchainPayment`:
   - a splice-out by channel-only RBF of the splice (never spending on-chain
-    coins). The response returns the pre-bump payment while the replacement
-    negotiates. The replacement transaction or failure arrives on `/events`
+    coins). The response returns the payment refreshed against prior splice
+    rounds (excluding the new bump) while the replacement negotiates. The
+    replacement transaction or failure arrives on `/events`
     (`onchain_payment_confirming` with the new `txid`, or
     `onchain_payment_bump_failed`);
   - a direct send by RBF of the transaction, keeping an output of exactly the

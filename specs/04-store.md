@@ -143,10 +143,11 @@ Rejected:
   both effective pragmas. It refuses to open if the effective `journal_mode` is
   not `wal` or the effective `synchronous` is below `FULL` (`2`).
 - **Lazy removals on SQLite** (`crates/ldk-engine`). A `lazy: true` removal joins a
-  queue, and a background task deletes all waiting removals in one transaction.
-  A batch that fails is rolled back, logged and dropped. Removals still waiting
-  when the store is dropped or the process ends are lost. Losing them leaves
-  stale keys behind and costs space (External evidence).
+  queue, and the worker deletes each contiguous run of waiting removals in one
+  transaction (intervening writes or other non-lazy operations split batches to
+  preserve FIFO order). A batch that fails is rolled back, logged and dropped.
+  Removals still waiting when the store is dropped or the process ends are lost.
+  Losing them leaves stale keys behind and costs space (External evidence).
 - **The data dir is on a local disk.** SQLite does not support `WAL` over a
   network filesystem, and its locking over NFS is unreliable (Failure modes,
   External evidence).
@@ -530,11 +531,16 @@ Rejected:
   unlink or replace it, must not rename or replace any component of the
   canonical path, and must open the database only under this lock.
 - A locked directory refuses start before reading wallet records or node state,
-  naming `wallet.lock`. A start that fails before it opens the store releases
-  the lock. Once the store is opened, the lock stays held until process exit,
-  because `SqliteStore`'s `StoreRuntime::Drop` calls `shutdown_background`
-  rather than draining blocking writes (External evidence). A killed process
-  releases the lock when the OS closes its descriptors.
+  naming `wallet.lock`. A start that fails releases the lock once the opened
+  store (if any) finishes closing and drops. Once opened, `wallet.lock` is
+  owned by `LockedStore<SqliteStore>` (wrapped inside `FaultyStore` when
+  `fault-injection` is enabled), so `SqliteStore::drop` drains submitted
+  non-lazy writes, closes SQLite, and checkpoints the WAL before
+  `LockFile::drop` unlocks `wallet.lock`. On a clean `Wallet::stop`, the lock
+  releases once the last `Arc` to `LockedStore` drops (after any disconnecting
+  peer socket tasks release their node handles); on an unquiescent stop or
+  fail-stop, it stays held until every in-flight store operation drops, or the
+  process exits and the OS closes its descriptors.
 - `Wallet::start_with_store` never touches `wallet.lock` or calls
   `File::try_lock` (which returns `Unsupported` on targets such as `espidf`,
   External evidence). Spec 05 specifies remote VSS single-instance enforcement.
@@ -652,7 +658,7 @@ required by this spec (each offered upstream):
 - **`SqliteStore`**:
   - set `PRAGMA journal_mode = WAL` and `PRAGMA synchronous = FULL`, verify the
     effective pragmas on open, and refuse incompatible settings;
-  - delete lazy removals in one background transaction.
+  - delete lazy removals in one background transaction per contiguous run.
 - **`EventQueue`**: serialise `add_event` and `event_handled` under one async
   lock across `read/encode -> persist_queue -> publish to memory`.
 - **`PaymentStore` / `Node`**: a durable `inbound_payments_by_hash` index and
@@ -730,35 +736,37 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   `crates/ldk-engine/src/io/sqlite_store/mod.rs:38`) inside
   `create_dir_all_private` (`crates/ldk-engine/src/io/utils.rs:56`, `0o700` on
   newly created dirs only), creates new DB files mode `0600` on Unix without
-  tightening existing ones (`crates/ldk-engine/src/io/sqlite_store/mod.rs:546`),
+  tightening existing ones (`crates/ldk-engine/src/io/sqlite_store/mod.rs:614`),
   and takes no OS file lock. On open it sets `PRAGMA main.journal_mode = 'wal'`
   and `PRAGMA main.synchronous = 'FULL'` before reading `user_version` or
   running migrations, reads both effective values back, and refuses to open
   with `DurabilityModeError` (`configure_durability`,
-  `crates/ldk-engine/src/io/sqlite_store/mod.rs:62-160, 570`), which
+  `crates/ldk-engine/src/io/sqlite_store/mod.rs:61-182, 638`), which
   `Builder::build` maps to `BuildError::KVStoreDurabilityModeUnsupported`
-  (`crates/ldk-engine/src/builder.rs:266, 2241-2250`). It holds one
-  `Arc<Mutex<Connection>>` and dispatches blocking I/O on `StoreRuntime`
-  (`crates/ldk-engine/src/runtime.rs:488-499`, `Drop` calls
-  `shutdown_background`; an abandoned write job continues on the blocking pool,
-  `crates/ldk-engine/src/io/sqlite_store/mod.rs:344-376`). `lazy: true`
-  removals are queued (`queue_lazy_removal`, `:263-296`, called from `remove`
-  at `:378`) and deleted in one background transaction (`run_lazy_removals`,
-  `:796-818`); non-lazy removals still finish before they return. A failed
-  batch is rolled back and logged and its keys stay, and dropping the store
-  drops queued removals while waiting for the active connection op (`:311`).
-  `list_paginated` (`:52, 446, 622-633, 1035-1135`) uses `PAGE_SIZE = 50` and
+  (`crates/ldk-engine/src/builder.rs:266, 2241-2250`). It owns one SQLite
+  `Connection` and plain `next_sort_order: i64` on a single `"ldk-node-sqlite"`
+  FIFO worker thread (`crates/ldk-engine/src/io/sqlite_store/mod.rs`),
+  enqueuing every operation synchronously before returning its future and
+  replying via non-blocking `oneshot` channels. Contiguous waiting `lazy: true`
+  removals share one SQLite transaction, while intervening writes or other
+  non-lazy operations split batches to preserve FIFO order; non-lazy removals
+  still finish before they return. A failed batch is rolled back and logged and its keys stay, and a
+  left-open transaction panics the worker so subsequent operations fail with
+  `io::ErrorKind::BrokenPipe`. Dropping the store discards queued lazy
+  removals, drains every already-submitted non-lazy operation, joins the worker
+  so `Connection` drops (checkpointing and unlinking `-wal`/`-shm`), and logs
+  if the worker panicked. `list_paginated` uses `PAGE_SIZE = 50` and
   `idx_*_paginated` (`ORDER BY sort_order DESC, key ASC LIMIT 51`);
   `sort_order` initialises to `MAX(sort_order) + 1`, upserts preserve
   `sort_order`, tokens are decimal `i64` strings, and unparseable tokens return
-  `io::ErrorKind::InvalidInput` (`:1057`).
+  `io::ErrorKind::InvalidInput`.
 - **`VssStore` pagination and decode errors**
-  (`crates/ldk-engine/src/io/vss_store.rs:89, 739-781, 784-821, 1376-1379`):
+  (`crates/ldk-engine/src/io/vss_store.rs:90, 882-925, 927-964, 1531-1534`):
   `PAGE_SIZE = 50`; `list_keys` maps `VssError::InvalidRequestError` (when a
-  token was supplied) to `io::ErrorKind::InvalidInput` (`:761-764`) and filters
-  empty `next_page_token` to `None` (`:780`); `read_internal` maps
-  `Storable::decode` failures (`:821`) to `io::ErrorKind::InvalidData`
-  (`:1376-1379`).
+  token was supplied) to `io::ErrorKind::InvalidInput` (`:904-907`) and filters
+  empty `next_page_token` to `None` (`:923`); `read_internal` maps
+  `Storable::decode` failures (`:964`) to `io::ErrorKind::InvalidData`
+  (`:1531-1534`).
 - **Persistence failure, `ChainMonitor`, BDK sync and `EventQueue`**:
   `process_events_async` panics on unrecoverable persistence failure
   (`crates/ldk-engine/src/lib.rs:880`). `ChainMonitor` is built deferred
@@ -766,10 +774,11 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   `crates/ldk-engine/src/builder.rs:1618-1632`); `Node::stop` cancels
   monitor-write tasks at `5138502` (checked 2026-11-26, `src/lib.rs:1020`;
   `crates/ldk-engine` now waits on `PersisterSpawner` tasks in
-  `wait_on_persister_tasks`, `crates/ldk-engine/src/runtime.rs:352-376,
-  532-557`, `crates/ldk-engine/src/lib.rs:4142`) while `spawn_blocking` writes
-  outlive stop on the store's blocking pool (`SqliteStore`'s `StoreRuntime`,
-  `crates/ldk-engine/src/runtime.rs:488-499`).
+  `wait_on_persister_tasks_async`, `crates/ldk-engine/src/runtime.rs:384-419,
+  552-576`, `crates/ldk-engine/src/lib.rs:4245`); `SqliteStore`'s worker drains
+  every submitted non-lazy write synchronously on `Drop`
+  (`crates/ldk-engine/src/io/sqlite_store/mod.rs`), while `VssStore` runs on
+  the caller's Tokio runtime (`crates/ldk-engine/src/io/vss_store.rs`).
   BDK wallet sync defaults to 80 s (`crates/ldk-engine/src/config.rs:30`,
   `DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS`) and `persist_inner`
   (`crates/ldk-engine/src/wallet/persist.rs:111`) merges changes into
@@ -969,11 +978,6 @@ All at fork `1e8a300cc`, checked 2027-01-01.
   running LDK Node on the same directory. Settled by an exclusive lock inside
   LDK Node's `SqliteStore` and `lightning-persister`'s `FilesystemStoreV2` (once
   upstream MSRV reaches Rust 1.89's `File::try_lock`).
-- **Starting again in one process.** Carried from spec 01: `wallet.lock` stays
-  held until process exit because `SqliteStore`'s `StoreRuntime::Drop` calls
-  `shutdown_background` (External evidence). Settled, when a surface needs it,
-  by adding an explicit executor drain to `SqliteStore` and releasing the lock
-  once in-flight writes finish and inner state drops.
 - **Migrating between store backends.** Moving an existing wallet between SQLite
   and VSS (or another `PaginatedKVStore`) is not specified.
   `MigratableKVStore::list_all_keys` covers LDK's namespaces and `tender`, so an

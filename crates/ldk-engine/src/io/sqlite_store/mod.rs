@@ -6,7 +6,6 @@
 // accordance with one or both of these licenses.
 
 //! Objects related to [`SqliteStore`] live here.
-use std::collections::HashMap;
 use std::fmt;
 #[cfg(test)]
 use std::fs;
@@ -15,10 +14,11 @@ use std::fs::OpenOptions;
 use std::future::Future;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::panic::{catch_unwind, AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use lightning::io;
 use lightning::util::persist::{
@@ -26,11 +26,10 @@ use lightning::util::persist::{
 };
 use lightning_types::string::PrintableString;
 use sqlite_thin::{named_params, Connection, DatabaseName};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::io::utils::{check_namespace_key_validity, create_dir_all_private};
 use crate::logger::{log_debug, log_error, LdkLogger, Logger};
-use crate::runtime::StoreRuntime;
 
 mod migrations;
 
@@ -184,16 +183,20 @@ fn configure_durability(connection: &Connection) -> io::Result<()> {
 
 /// A [`KVStore`] implementation that writes to and reads from an [SQLite] database.
 ///
+/// Operations are enqueued synchronously in call order onto a single `"ldk-node-sqlite"` worker
+/// thread that owns the SQLite connection. Dropping the store discards pending lazy removals,
+/// drains every already-submitted non-lazy operation, and closes the connection (checkpointing
+/// the WAL) before returning.
+///
 /// [SQLite]: https://sqlite.org
 pub struct SqliteStore {
-    inner: Arc<SqliteStoreInner>,
-    // Drive I/O independently of synchronous callers that can exhaust their blocking pool.
-    internal_runtime: Arc<StoreRuntime>,
-
-    // Version counter to ensure that writes are applied in the correct order. It is assumed that read and list
-    // operations aren't sensitive to the order of execution.
-    next_write_version: AtomicU64,
-    logger: Arc<Logger>,
+    sender: Option<mpsc::UnboundedSender<Command>>,
+    worker: Option<thread::JoinHandle<()>>,
+    is_closed: Arc<AtomicBool>,
+    data_dir: PathBuf,
+    logger: Arc<Mutex<Arc<Logger>>>,
+    #[cfg(test)]
+    keep_dir_on_drop: AtomicBool,
 }
 
 impl SqliteStore {
@@ -214,98 +217,118 @@ impl SqliteStore {
         db_file_name: Option<String>,
         kv_table_name: Option<String>,
     ) -> io::Result<Self> {
-        let inner = Arc::new(SqliteStoreInner::new(
-            data_dir,
-            db_file_name,
+        let (connection, kv_table_name, next_sort_order) =
+            open_connection(&data_dir, db_file_name, kv_table_name)?;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let is_closed = Arc::new(AtomicBool::new(false));
+        let logger = Arc::new(Mutex::new(Arc::new(Logger::new_log_facade())));
+        let worker_state = SqliteWorker {
+            connection,
             kv_table_name,
-        )?);
-        let internal_runtime = Arc::new(StoreRuntime::new("ldk-node-sqlite-runtime", 2, "SQLite")?);
+            next_sort_order,
+            is_closed: Arc::clone(&is_closed),
+            logger: Arc::clone(&logger),
+        };
+        let worker = thread::Builder::new()
+            .name("ldk-node-sqlite".to_string())
+            .spawn(move || worker_state.run(receiver))
+            .map_err(|e| {
+                let msg = format!("Failed to spawn SQLite store worker thread: {}", e);
+                io::Error::new(io::ErrorKind::Other, msg)
+            })?;
 
-        let next_write_version = AtomicU64::new(1);
-        let logger = Arc::new(Logger::new_log_facade());
         Ok(Self {
-            inner,
-            internal_runtime,
-            next_write_version,
+            sender: Some(sender),
+            worker: Some(worker),
+            is_closed,
+            data_dir,
             logger,
+            #[cfg(test)]
+            keep_dir_on_drop: AtomicBool::new(false),
         })
     }
 
     /// Has the store log to `logger` instead of the `log` facade.
-    pub(crate) fn with_logger(mut self, logger: Arc<Logger>) -> Self {
-        self.logger = logger;
+    pub(crate) fn with_logger(self, logger: Arc<Logger>) -> Self {
+        *self.logger.lock().unwrap_or_else(PoisonError::into_inner) = logger;
         self
-    }
-
-    fn build_locking_key(
-        &self,
-        primary_namespace: &str,
-        secondary_namespace: &str,
-        key: &str,
-    ) -> String {
-        format!("{}#{}#{}", primary_namespace, secondary_namespace, key)
-    }
-
-    fn get_new_version_and_lock_ref(&self, locking_key: String) -> (Arc<Mutex<u64>>, u64) {
-        let version = self.next_write_version.fetch_add(1, Ordering::Relaxed);
-        if version == u64::MAX {
-            panic!("SqliteStore version counter overflowed");
-        }
-
-        // Get a reference to the inner lock. We do this early so that the arc can double as an in-flight counter for
-        // cleaning up unused locks.
-        let inner_lock_ref = self.inner.get_inner_lock_ref(locking_key);
-
-        (inner_lock_ref, version)
-    }
-
-    /// Queues a removal for the next batch, and starts a task to run it if there is none.
-    fn queue_lazy_removal(
-        &self,
-        primary_namespace: &str,
-        secondary_namespace: &str,
-        key: &str,
-    ) -> io::Result<()> {
-        check_namespace_key_validity(primary_namespace, secondary_namespace, Some(key), "remove")?;
-        let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
-
-        let mut lazy_removals = self.inner.lazy_removals.lock().expect("lock");
-        let is_idle = lazy_removals.is_none();
-        // The version is taken with the queue locked, so an entry replaced here is always an older one. Its lock
-        // reference must also go before the queue is unlocked, or the batch counts it and keeps the key's lock.
-        let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
-        let removal = LazyRemoval {
-            primary_namespace: primary_namespace.to_string(),
-            secondary_namespace: secondary_namespace.to_string(),
-            key: key.to_string(),
-            inner_lock_ref,
-            version,
-        };
-        drop(
-            lazy_removals
-                .get_or_insert_with(HashMap::new)
-                .insert(locking_key, removal),
-        );
-        drop(lazy_removals);
-
-        if is_idle {
-            let worker = self.inner.lazy_removal_worker();
-            let logger = Arc::clone(&self.logger);
-            self.internal_runtime
-                .handle()
-                .spawn_blocking(move || worker.run_lazy_removals(logger));
-        }
-        Ok(())
     }
 
     /// Returns the data directory.
     pub fn get_data_dir(&self) -> PathBuf {
-        self.inner.data_dir.clone()
+        self.data_dir.clone()
+    }
+
+    fn submit<T: Send + 'static>(
+        &self,
+        valid: io::Result<()>,
+        make_cmd: impl FnOnce(oneshot::Sender<io::Result<T>>) -> Command,
+    ) -> impl Future<Output = io::Result<T>> + 'static + Send {
+        enum Submitted<T> {
+            Immediate(io::Result<T>),
+            Pending(oneshot::Receiver<io::Result<T>>),
+        }
+
+        let submitted = match valid {
+            Err(e) => Submitted::Immediate(Err(e)),
+            Ok(()) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if self
+                    .sender
+                    .as_ref()
+                    .is_some_and(|sender| sender.send(make_cmd(reply_tx)).is_ok())
+                {
+                    Submitted::Pending(reply_rx)
+                } else {
+                    Submitted::Immediate(Err(worker_closed_error()))
+                }
+            }
+        };
+        async move {
+            match submitted {
+                Submitted::Immediate(res) => res,
+                Submitted::Pending(rx) => rx.await.unwrap_or_else(|_| Err(worker_closed_error())),
+            }
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn keep_data_dir_on_drop(&self) {
-        self.inner.keep_dir_on_drop.store(true, Ordering::Relaxed);
+        self.keep_dir_on_drop.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn enqueue_on_connection(
+        &self,
+        op: impl FnOnce(&mut Connection) + Send + 'static,
+    ) -> oneshot::Receiver<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = self
+            .sender
+            .as_ref()
+            .expect("sender live")
+            .send(Command::RunOnConnection {
+                op: Box::new(op),
+                reply: reply_tx,
+            });
+        reply_rx
+    }
+
+    #[cfg(test)]
+    fn run_on_connection<R: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    ) -> R {
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let _ = self.enqueue_on_connection(move |conn| {
+            let _ = result_tx.send(op(conn));
+        });
+        result_rx.recv().expect("worker exited before running op")
+    }
+
+    #[cfg(test)]
+    fn flush_for_test(&self) {
+        self.run_on_connection(|_| {});
     }
 }
 
@@ -315,11 +338,28 @@ impl UnwindSafe for SqliteStore {}
 
 impl Drop for SqliteStore {
     fn drop(&mut self) {
-        // Next store has its own versions, so late batches must not run; waiting on the gate also
-        // drains any batch's upgraded `Arc<Mutex<Connection>>` before `self.inner` drops.
-        self.inner.is_closed.store(true, Ordering::Release);
-        drop(self.inner.lazy_connection_gate.lock());
-        drop(self.inner.connection.lock());
+        // Discard queued lazy removals, close the queue so submitted non-lazy ops drain, then join
+        // the worker so `Connection` drops and checkpoints the WAL before `Drop` returns.
+        self.is_closed.store(true, Ordering::Release);
+        drop(self.sender.take());
+        if let Some(worker) = self.worker.take() {
+            if let Err(panic) = worker.join() {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("no message");
+                let logger =
+                    Arc::clone(&self.logger.lock().unwrap_or_else(PoisonError::into_inner));
+                log_error!(logger, "SQLite store worker thread panicked: {}", message);
+            }
+        }
+        #[cfg(test)]
+        if !self.keep_dir_on_drop.load(Ordering::Relaxed) {
+            if let Err(e) = fs::remove_dir_all(&self.data_dir) {
+                println!("Failed to remove test store directory: {}", e);
+            }
+        }
     }
 }
 
@@ -330,21 +370,18 @@ impl KVStore for SqliteStore {
         secondary_namespace: &str,
         key: &str,
     ) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
+        let valid =
+            check_namespace_key_validity(primary_namespace, secondary_namespace, Some(key), "read")
+                .map_err(io::Error::from);
         let primary_namespace = primary_namespace.to_string();
         let secondary_namespace = secondary_namespace.to_string();
         let key = key.to_string();
-        let inner = Arc::clone(&self.inner);
-        let runtime = Arc::clone(&self.internal_runtime);
-        let fut = runtime.handle().spawn_blocking(move || {
-            inner.read_internal(&primary_namespace, &secondary_namespace, &key)
-        });
-        async move {
-            let _runtime = runtime;
-            fut.await.unwrap_or_else(|e| {
-                let msg = format!("Failed to IO operation due join error: {}", e);
-                Err(io::Error::new(io::ErrorKind::Other, msg))
-            })
-        }
+        self.submit(valid, |reply| Command::Read {
+            primary_namespace,
+            secondary_namespace,
+            key,
+            reply,
+        })
     }
 
     fn write(
@@ -354,31 +391,23 @@ impl KVStore for SqliteStore {
         key: &str,
         buf: Vec<u8>,
     ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
-        let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
-        let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
+        let valid = check_namespace_key_validity(
+            primary_namespace,
+            secondary_namespace,
+            Some(key),
+            "write",
+        )
+        .map_err(io::Error::from);
         let primary_namespace = primary_namespace.to_string();
         let secondary_namespace = secondary_namespace.to_string();
         let key = key.to_string();
-        let inner = Arc::clone(&self.inner);
-        let runtime = Arc::clone(&self.internal_runtime);
-        let fut = runtime.handle().spawn_blocking(move || {
-            inner.write_internal(
-                inner_lock_ref,
-                locking_key,
-                version,
-                &primary_namespace,
-                &secondary_namespace,
-                &key,
-                buf,
-            )
-        });
-        async move {
-            let _runtime = runtime;
-            fut.await.unwrap_or_else(|e| {
-                let msg = format!("Failed to IO operation due join error: {}", e);
-                Err(io::Error::new(io::ErrorKind::Other, msg))
-            })
-        }
+        self.submit(valid, |reply| Command::Write {
+            primary_namespace,
+            secondary_namespace,
+            key,
+            buf,
+            reply,
+        })
     }
 
     fn remove(
@@ -390,38 +419,56 @@ impl KVStore for SqliteStore {
     ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
         enum Removal {
             Queued(io::Result<()>),
-            Running(JoinHandle<io::Result<()>>),
+            Running(oneshot::Receiver<io::Result<()>>),
         }
 
-        let runtime = Arc::clone(&self.internal_runtime);
-        let removal = if lazy {
-            Removal::Queued(self.queue_lazy_removal(primary_namespace, secondary_namespace, key))
-        } else {
-            let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
-            let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
-            let primary_namespace = primary_namespace.to_string();
-            let secondary_namespace = secondary_namespace.to_string();
-            let key = key.to_string();
-            let inner = Arc::clone(&self.inner);
-            Removal::Running(runtime.handle().spawn_blocking(move || {
-                inner.remove_internal(
-                    inner_lock_ref,
-                    locking_key,
-                    version,
-                    &primary_namespace,
-                    &secondary_namespace,
-                    &key,
-                )
-            }))
+        let valid = check_namespace_key_validity(
+            primary_namespace,
+            secondary_namespace,
+            Some(key),
+            "remove",
+        )
+        .map_err(io::Error::from);
+        let removal = match valid {
+            Err(e) => Removal::Queued(Err(e)),
+            Ok(()) if lazy => {
+                let cmd = Command::LazyRemove(LazyRemoval {
+                    primary_namespace: primary_namespace.to_string(),
+                    secondary_namespace: secondary_namespace.to_string(),
+                    key: key.to_string(),
+                });
+                let res = self
+                    .sender
+                    .as_ref()
+                    .filter(|sender| sender.send(cmd).is_ok())
+                    .map(|_| ())
+                    .ok_or_else(worker_closed_error);
+                Removal::Queued(res)
+            }
+            Ok(()) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let cmd = Command::Remove {
+                    primary_namespace: primary_namespace.to_string(),
+                    secondary_namespace: secondary_namespace.to_string(),
+                    key: key.to_string(),
+                    reply: reply_tx,
+                };
+                if self
+                    .sender
+                    .as_ref()
+                    .is_some_and(|sender| sender.send(cmd).is_ok())
+                {
+                    Removal::Running(reply_rx)
+                } else {
+                    Removal::Queued(Err(worker_closed_error()))
+                }
+            }
         };
+
         async move {
-            let _runtime = runtime;
             match removal {
                 Removal::Queued(res) => res,
-                Removal::Running(fut) => fut.await.unwrap_or_else(|e| {
-                    let msg = format!("Failed to IO operation due join error: {}", e);
-                    Err(io::Error::new(io::ErrorKind::Other, msg))
-                }),
+                Removal::Running(rx) => rx.await.unwrap_or_else(|_| Err(worker_closed_error())),
             }
         }
     }
@@ -431,20 +478,16 @@ impl KVStore for SqliteStore {
         primary_namespace: &str,
         secondary_namespace: &str,
     ) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send {
+        let valid =
+            check_namespace_key_validity(primary_namespace, secondary_namespace, None, "list")
+                .map_err(io::Error::from);
         let primary_namespace = primary_namespace.to_string();
         let secondary_namespace = secondary_namespace.to_string();
-        let inner = Arc::clone(&self.inner);
-        let runtime = Arc::clone(&self.internal_runtime);
-        let fut = runtime
-            .handle()
-            .spawn_blocking(move || inner.list_internal(&primary_namespace, &secondary_namespace));
-        async move {
-            let _runtime = runtime;
-            fut.await.unwrap_or_else(|e| {
-                let msg = format!("Failed to IO operation due join error: {}", e);
-                Err(io::Error::new(io::ErrorKind::Other, msg))
-            })
-        }
+        self.submit(valid, |reply| Command::List {
+            primary_namespace,
+            secondary_namespace,
+            reply,
+        })
     }
 }
 
@@ -455,20 +498,21 @@ impl PaginatedKVStore for SqliteStore {
         secondary_namespace: &str,
         page_token: Option<PageToken>,
     ) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send {
+        let valid = check_namespace_key_validity(
+            primary_namespace,
+            secondary_namespace,
+            None,
+            "list_paginated",
+        )
+        .map_err(io::Error::from);
         let primary_namespace = primary_namespace.to_string();
         let secondary_namespace = secondary_namespace.to_string();
-        let inner = Arc::clone(&self.inner);
-        let runtime = Arc::clone(&self.internal_runtime);
-        let fut = runtime.handle().spawn_blocking(move || {
-            inner.list_paginated_internal(&primary_namespace, &secondary_namespace, page_token)
-        });
-        async move {
-            let _runtime = runtime;
-            fut.await.unwrap_or_else(|e| {
-                let msg = format!("Failed to IO operation due join error: {}", e);
-                Err(io::Error::new(io::ErrorKind::Other, msg))
-            })
-        }
+        self.submit(valid, |reply| Command::ListPaginated {
+            primary_namespace,
+            secondary_namespace,
+            page_token,
+            reply,
+        })
     }
 }
 
@@ -477,150 +521,154 @@ impl MigratableKVStore for SqliteStore {
         &self,
     ) -> impl Future<Output = Result<Vec<(String, String, String)>, io::Error>> + 'static + Send
     {
-        let inner = Arc::clone(&self.inner);
-        let runtime = Arc::clone(&self.internal_runtime);
-        let fut = runtime
-            .handle()
-            .spawn_blocking(move || inner.list_all_keys_internal());
-        async move {
-            let _runtime = runtime;
-            fut.await.unwrap_or_else(|e| {
-                let msg = format!("Failed to IO operation due join error: {}", e);
-                Err(io::Error::new(io::ErrorKind::Other, msg))
-            })
-        }
+        self.submit(Ok(()), |reply| Command::ListAllKeys { reply })
     }
+}
+
+fn worker_closed_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "SQLite store worker thread exited",
+    )
 }
 
 struct LazyRemoval {
     primary_namespace: String,
     secondary_namespace: String,
     key: String,
-    inner_lock_ref: Arc<Mutex<u64>>,
-    version: u64,
 }
 
-enum BatchError {
-    Failed(io::Error),
-    StoreDropped,
-}
-
-struct SqliteStoreInner {
-    connection: Arc<Mutex<Connection>>,
-    data_dir: PathBuf,
-    kv_table_name: String,
-    write_version_locks: Arc<Mutex<HashMap<String, Arc<Mutex<u64>>>>>,
-    next_sort_order: AtomicI64,
-    // The removals waiting for the next batch by their locking key, or `None` if no task is there to run one.
-    lazy_removals: Arc<Mutex<Option<HashMap<String, LazyRemoval>>>>,
-    // Set when the store is dropped. Checked under `lazy_connection_gate` before upgrading `connection`.
-    is_closed: Arc<AtomicBool>,
-    // Serializes a lazy batch's upgrade, transaction, and drop of `connection` against `SqliteStore::drop`.
-    lazy_connection_gate: Arc<Mutex<()>>,
+enum Command {
+    LazyRemove(LazyRemoval),
+    List {
+        primary_namespace: String,
+        secondary_namespace: String,
+        reply: oneshot::Sender<io::Result<Vec<String>>>,
+    },
+    ListAllKeys {
+        reply: oneshot::Sender<io::Result<Vec<(String, String, String)>>>,
+    },
+    ListPaginated {
+        primary_namespace: String,
+        secondary_namespace: String,
+        page_token: Option<PageToken>,
+        reply: oneshot::Sender<io::Result<PaginatedListResponse>>,
+    },
+    Read {
+        primary_namespace: String,
+        secondary_namespace: String,
+        key: String,
+        reply: oneshot::Sender<io::Result<Vec<u8>>>,
+    },
+    Remove {
+        primary_namespace: String,
+        secondary_namespace: String,
+        key: String,
+        reply: oneshot::Sender<io::Result<()>>,
+    },
     #[cfg(test)]
-    keep_dir_on_drop: AtomicBool,
+    RunOnConnection {
+        op: Box<dyn FnOnce(&mut Connection) + Send>,
+        reply: oneshot::Sender<()>,
+    },
+    Write {
+        primary_namespace: String,
+        secondary_namespace: String,
+        key: String,
+        buf: Vec<u8>,
+        reply: oneshot::Sender<io::Result<()>>,
+    },
 }
 
-struct LazyRemovalWorker {
-    connection: Weak<Mutex<Connection>>,
-    kv_table_name: String,
-    write_version_locks: Arc<Mutex<HashMap<String, Arc<Mutex<u64>>>>>,
-    lazy_removals: Arc<Mutex<Option<HashMap<String, LazyRemoval>>>>,
-    is_closed: Arc<AtomicBool>,
-    lazy_connection_gate: Arc<Mutex<()>>,
-}
+fn open_connection(
+    data_dir: &PathBuf,
+    db_file_name: Option<String>,
+    kv_table_name: Option<String>,
+) -> io::Result<(Connection, String, i64)> {
+    let db_file_name = db_file_name.unwrap_or(DEFAULT_SQLITE_DB_FILE_NAME.to_string());
+    let mut db_file_path = data_dir.clone();
+    db_file_path.push(&db_file_name);
+    if db_file_name == ":memory:"
+        || db_file_name.starts_with("file:")
+        || db_file_path.to_string_lossy().starts_with("file:")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SQLite :memory: and file: database names are not supported",
+        ));
+    }
+    let kv_table_name = kv_table_name.unwrap_or(DEFAULT_KV_TABLE_NAME.to_string());
 
-impl SqliteStoreInner {
-    fn new(
-        data_dir: PathBuf,
-        db_file_name: Option<String>,
-        kv_table_name: Option<String>,
-    ) -> io::Result<Self> {
-        let db_file_name = db_file_name.unwrap_or(DEFAULT_SQLITE_DB_FILE_NAME.to_string());
-        let mut db_file_path = data_dir.clone();
-        db_file_path.push(&db_file_name);
-        if db_file_name == ":memory:"
-            || db_file_name.starts_with("file:")
-            || db_file_path.to_string_lossy().starts_with("file:")
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "SQLite :memory: and file: database names are not supported",
-            ));
-        }
-        let kv_table_name = kv_table_name.unwrap_or(DEFAULT_KV_TABLE_NAME.to_string());
-
-        create_dir_all_private(&data_dir).map_err(|e| {
+    create_dir_all_private(data_dir).map_err(|e| {
+        let msg = format!(
+            "Failed to create database destination directory {}: {}",
+            data_dir.display(),
+            e
+        );
+        io::Error::new(io::ErrorKind::Other, msg)
+    })?;
+    #[cfg(unix)]
+    match OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&db_file_path)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
             let msg = format!(
-                "Failed to create database destination directory {}: {}",
-                data_dir.display(),
-                e
-            );
-            io::Error::new(io::ErrorKind::Other, msg)
-        })?;
-        #[cfg(unix)]
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&db_file_path)
-        {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                let msg = format!(
-                    "Failed to create database file {}: {}",
-                    db_file_path.display(),
-                    e
-                );
-                return Err(io::Error::new(io::ErrorKind::Other, msg));
-            }
-        }
-
-        let mut connection = Connection::open(db_file_path.clone()).map_err(|e| {
-            let msg = format!(
-                "Failed to open/create database file {}: {}",
+                "Failed to create database file {}: {}",
                 db_file_path.display(),
                 e
             );
+            return Err(io::Error::new(io::ErrorKind::Other, msg));
+        }
+    }
+
+    let mut connection = Connection::open(db_file_path.clone()).map_err(|e| {
+        let msg = format!(
+            "Failed to open/create database file {}: {}",
+            db_file_path.display(),
+            e
+        );
+        io::Error::new(io::ErrorKind::Other, msg)
+    })?;
+
+    configure_durability(&connection)?;
+
+    let sql = "SELECT user_version FROM pragma_user_version";
+    let version_res: u16 = connection
+        .query_row(sql, [], |row| row.get(0))
+        .map_err(|e| {
+            let msg = format!("Failed to read PRAGMA user_version: {}", e);
             io::Error::new(io::ErrorKind::Other, msg)
         })?;
 
-        configure_durability(&connection)?;
-
-        let sql = format!("SELECT user_version FROM pragma_user_version");
-        let version_res: u16 = connection
-            .query_row(&sql, [], |row| row.get(0))
+    if version_res == 0 {
+        connection
+            .pragma_update(None, "user_version", SCHEMA_USER_VERSION)
             .map_err(|e| {
-                let msg = format!("Failed to read PRAGMA user_version: {}", e);
+                let msg = format!("Failed to set PRAGMA user_version: {}", e);
                 io::Error::new(io::ErrorKind::Other, msg)
             })?;
+    } else if version_res < SCHEMA_USER_VERSION {
+        migrations::migrate_schema(
+            &mut connection,
+            &kv_table_name,
+            version_res,
+            SCHEMA_USER_VERSION,
+        )?;
+    } else if version_res > SCHEMA_USER_VERSION {
+        let msg = format!(
+            "Failed to open database: incompatible schema version {}. Expected: {}",
+            version_res, SCHEMA_USER_VERSION
+        );
+        return Err(io::Error::new(io::ErrorKind::Other, msg));
+    }
 
-        if version_res == 0 {
-            // New database, set our SCHEMA_USER_VERSION and continue
-            connection
-                .pragma_update(None, "user_version", SCHEMA_USER_VERSION)
-                .map_err(|e| {
-                    let msg = format!("Failed to set PRAGMA user_version: {}", e);
-                    io::Error::new(io::ErrorKind::Other, msg)
-                })?;
-        } else if version_res < SCHEMA_USER_VERSION {
-            migrations::migrate_schema(
-                &mut connection,
-                &kv_table_name,
-                version_res,
-                SCHEMA_USER_VERSION,
-            )?;
-        } else if version_res > SCHEMA_USER_VERSION {
-            let msg = format!(
-                "Failed to open database: incompatible schema version {}. Expected: {}",
-                version_res, SCHEMA_USER_VERSION
-            );
-            return Err(io::Error::new(io::ErrorKind::Other, msg));
-        }
-
-        let sql = format!(
-            "CREATE TABLE IF NOT EXISTS {} (
+    let sql = format!(
+        "CREATE TABLE IF NOT EXISTS {} (
 			primary_namespace TEXT NOT NULL,
 			secondary_namespace TEXT DEFAULT \"\" NOT NULL,
 			key TEXT NOT NULL CHECK (key <> ''),
@@ -628,70 +676,148 @@ impl SqliteStoreInner {
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY ( primary_namespace, secondary_namespace, key )
 			);",
-            kv_table_name
-        );
+        kv_table_name
+    );
 
-        connection.execute(&sql, []).map_err(|e| {
-            let msg = format!("Failed to create table {}: {}", kv_table_name, e);
+    connection.execute(&sql, []).map_err(|e| {
+        let msg = format!("Failed to create table {}: {}", kv_table_name, e);
+        io::Error::new(io::ErrorKind::Other, msg)
+    })?;
+
+    let sql = format!(
+        "CREATE INDEX IF NOT EXISTS idx_{}_paginated ON {} (primary_namespace, secondary_namespace, sort_order DESC, key ASC)",
+        kv_table_name, kv_table_name
+    );
+
+    connection.execute(&sql, []).map_err(|e| {
+        let msg = format!("Failed to create index on table {}: {}", kv_table_name, e);
+        io::Error::new(io::ErrorKind::Other, msg)
+    })?;
+
+    let max_sort_order: i64 = connection
+        .query_row(
+            &format!("SELECT COALESCE(MAX(sort_order), 0) FROM {}", kv_table_name),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| {
+            let msg = format!(
+                "Failed to read max sort_order from {}: {}",
+                kv_table_name, e
+            );
             io::Error::new(io::ErrorKind::Other, msg)
         })?;
 
-        // Create composite index for paginated listing (IF NOT EXISTS for idempotency)
-        let sql = format!(
-			"CREATE INDEX IF NOT EXISTS idx_{}_paginated ON {} (primary_namespace, secondary_namespace, sort_order DESC, key ASC)",
-			kv_table_name, kv_table_name
-		);
+    Ok((connection, kv_table_name, max_sort_order + 1))
+}
 
-        connection.execute(&sql, []).map_err(|e| {
-            let msg = format!("Failed to create index on table {}: {}", kv_table_name, e);
-            io::Error::new(io::ErrorKind::Other, msg)
-        })?;
+struct SqliteWorker {
+    connection: Connection,
+    kv_table_name: String,
+    next_sort_order: i64,
+    is_closed: Arc<AtomicBool>,
+    logger: Arc<Mutex<Arc<Logger>>>,
+}
 
-        let max_sort_order: i64 = connection
-            .query_row(
-                &format!("SELECT COALESCE(MAX(sort_order), 0) FROM {}", kv_table_name),
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| {
-                let msg = format!(
-                    "Failed to read max sort_order from {}: {}",
-                    kv_table_name, e
-                );
-                io::Error::new(io::ErrorKind::Other, msg)
-            })?;
-        let next_sort_order = AtomicI64::new(max_sort_order + 1);
-
-        let connection = Arc::new(Mutex::new(connection));
-        let write_version_locks = Arc::new(Mutex::new(HashMap::new()));
-        Ok(Self {
-            connection,
-            data_dir,
-            kv_table_name,
-            write_version_locks,
-            next_sort_order,
-            lazy_removals: Arc::new(Mutex::new(None)),
-            is_closed: Arc::new(AtomicBool::new(false)),
-            lazy_connection_gate: Arc::new(Mutex::new(())),
-            #[cfg(test)]
-            keep_dir_on_drop: AtomicBool::new(false),
-        })
+impl SqliteWorker {
+    fn current_logger(&self) -> Arc<Logger> {
+        Arc::clone(&self.logger.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn lazy_removal_worker(&self) -> LazyRemovalWorker {
-        LazyRemovalWorker {
-            connection: Arc::downgrade(&self.connection),
-            kv_table_name: self.kv_table_name.clone(),
-            write_version_locks: Arc::clone(&self.write_version_locks),
-            lazy_removals: Arc::clone(&self.lazy_removals),
-            is_closed: Arc::clone(&self.is_closed),
-            lazy_connection_gate: Arc::clone(&self.lazy_connection_gate),
+    fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Command>) {
+        let mut pending: Option<Command> = None;
+        while let Some(cmd) = pending.take().or_else(|| receiver.blocking_recv()) {
+            match cmd {
+                Command::LazyRemove(first) => {
+                    let mut batch = vec![first];
+                    while let Ok(next) = receiver.try_recv() {
+                        match next {
+                            Command::LazyRemove(removal) => batch.push(removal),
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    if self.is_closed.load(Ordering::Acquire) {
+                        let logger = self.current_logger();
+                        log_debug!(
+                            logger,
+                            "Dropped {} lazy removals with the store",
+                            batch.len()
+                        );
+                        continue;
+                    }
+                    self.run_lazy_batch(&batch);
+                }
+                Command::List {
+                    primary_namespace,
+                    secondary_namespace,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.list_internal(&primary_namespace, &secondary_namespace));
+                }
+                Command::ListAllKeys { reply } => {
+                    let _ = reply.send(self.list_all_keys_internal());
+                }
+                Command::ListPaginated {
+                    primary_namespace,
+                    secondary_namespace,
+                    page_token,
+                    reply,
+                } => {
+                    let _ = reply.send(self.list_paginated_internal(
+                        &primary_namespace,
+                        &secondary_namespace,
+                        page_token,
+                    ));
+                }
+                Command::Read {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                    reply,
+                } => {
+                    let _ = reply.send(self.read_internal(
+                        &primary_namespace,
+                        &secondary_namespace,
+                        &key,
+                    ));
+                }
+                Command::Remove {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                    reply,
+                } => {
+                    let _ = reply.send(self.remove_internal(
+                        &primary_namespace,
+                        &secondary_namespace,
+                        &key,
+                    ));
+                }
+                #[cfg(test)]
+                Command::RunOnConnection { op, reply } => {
+                    op(&mut self.connection);
+                    let _ = reply.send(());
+                }
+                Command::Write {
+                    primary_namespace,
+                    secondary_namespace,
+                    key,
+                    buf,
+                    reply,
+                } => {
+                    let _ = reply.send(self.write_internal(
+                        &primary_namespace,
+                        &secondary_namespace,
+                        &key,
+                        buf,
+                    ));
+                }
+            }
         }
-    }
-
-    fn get_inner_lock_ref(&self, locking_key: String) -> Arc<Mutex<u64>> {
-        let mut outer_lock = self.write_version_locks.lock().expect("lock");
-        Arc::clone(&outer_lock.entry(locking_key).or_default())
     }
 
     fn read_internal(
@@ -700,14 +826,12 @@ impl SqliteStoreInner {
         secondary_namespace: &str,
         key: &str,
     ) -> io::Result<Vec<u8>> {
-        check_namespace_key_validity(primary_namespace, secondary_namespace, Some(key), "read")?;
+        let sql = format!(
+            "SELECT value FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace AND key=:key;",
+            self.kv_table_name
+        );
 
-        let locked_conn = self.connection.lock().expect("lock");
-        let sql =
-			format!("SELECT value FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace AND key=:key;",
-			self.kv_table_name);
-
-        let mut stmt = locked_conn.prepare_cached(&sql).map_err(|e| {
+        let mut stmt = self.connection.prepare_cached(&sql).map_err(|e| {
             let msg = format!("Failed to prepare statement: {}", e);
             io::Error::new(io::ErrorKind::Other, msg)
         })?;
@@ -746,89 +870,60 @@ impl SqliteStoreInner {
     }
 
     fn write_internal(
-        &self,
-        inner_lock_ref: Arc<Mutex<u64>>,
-        locking_key: String,
-        version: u64,
+        &mut self,
         primary_namespace: &str,
         secondary_namespace: &str,
         key: &str,
         buf: Vec<u8>,
     ) -> io::Result<()> {
-        if let Err(e) =
-            check_namespace_key_validity(primary_namespace, secondary_namespace, Some(key), "write")
-        {
-            self.clean_locks(inner_lock_ref, locking_key);
-            return Err(e.into());
-        }
+        let sort_order = self.next_sort_order;
+        self.next_sort_order += 1;
 
-        self.execute_locked_write(inner_lock_ref, locking_key, version, || {
-			let locked_conn = self.connection.lock().expect("lock");
+        let sql = format!(
+            "INSERT INTO {} (primary_namespace, secondary_namespace, key, value, sort_order) \
+			 VALUES (:primary_namespace, :secondary_namespace, :key, :value, :sort_order) \
+			 ON CONFLICT(primary_namespace, secondary_namespace, key) DO UPDATE SET value = excluded.value;",
+            self.kv_table_name
+        );
 
-			let sort_order = self.next_sort_order.fetch_add(1, Ordering::Relaxed);
+        let mut stmt = self.connection.prepare_cached(&sql).map_err(|e| {
+            let msg = format!("Failed to prepare statement: {}", e);
+            io::Error::new(io::ErrorKind::Other, msg)
+        })?;
 
-			let sql = format!(
-				"INSERT INTO {} (primary_namespace, secondary_namespace, key, value, sort_order) \
-				 VALUES (:primary_namespace, :secondary_namespace, :key, :value, :sort_order) \
-				 ON CONFLICT(primary_namespace, secondary_namespace, key) DO UPDATE SET value = excluded.value;",
-				self.kv_table_name
-			);
-
-			let mut stmt = locked_conn.prepare_cached(&sql).map_err(|e| {
-				let msg = format!("Failed to prepare statement: {}", e);
-				io::Error::new(io::ErrorKind::Other, msg)
-			})?;
-
-			stmt.execute(named_params! {
-				":primary_namespace": primary_namespace,
-				":secondary_namespace": secondary_namespace,
-				":key": key,
-				":value": buf,
-				":sort_order": sort_order,
-			})
-			.map(|_| ())
-			.map_err(|e| {
-				let msg = format!(
-					"Failed to write to key {}/{}/{}: {}",
-					PrintableString(primary_namespace),
-					PrintableString(secondary_namespace),
-					PrintableString(key),
-					e
-				);
-				io::Error::new(io::ErrorKind::Other, msg)
-			})
-		})
+        stmt.execute(named_params! {
+            ":primary_namespace": primary_namespace,
+            ":secondary_namespace": secondary_namespace,
+            ":key": key,
+            ":value": buf,
+            ":sort_order": sort_order,
+        })
+        .map(|_| ())
+        .map_err(|e| {
+            let msg = format!(
+                "Failed to write to key {}/{}/{}: {}",
+                PrintableString(primary_namespace),
+                PrintableString(secondary_namespace),
+                PrintableString(key),
+                e
+            );
+            io::Error::new(io::ErrorKind::Other, msg)
+        })
     }
 
     fn remove_internal(
         &self,
-        inner_lock_ref: Arc<Mutex<u64>>,
-        locking_key: String,
-        version: u64,
         primary_namespace: &str,
         secondary_namespace: &str,
         key: &str,
     ) -> io::Result<()> {
-        if let Err(e) = check_namespace_key_validity(
+        delete_key(
+            &self.connection,
+            &self.kv_table_name,
             primary_namespace,
             secondary_namespace,
-            Some(key),
-            "remove",
-        ) {
-            self.clean_locks(inner_lock_ref, locking_key);
-            return Err(e.into());
-        }
-
-        self.execute_locked_write(inner_lock_ref, locking_key, version, || {
-            let locked_conn = self.connection.lock().expect("lock");
-            delete_key(
-                &locked_conn,
-                &self.kv_table_name,
-                primary_namespace,
-                secondary_namespace,
-                key,
-            )
-        })
+            key,
+        )
     }
 
     fn list_internal(
@@ -836,15 +931,11 @@ impl SqliteStoreInner {
         primary_namespace: &str,
         secondary_namespace: &str,
     ) -> io::Result<Vec<String>> {
-        check_namespace_key_validity(primary_namespace, secondary_namespace, None, "list")?;
-
-        let locked_conn = self.connection.lock().expect("lock");
-
         let sql = format!(
-			"SELECT key FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace",
-			self.kv_table_name
-		);
-        let mut stmt = locked_conn.prepare_cached(&sql).map_err(|e| {
+            "SELECT key FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace",
+            self.kv_table_name
+        );
+        let mut stmt = self.connection.prepare_cached(&sql).map_err(|e| {
             let msg = format!("Failed to prepare statement: {}", e);
             io::Error::new(io::ErrorKind::Other, msg)
         })?;
@@ -875,14 +966,13 @@ impl SqliteStoreInner {
     }
 
     fn list_all_keys_internal(&self) -> io::Result<Vec<(String, String, String)>> {
-        let locked_conn = self.connection.lock().expect("lock");
-
         let sql = format!(
             "SELECT primary_namespace, secondary_namespace, key FROM {}",
             self.kv_table_name
         );
         let count_sql = format!("SELECT COUNT(*) FROM {}", self.kv_table_name);
-        let count = locked_conn
+        let count = self
+            .connection
             .query_row(&count_sql, [], |row| {
                 let count: i64 = row.get(0)?;
                 usize::try_from(count)
@@ -893,7 +983,7 @@ impl SqliteStoreInner {
                 io::Error::new(io::ErrorKind::Other, msg)
             })?;
 
-        let mut stmt = locked_conn.prepare_cached(&sql).map_err(|e| {
+        let mut stmt = self.connection.prepare_cached(&sql).map_err(|e| {
             let msg = format!("Failed to prepare statement: {}", e);
             io::Error::new(io::ErrorKind::Other, msg)
         })?;
@@ -922,15 +1012,6 @@ impl SqliteStoreInner {
         secondary_namespace: &str,
         page_token: Option<PageToken>,
     ) -> io::Result<PaginatedListResponse> {
-        check_namespace_key_validity(
-            primary_namespace,
-            secondary_namespace,
-            None,
-            "list_paginated",
-        )?;
-
-        let locked_conn = self.connection.lock().expect("lock");
-
         // Fetch one extra row beyond PAGE_SIZE to determine whether a next page exists.
         let fetch_limit = (PAGE_SIZE + 1) as i64;
 
@@ -949,7 +1030,7 @@ impl SqliteStoreInner {
 					 LIMIT :limit",
                     self.kv_table_name
                 );
-                let mut stmt = locked_conn.prepare_cached(&sql).map_err(|e| {
+                let mut stmt = self.connection.prepare_cached(&sql).map_err(|e| {
                     let msg = format!("Failed to prepare statement: {}", e);
                     io::Error::new(io::ErrorKind::Other, msg)
                 })?;
@@ -983,7 +1064,7 @@ impl SqliteStoreInner {
 					 LIMIT :limit",
                     self.kv_table_name
                 );
-                let mut stmt = locked_conn.prepare_cached(&sql).map_err(|e| {
+                let mut stmt = self.connection.prepare_cached(&sql).map_err(|e| {
                     let msg = format!("Failed to prepare statement: {}", e);
                     io::Error::new(io::ErrorKind::Other, msg)
                 })?;
@@ -1026,160 +1107,37 @@ impl SqliteStoreInner {
         })
     }
 
-    fn execute_locked_write<F: FnOnce() -> Result<(), lightning::io::Error>>(
-        &self,
-        inner_lock_ref: Arc<Mutex<u64>>,
-        locking_key: String,
-        version: u64,
-        callback: F,
-    ) -> Result<(), lightning::io::Error> {
-        let res = {
-            let mut last_written_version = inner_lock_ref.lock().expect("lock");
-
-            // Check if we already have a newer version written/removed. This is used in async contexts to realize eventual
-            // consistency.
-            let is_stale_version = version <= *last_written_version;
-
-            // If the version is not stale, we execute the callback. Otherwise we can and must skip writing.
-            if is_stale_version {
-                Ok(())
-            } else {
-                callback().map(|_| {
-                    *last_written_version = version;
-                })
-            }
-        };
-
-        self.clean_locks(inner_lock_ref, locking_key);
-
-        res
-    }
-
-    fn clean_locks(&self, inner_lock_ref: Arc<Mutex<u64>>, locking_key: String) {
-        clean_locks(&self.write_version_locks, inner_lock_ref, locking_key);
-    }
-}
-
-impl LazyRemovalWorker {
-    /// Runs the waiting lazy removals as one batch, and starts another task if more came in since.
-    fn run_lazy_removals(self, logger: Arc<Logger>) {
-        let batch = self
-            .lazy_removals
-            .lock()
-            .expect("lock")
-            .as_mut()
-            .map(std::mem::take);
-        let batch = batch.unwrap_or_default();
-        let batch_len = batch.len();
-        // A panic poisons the locks that were held, so whatever they guard is not used again.
-        let res = catch_unwind(AssertUnwindSafe(|| self.remove_batch(batch)));
-
-        let is_idle = {
-            let mut lazy_removals = self.lazy_removals.lock().expect("lock");
-            if lazy_removals.as_ref().is_some_and(HashMap::is_empty) {
-                *lazy_removals = None;
-            }
-            lazy_removals.is_none()
-        };
-        if !is_idle {
-            // A new task rather than a loop, so that it queues behind the operations waiting for a thread.
-            let next_logger = Arc::clone(&logger);
-            tokio::task::spawn_blocking(move || self.run_lazy_removals(next_logger));
-        }
-
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(BatchError::Failed(e))) => {
-                log_error!(
-                    logger,
-                    "Gave up on {} lazy removals, their keys stay: {}",
-                    batch_len,
-                    e
-                );
-            }
-            Ok(Err(BatchError::StoreDropped)) => {
-                log_debug!(logger, "Dropped {} lazy removals with the store", batch_len);
-            }
-            Err(panic) => {
-                let message = panic
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                    .unwrap_or("no message");
-                log_error!(
-                    logger,
-                    "A batch of {} lazy removals panicked: {}",
-                    batch_len,
-                    message
-                );
-            }
-        }
-    }
-
-    /// Deletes the keys that were not written or removed since, all of them or none.
-    ///
-    /// Must not run twice at once: it waits for a key's lock while it holds others. All other operations hold
-    /// one at most, and never wait for one while they hold the connection, so they cannot deadlock with it.
-    fn remove_batch(&self, batch: HashMap<String, LazyRemoval>) -> Result<(), BatchError> {
-        let res = {
-            let mut current = batch
-                .values()
-                .map(|removal| (removal, removal.inner_lock_ref.lock().expect("lock")))
-                .filter(|(removal, last_written_version)| removal.version > **last_written_version)
-                .collect::<Vec<_>>();
-            self.delete_in_transaction(current.iter().map(|(removal, _)| *removal))
-                .map(|()| {
-                    for (removal, last_written_version) in current.iter_mut() {
-                        **last_written_version = removal.version;
-                    }
-                })
-        };
-
-        for (locking_key, removal) in batch {
-            clean_locks(
-                &self.write_version_locks,
-                removal.inner_lock_ref,
-                locking_key,
+    fn run_lazy_batch(&mut self, batch: &[LazyRemoval]) {
+        let res = self.delete_and_commit(batch);
+        if !self.connection.is_autocommit() {
+            let logger = self.current_logger();
+            log_error!(
+                logger,
+                "A batch of {} lazy removals left a transaction open after {:?}",
+                batch.len(),
+                res
             );
         }
-
-        res
-    }
-
-    fn delete_in_transaction<'a>(
-        &self,
-        removals: impl Iterator<Item = &'a LazyRemoval>,
-    ) -> Result<(), BatchError> {
-        // `_gate` must outlive `connection` so `SqliteStore::drop` cannot observe an unlocked gate
-        // while this task still holds a strong `Arc<Mutex<Connection>>`.
-        let _gate = self.lazy_connection_gate.lock().expect("lock");
-        if self.is_closed.load(Ordering::Acquire) {
-            return Err(BatchError::StoreDropped);
-        }
-        let Some(connection) = self.connection.upgrade() else {
-            return Err(BatchError::StoreDropped);
-        };
-        let mut locked_conn = connection.lock().expect("lock");
-        if self.is_closed.load(Ordering::Acquire) {
-            return Err(BatchError::StoreDropped);
-        }
-        let res = self.delete_and_commit(&mut locked_conn, removals);
-        // A transaction left open would swallow every later write, each reported as done and none durable. The
-        // panic poisons the connection's lock, so they fail instead.
+        // A transaction left open would swallow every later write, each reported as done and none durable.
+        // Panicking exits the worker and closes its channel, so every later operation fails with BrokenPipe.
         assert!(
-            locked_conn.is_autocommit(),
+            self.connection.is_autocommit(),
             "Transaction left open after {:?}",
             res
         );
-        res.map_err(BatchError::Failed)
+        if let Err(e) = res {
+            let logger = self.current_logger();
+            log_error!(
+                logger,
+                "Gave up on {} lazy removals, their keys stay: {}",
+                batch.len(),
+                e
+            );
+        }
     }
 
-    fn delete_and_commit<'a>(
-        &self,
-        connection: &mut Connection,
-        removals: impl Iterator<Item = &'a LazyRemoval>,
-    ) -> io::Result<()> {
-        let transaction = connection.transaction().map_err(|e| {
+    fn delete_and_commit(&mut self, removals: &[LazyRemoval]) -> io::Result<()> {
+        let transaction = self.connection.transaction().map_err(|e| {
             let msg = format!("Failed to start transaction: {}", e);
             io::Error::new(io::ErrorKind::Other, msg)
         })?;
@@ -1234,30 +1192,6 @@ fn delete_key(
     Ok(())
 }
 
-fn clean_locks(
-    write_version_locks: &Mutex<HashMap<String, Arc<Mutex<u64>>>>,
-    inner_lock_ref: Arc<Mutex<u64>>,
-    locking_key: String,
-) {
-    // If there no arcs in use elsewhere, this means that there are no in-flight writes. We can remove the map entry
-    // to prevent leaking memory. The outer lock is obtained first, to avoid a new arc being cloned after we've already
-    // counted. Our own arc is dropped before counting, so two operations finishing at the same time can't each count
-    // the other's arc and both keep the entry.
-    let mut outer_lock = write_version_locks.lock().expect("lock");
-    debug_assert!(
-        Arc::strong_count(&inner_lock_ref) >= 2,
-        "Unexpected SqliteStore strong count"
-    );
-    drop(inner_lock_ref);
-
-    if outer_lock
-        .get(&locking_key)
-        .is_some_and(|lock| Arc::strong_count(lock) == 1)
-    {
-        outer_lock.remove(&locking_key);
-    }
-}
-
 #[cfg(test)]
 pub(crate) struct TempDirGuard(pub(crate) PathBuf);
 
@@ -1270,143 +1204,242 @@ impl Drop for TempDirGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
     use super::*;
     use crate::io::test_utils::{
         do_read_write_remove_list_persist, do_test_store, random_storage_path,
     };
 
-    impl Drop for SqliteStoreInner {
+    struct BlockWorker(std_mpsc::Sender<()>);
+
+    impl BlockWorker {
+        fn new(store: &SqliteStore) -> Self {
+            let (started_tx, started_rx) = std_mpsc::channel();
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
+            let _ = store.enqueue_on_connection(move |_| {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Self(release_tx)
+        }
+    }
+
+    impl Drop for BlockWorker {
         fn drop(&mut self) {
-            if self.keep_dir_on_drop.load(Ordering::Relaxed) {
-                return;
-            }
-            match fs::remove_dir_all(&self.data_dir) {
-                Err(e) => println!("Failed to remove test store directory: {}", e),
-                _ => {}
-            }
+            let _ = self.0.send(());
         }
     }
 
     #[tokio::test]
-    async fn pending_operations_keep_runtime_alive_after_store_drop() {
+    async fn dropping_the_store_drains_in_flight_writes_and_checkpoints_wal() {
         async fn check_operation(
-            operation: impl FnOnce(
+            operation: impl FnOnce(&SqliteStore) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+            verify_after_reopen: impl FnOnce(
                 &SqliteStore,
-                Arc<SqliteStoreInner>,
-            ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+            )
+                -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
         ) {
             let store = SqliteStore::new(random_storage_path(), None, None).unwrap();
+            store.keep_data_dir_on_drop();
+            let data_dir = store.get_data_dir();
+            let _cleanup = TempDirGuard(data_dir.clone());
             KVStore::write(&store, "test", "", "key", vec![42])
                 .await
                 .unwrap();
-            let runtime_handle = store.internal_runtime.handle().clone();
 
-            // Occupy both blocking threads so the operation cannot start before the store is
-            // dropped. Channels make this deterministic without relying on scheduling delays.
-            let mut blockers = Vec::new();
-            let mut releases = Vec::new();
-            for _ in 0..2 {
-                let (started_tx, started_rx) = std::sync::mpsc::channel();
-                let (release_tx, release_rx) = std::sync::mpsc::channel();
-                blockers.push(store.internal_runtime.handle().spawn_blocking(move || {
-                    started_tx.send(()).unwrap();
-                    let _ = release_rx.recv();
-                }));
-                started_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap();
-                releases.push(release_tx);
-            }
+            let db_path = data_dir.join(DEFAULT_SQLITE_DB_FILE_NAME);
+            let wal_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-wal"));
+            let shm_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-shm"));
+            assert!(wal_path.exists());
+            assert!(shm_path.exists());
 
-            let future = operation(&store, Arc::clone(&store.inner));
-            drop(store);
-            // A handle alone does not keep a runtime alive. Probe it while the operation is
-            // still pending, since eagerly spawned blocking work can survive runtime shutdown.
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                runtime_handle.spawn(async {}),
-            )
-            .await
-            .unwrap()
-            .expect("SQLite runtime shut down while an operation future was still outstanding");
-            for release in releases {
-                release.send(()).unwrap();
-            }
-            tokio::time::timeout(std::time::Duration::from_secs(5), future)
+            let blocker = BlockWorker::new(&store);
+            let future = operation(&store);
+            let (dropped_tx, dropped_rx) = std_mpsc::channel();
+            let drop_thread = std::thread::spawn(move || {
+                drop(store);
+                dropped_tx.send(()).unwrap();
+            });
+            assert_eq!(
+                dropped_rx.recv_timeout(Duration::from_millis(50)),
+                Err(std_mpsc::RecvTimeoutError::Timeout)
+            );
+            drop(blocker);
+            dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop_thread.join().unwrap();
+
+            assert!(db_path.exists());
+            assert!(!wal_path.exists());
+            assert!(!shm_path.exists());
+
+            tokio::time::timeout(Duration::from_secs(5), future)
                 .await
-                .expect("SQLite operation did not complete after the store was dropped");
-            for blocker in blockers {
-                blocker.await.unwrap();
-            }
-            assert!(runtime_handle
-                .spawn(async {})
-                .await
-                .unwrap_err()
-                .is_cancelled());
+                .expect("SQLite operation did not complete after store drop");
+
+            let reopened = SqliteStore::new(data_dir, None, None).unwrap();
+            reopened.keep_data_dir_on_drop();
+            verify_after_reopen(&reopened).await;
         }
 
-        check_operation(|store, _| {
-            let future = KVStore::read(store, "test", "", "key");
-            Box::pin(async move {
-                assert_eq!(
-                    future.await.expect("read was cancelled after store drop"),
-                    vec![42]
-                );
-            })
-        })
+        check_operation(
+            |store| {
+                let future = KVStore::read(store, "test", "", "key");
+                Box::pin(async move {
+                    assert_eq!(future.await.unwrap(), vec![42]);
+                })
+            },
+            |_| Box::pin(async {}),
+        )
         .await;
-        check_operation(|store, inner| {
-            let future = KVStore::write(store, "test", "", "key", vec![43]);
-            Box::pin(async move {
-                future.await.expect("write was cancelled after store drop");
-                assert_eq!(inner.read_internal("test", "", "key").unwrap(), vec![43]);
-            })
-        })
+        check_operation(
+            |store| {
+                let future = KVStore::write(store, "test", "", "key", vec![43]);
+                Box::pin(async move {
+                    future.await.unwrap();
+                })
+            },
+            |store| {
+                let fut = KVStore::read(store, "test", "", "key");
+                Box::pin(async move {
+                    assert_eq!(fut.await.unwrap(), vec![43]);
+                })
+            },
+        )
         .await;
-        check_operation(|store, inner| {
-            let future = KVStore::remove(store, "test", "", "key", false);
-            Box::pin(async move {
-                future.await.expect("remove was cancelled after store drop");
-                assert_eq!(
-                    inner.read_internal("test", "", "key").unwrap_err().kind(),
-                    io::ErrorKind::NotFound
-                );
-            })
-        })
+        check_operation(
+            |store| {
+                let future = KVStore::remove(store, "test", "", "key", false);
+                Box::pin(async move {
+                    future.await.unwrap();
+                })
+            },
+            |store| {
+                let fut = KVStore::read(store, "test", "", "key");
+                Box::pin(async move {
+                    assert_eq!(fut.await.unwrap_err().kind(), io::ErrorKind::NotFound);
+                })
+            },
+        )
         .await;
-        check_operation(|store, _| {
-            let future = KVStore::list(store, "test", "");
-            Box::pin(async move {
-                assert_eq!(
-                    future.await.expect("list was cancelled after store drop"),
-                    vec!["key"]
-                );
-            })
-        })
+        check_operation(
+            |store| {
+                let future = KVStore::list(store, "test", "");
+                Box::pin(async move {
+                    assert_eq!(future.await.unwrap(), vec!["key"]);
+                })
+            },
+            |_| Box::pin(async {}),
+        )
         .await;
-        check_operation(|store, _| {
-            let future = PaginatedKVStore::list_paginated(store, "test", "", None);
-            Box::pin(async move {
-                let page = future
+        check_operation(
+            |store| {
+                let future = PaginatedKVStore::list_paginated(store, "test", "", None);
+                Box::pin(async move {
+                    let page = future.await.unwrap();
+                    assert_eq!(page.keys, vec!["key"]);
+                    assert!(page.next_page_token.is_none());
+                })
+            },
+            |_| Box::pin(async {}),
+        )
+        .await;
+        check_operation(
+            |store| {
+                let future = MigratableKVStore::list_all_keys(store);
+                Box::pin(async move {
+                    assert_eq!(
+                        future.await.unwrap(),
+                        vec![("test".to_string(), "".to_string(), "key".to_string())]
+                    );
+                })
+            },
+            |_| Box::pin(async {}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reversed_future_polling_and_discarded_reply_receivers_keep_fifo_durability() {
+        let store = SqliteStore::new(random_storage_path(), None, None).unwrap();
+        store.keep_data_dir_on_drop();
+        let data_dir = store.get_data_dir();
+        let _cleanup = TempDirGuard(data_dir.clone());
+
+        let blocker = BlockWorker::new(&store);
+        let fut1 = KVStore::write(&store, "test", "", "key", vec![1]);
+        let fut2 = KVStore::write(&store, "test", "", "key", vec![2]);
+        let fut3 = KVStore::write(&store, "test", "", "key", vec![3]);
+        let discarded = KVStore::write(&store, "test", "", "discarded", vec![9]);
+        drop(discarded);
+        let fut4 = KVStore::remove(&store, "test", "", "key", false);
+        let fut5 = KVStore::write(&store, "test", "", "key", vec![4]);
+        drop(blocker);
+
+        fut5.await.unwrap();
+        fut4.await.unwrap();
+        fut3.await.unwrap();
+        fut2.await.unwrap();
+        fut1.await.unwrap();
+        drop(store);
+
+        let reopened = SqliteStore::new(data_dir, None, None).unwrap();
+        reopened.keep_data_dir_on_drop();
+        assert_eq!(
+            KVStore::read(&reopened, "test", "", "key").await.unwrap(),
+            vec![4]
+        );
+        assert_eq!(
+            KVStore::read(&reopened, "test", "", "discarded")
+                .await
+                .unwrap(),
+            vec![9]
+        );
+    }
+
+    #[test]
+    fn dropping_the_store_on_a_one_worker_runtime_does_not_deadlock() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let store = SqliteStore::new(random_storage_path(), None, None).unwrap();
+                store.keep_data_dir_on_drop();
+                let data_dir = store.get_data_dir();
+                let _cleanup = TempDirGuard(data_dir.clone());
+                KVStore::write(&store, "test", "", "a", vec![1])
                     .await
-                    .expect("paginated list was cancelled after store drop");
-                assert_eq!(page.keys, vec!["key"]);
-                assert!(page.next_page_token.is_none());
-            })
-        })
-        .await;
-        check_operation(|store, _| {
-            let future = MigratableKVStore::list_all_keys(store);
-            Box::pin(async move {
+                    .unwrap();
+                KVStore::remove(&store, "test", "", "a", true)
+                    .await
+                    .unwrap();
+                let pending = KVStore::write(&store, "test", "", "b", vec![2]);
+                drop(store);
+                pending.await.unwrap();
+
+                let wal_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-wal"));
+                let shm_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-shm"));
+                assert!(!wal_path.exists());
+                assert!(!shm_path.exists());
+
+                let reopened = SqliteStore::new(data_dir, None, None).unwrap();
+                reopened.keep_data_dir_on_drop();
                 assert_eq!(
-                    future
-                        .await
-                        .expect("list_all_keys was cancelled after store drop"),
-                    vec![("test".to_string(), "".to_string(), "key".to_string())]
+                    KVStore::read(&reopened, "test", "", "b").await.unwrap(),
+                    vec![2]
                 );
             })
-        })
-        .await;
+            .await
+        });
+        assert!(
+            result.is_ok(),
+            "dropping SqliteStore deadlocked on 1 worker"
+        );
     }
 
     #[test]
@@ -1506,72 +1539,6 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(!data_dir.exists());
         }
-    }
-
-    #[test]
-    fn reclaims_lock_after_overlapping_cleanups() {
-        let mut temp_path = random_storage_path();
-        temp_path.push("reclaims_lock_after_overlapping_cleanups");
-        let store = SqliteStore::new(
-            temp_path,
-            Some("test_db".to_string()),
-            Some("test_table".to_string()),
-        )
-        .unwrap();
-        let locking_key = store.build_locking_key("namespace", "", "key");
-
-        // Two overlapping operations on the same key reach their final cleanup while both still hold
-        // a reference.
-        let (first_lock_ref, _) = store.get_new_version_and_lock_ref(locking_key.clone());
-        let (second_lock_ref, _) = store.get_new_version_and_lock_ref(locking_key.clone());
-        store.inner.clean_locks(first_lock_ref, locking_key.clone());
-        store.inner.clean_locks(second_lock_ref, locking_key);
-
-        assert!(store.inner.write_version_locks.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn new_writer_racing_cleanup_shares_live_lock() {
-        let mut temp_path = random_storage_path();
-        temp_path.push("new_writer_racing_cleanup_shares_live_lock");
-        let store = SqliteStore::new(
-            temp_path,
-            Some("test_db".to_string()),
-            Some("test_table".to_string()),
-        )
-        .unwrap();
-        let locking_key = store.build_locking_key("namespace", "", "key");
-
-        // A new writer takes its lock reference just before another write on the same key cleans up.
-        let (finishing_lock_ref, finishing_version) =
-            store.get_new_version_and_lock_ref(locking_key.clone());
-        let (new_lock_ref, new_version) = store.get_new_version_and_lock_ref(locking_key.clone());
-        store
-            .inner
-            .execute_locked_write(
-                finishing_lock_ref,
-                locking_key.clone(),
-                finishing_version,
-                || Ok(()),
-            )
-            .unwrap();
-
-        // The cleanup must keep the entry, so the new writer still holds the only lock for the key and
-        // sees the version written before it.
-        assert!(store
-            .inner
-            .write_version_locks
-            .lock()
-            .unwrap()
-            .get(&locking_key)
-            .is_some_and(|lock| Arc::ptr_eq(lock, &new_lock_ref)));
-        assert_eq!(*new_lock_ref.lock().unwrap(), finishing_version);
-
-        store
-            .inner
-            .execute_locked_write(new_lock_ref, locking_key, new_version, || Ok(()))
-            .unwrap();
-        assert!(store.inner.write_version_locks.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2187,8 +2154,8 @@ mod tests {
         )
         .unwrap();
 
-        let conn = store.inner.connection.lock().unwrap();
-        let (journal_mode, synchronous) = read_durability_pragmas(&conn);
+        let (journal_mode, synchronous) =
+            store.run_on_connection(|conn| read_durability_pragmas(conn));
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
         assert_eq!(synchronous, REQUESTED_SYNCHRONOUS_CODE);
     }
@@ -2243,12 +2210,10 @@ mod tests {
 
         let store = SqliteStore::new(temp_path, Some(db_file_name), Some(kv_table_name)).unwrap();
 
-        {
-            let conn = store.inner.connection.lock().unwrap();
-            let (journal_mode, synchronous) = read_durability_pragmas(&conn);
-            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
-            assert_eq!(synchronous, REQUESTED_SYNCHRONOUS_CODE);
-        }
+        let (journal_mode, synchronous) =
+            store.run_on_connection(|conn| read_durability_pragmas(conn));
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, REQUESTED_SYNCHRONOUS_CODE);
         assert_eq!(
             KVStore::read(&store, "ns", "", "k").await.unwrap(),
             vec![0x2a, 0x2b]
@@ -2354,7 +2319,7 @@ mod tests {
 #[cfg(test)]
 mod lazy_removal_tests {
     use std::path::Path;
-    use std::sync::mpsc;
+    use std::sync::mpsc as std_mpsc;
     use std::time::{Duration, Instant};
 
     use lightning::ln::functional_test_utils::{
@@ -2376,7 +2341,6 @@ mod lazy_removal_tests {
         SqliteStore::new(random_storage_path(), None, None).unwrap()
     }
 
-    /// Awaits a store call that must not wait for a batch.
     async fn promptly<T>(call: impl Future<Output = io::Result<T>>) -> T {
         let result = tokio::time::timeout(DEADLINE, call).await;
         result.expect("the call waited for a batch").unwrap()
@@ -2390,8 +2354,8 @@ mod lazy_removal_tests {
         promptly(KVStore::remove(store, "test", "", key, true)).await
     }
 
-    fn read(inner: &SqliteStoreInner, key: &str) -> Option<u8> {
-        match inner.read_internal("test", "", key) {
+    async fn read(store: &SqliteStore, key: &str) -> Option<u8> {
+        match KVStore::read(store, "test", "", key).await {
             Ok(value) => Some(value[0]),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => panic!("failed to read {key}: {e}"),
@@ -2406,69 +2370,26 @@ mod lazy_removal_tests {
         }
     }
 
-    /// Waits for the last batch, and checks that no key's lock is left behind.
-    fn wait_until_idle(inner: &SqliteStoreInner) {
-        wait_until("no batch is left", || {
-            inner.lazy_removals.lock().unwrap().is_none()
-        });
-        assert_eq!(inner.write_version_locks.lock().unwrap().len(), 0);
-    }
+    /// Blocks the single SQLite worker thread until dropped.
+    struct BlockWorker(std_mpsc::Sender<()>);
 
-    /// Keeps threads of the store busy until dropped. With both busy, nothing it is asked for can start.
-    struct BusyThreads(#[allow(dead_code)] Vec<mpsc::Sender<()>>);
-
-    impl BusyThreads {
+    impl BlockWorker {
         fn new(store: &SqliteStore) -> Self {
-            Self::some(store, 2)
-        }
-
-        fn some(store: &SqliteStore, threads: usize) -> Self {
-            let (started_tx, started_rx) = mpsc::channel();
-            let releases = (0..threads).map(|_| {
-                let started_tx = started_tx.clone();
-                let (release_tx, release_rx) = mpsc::channel::<()>();
-                store.internal_runtime.handle().spawn_blocking(move || {
-                    started_tx.send(()).unwrap();
-                    let _ = release_rx.recv();
-                });
-                started_rx.recv_timeout(DEADLINE).unwrap();
-                release_tx
+            let (started_tx, started_rx) = std_mpsc::channel();
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
+            let _ = store.enqueue_on_connection(move |_| {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
             });
-            Self(releases.collect())
+            started_rx.recv_timeout(DEADLINE).unwrap();
+            Self(release_tx)
         }
     }
 
-    /// Stops a batch that removes `held` halfway through taking its locks, until the sender is dropped.
-    async fn start_stuck_batch(store: &SqliteStore, others: &[&str]) -> mpsc::Sender<()> {
-        let held = store
-            .inner
-            .get_inner_lock_ref(store.build_locking_key("test", "", "held"));
-        let (locked_tx, locked_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            let guard = held.lock().unwrap();
-            locked_tx.send(()).unwrap();
-            let _ = release_rx.recv();
-            drop(guard);
-        });
-        locked_rx.recv_timeout(DEADLINE).unwrap();
-
-        let threads = BusyThreads::new(store);
-        remove_lazily(store, "held").await;
-        for key in others {
-            remove_lazily(store, key).await;
+    impl Drop for BlockWorker {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
         }
-        drop(threads);
-        wait_until("the batch has started", || {
-            store
-                .inner
-                .lazy_removals
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(HashMap::is_empty)
-        });
-        release_tx
     }
 
     /// The offsets in the write-ahead log at which its commits end.
@@ -2501,7 +2422,6 @@ mod lazy_removal_tests {
         )
     }
 
-    /// Waits for the next line, and returns all so far.
     fn wait_for_logs(logs: &CollectingLogger, count: usize) -> Vec<String> {
         wait_until("the batch is logged", || {
             logs.0.lock().unwrap().len() >= count
@@ -2527,16 +2447,26 @@ mod lazy_removal_tests {
         }
         let commits_before = commit_ends(&read_wal(&store.get_data_dir())).len();
 
-        let threads = BusyThreads::new(&store);
+        let blocker = BlockWorker::new(&store);
         for key in &keys {
             remove_lazily(&store, key).await;
         }
-        assert_eq!(store.inner.list_internal("test", "").unwrap().len(), 101);
-        drop(threads);
+        let reader =
+            Connection::open(store.get_data_dir().join(DEFAULT_SQLITE_DB_FILE_NAME)).unwrap();
+        let count: i64 = reader
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {DEFAULT_KV_TABLE_NAME}"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 101);
+        drop(reader);
+        drop(blocker);
 
-        wait_until_idle(&store.inner);
+        store.flush_for_test();
         assert_eq!(
-            store.inner.list_internal("test", "").unwrap(),
+            KVStore::list(&store, "test", "").await.unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(
@@ -2546,50 +2476,53 @@ mod lazy_removal_tests {
     }
 
     #[tokio::test]
+    async fn lazy_removal_and_write_interleaving_keeps_exact_fifo_order() {
+        let store = new_store();
+        for key in ["a", "b", "c", "d"] {
+            write(&store, key, 1).await;
+        }
+        let commits_before = commit_ends(&read_wal(&store.get_data_dir())).len();
+
+        let blocker = BlockWorker::new(&store);
+        remove_lazily(&store, "a").await;
+        remove_lazily(&store, "b").await;
+        let write_a = KVStore::write(&store, "test", "", "a", vec![2]);
+        let read_a = KVStore::read(&store, "test", "", "a");
+        remove_lazily(&store, "c").await;
+        remove_lazily(&store, "d").await;
+        let write_c = KVStore::write(&store, "test", "", "c", vec![3]);
+        remove_lazily(&store, "a").await;
+        drop(blocker);
+
+        promptly(write_a).await;
+        assert_eq!(promptly(read_a).await, vec![2]);
+        promptly(write_c).await;
+        store.flush_for_test();
+
+        assert_eq!(read(&store, "a").await, None);
+        assert_eq!(read(&store, "b").await, None);
+        assert_eq!(read(&store, "c").await, Some(3));
+        assert_eq!(read(&store, "d").await, None);
+        // 5 commits total: batch(a,b), write(a), batch(c,d), write(c), batch(a).
+        assert_eq!(
+            commit_ends(&read_wal(&store.get_data_dir())).len(),
+            commits_before + 5
+        );
+    }
+
+    #[tokio::test]
     async fn a_write_after_a_waiting_removal_survives() {
         let store = new_store();
         write(&store, "key", 1).await;
 
-        let threads = BusyThreads::new(&store);
+        let blocker = BlockWorker::new(&store);
         remove_lazily(&store, "key").await;
-        let locking_key = store.build_locking_key("test", "", "key");
-        let (lock_ref, version) = store.get_new_version_and_lock_ref(locking_key.clone());
-        store
-            .inner
-            .write_internal(lock_ref, locking_key, version, "test", "", "key", vec![2])
-            .unwrap();
-        drop(threads);
+        let rewrite = KVStore::write(&store, "test", "", "key", vec![2]);
+        drop(blocker);
 
-        wait_until_idle(&store.inner);
-        assert_eq!(read(&store.inner, "key"), Some(2));
-    }
-
-    #[tokio::test]
-    async fn writes_during_a_batch_survive() {
-        let store = new_store();
-        // The batch takes its locks in no fixed order, so it has some of these when it gets stuck.
-        let keys = (0..20).map(|i| format!("key_{i}")).collect::<Vec<_>>();
-        for key in &keys {
-            write(&store, key, 1).await;
-        }
-
-        let others = keys.iter().map(String::as_str).collect::<Vec<_>>();
-        let batch = start_stuck_batch(&store, &others).await;
-        let writes = keys
-            .iter()
-            .map(|key| KVStore::write(&store, "test", "", key, vec![2]))
-            .collect::<Vec<_>>();
-        // Gives the writes the time to land now if the batch does not keep them out.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        drop(batch);
-        for write in writes {
-            promptly(write).await;
-        }
-
-        wait_until_idle(&store.inner);
-        for key in &keys {
-            assert_eq!(read(&store.inner, key), Some(2), "{key}");
-        }
+        promptly(rewrite).await;
+        store.flush_for_test();
+        assert_eq!(read(&store, "key").await, Some(2));
     }
 
     #[tokio::test]
@@ -2597,19 +2530,14 @@ mod lazy_removal_tests {
         let store = new_store();
         write(&store, "key", 1).await;
 
-        let locking_key = store.build_locking_key("test", "", "key");
-        let (lock_ref, version) = store.get_new_version_and_lock_ref(locking_key.clone());
+        let blocker = BlockWorker::new(&store);
+        let rewrite = KVStore::write(&store, "test", "", "key", vec![2]);
         remove_lazily(&store, "key").await;
-        wait_until("the batch has run", || {
-            store.inner.lazy_removals.lock().unwrap().is_none()
-        });
-        store
-            .inner
-            .write_internal(lock_ref, locking_key, version, "test", "", "key", vec![2])
-            .unwrap();
+        drop(blocker);
 
-        assert_eq!(read(&store.inner, "key"), None);
-        wait_until_idle(&store.inner);
+        promptly(rewrite).await;
+        store.flush_for_test();
+        assert_eq!(read(&store, "key").await, None);
     }
 
     #[tokio::test]
@@ -2617,43 +2545,15 @@ mod lazy_removal_tests {
         let store = new_store();
         write(&store, "key", 1).await;
 
-        let threads = BusyThreads::new(&store);
+        let blocker = BlockWorker::new(&store);
         remove_lazily(&store, "key").await;
         let rewrite = KVStore::write(&store, "test", "", "key", vec![2]);
         remove_lazily(&store, "key").await;
-        drop(threads);
+        drop(blocker);
+
         promptly(rewrite).await;
-
-        wait_until_idle(&store.inner);
-        assert_eq!(read(&store.inner, "key"), None);
-    }
-
-    #[tokio::test]
-    async fn nothing_else_waits_for_a_batch_that_waits_for_a_lock() {
-        let store = new_store();
-        for key in ["held", "removed", "removed_later"] {
-            write(&store, key, 1).await;
-        }
-
-        let batch = start_stuck_batch(&store, &[]).await;
-        write(&store, "other", 2).await;
-        assert_eq!(
-            promptly(KVStore::read(&store, "test", "", "other")).await,
-            vec![2]
-        );
-        remove_lazily(&store, "removed_later").await;
-        promptly(KVStore::remove(&store, "test", "", "removed", false)).await;
-        assert_eq!(
-            read(&store.inner, "removed"),
-            None,
-            "a removal that is not lazy is done when it returns"
-        );
-        assert_eq!(read(&store.inner, "removed_later"), Some(1));
-        drop(batch);
-
-        wait_until_idle(&store.inner);
-        assert_eq!(read(&store.inner, "held"), None);
-        assert_eq!(read(&store.inner, "removed_later"), None);
+        store.flush_for_test();
+        assert_eq!(read(&store, "key").await, None);
     }
 
     #[tokio::test]
@@ -2663,40 +2563,20 @@ mod lazy_removal_tests {
         for key in &keys {
             write(&store, key, 1).await;
         }
-        let run_sql = |sql: &str| {
-            store
-                .inner
-                .connection
-                .lock()
-                .unwrap()
-                .execute_batch(sql)
-                .unwrap()
-        };
-        run_sql(&format!(
-			"CREATE TRIGGER refuse BEFORE DELETE ON {DEFAULT_KV_TABLE_NAME} WHEN OLD.key = 'key_50' \
+        let trigger_sql = format!(
+            "CREATE TRIGGER refuse BEFORE DELETE ON {DEFAULT_KV_TABLE_NAME} WHEN OLD.key = 'key_50' \
 			 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
-		));
+        );
+        store.run_on_connection(move |conn| conn.execute_batch(&trigger_sql).unwrap());
 
-        let remove_all = || async {
-            let _threads = BusyThreads::new(&store);
+        {
+            let _blocker = BlockWorker::new(&store);
             for key in &keys {
                 remove_lazily(&store, key).await;
             }
-        };
-        let locking_key = store.build_locking_key("test", "", "key_1");
-        let (lock_ref, version) = store.get_new_version_and_lock_ref(locking_key.clone());
-        remove_all().await;
-        wait_until("the batch has run", || {
-            store.inner.lazy_removals.lock().unwrap().is_none()
-        });
-        // The batch did nothing, so a write issued before it must not count as overtaken.
-        store
-            .inner
-            .write_internal(lock_ref, locking_key, version, "test", "", "key_1", vec![2])
-            .unwrap();
-        assert_eq!(read(&store.inner, "key_1"), Some(2));
-        wait_until_idle(&store.inner);
-        assert_eq!(store.inner.list_internal("test", "").unwrap().len(), 101);
+        }
+        store.flush_for_test();
+        assert_eq!(KVStore::list(&store, "test", "").await.unwrap().len(), 101);
         let lines = wait_for_logs(&logs, 1);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
@@ -2715,11 +2595,16 @@ mod lazy_removal_tests {
             .unwrap();
         assert_eq!(value, vec![2]);
 
-        run_sql("DROP TRIGGER refuse");
-        remove_all().await;
-        wait_until_idle(&store.inner);
+        store.run_on_connection(|conn| conn.execute_batch("DROP TRIGGER refuse").unwrap());
+        {
+            let _blocker = BlockWorker::new(&store);
+            for key in &keys {
+                remove_lazily(&store, key).await;
+            }
+        }
+        store.flush_for_test();
         assert_eq!(
-            store.inner.list_internal("test", "").unwrap(),
+            KVStore::list(&store, "test", "").await.unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(logs.0.lock().unwrap().len(), 1);
@@ -2728,174 +2613,135 @@ mod lazy_removal_tests {
     #[tokio::test]
     async fn dropping_the_store_drops_waiting_removals_but_no_write() {
         let store = new_store();
+        store.keep_data_dir_on_drop();
+        let data_dir = store.get_data_dir();
+        let _cleanup = TempDirGuard(data_dir.clone());
         write(&store, "removed", 1).await;
         write(&store, "rewritten", 1).await;
 
-        let inner = Arc::clone(&store.inner);
-        let threads = BusyThreads::new(&store);
+        let blocker = BlockWorker::new(&store);
         remove_lazily(&store, "removed").await;
         remove_lazily(&store, "rewritten").await;
         let new_write = KVStore::write(&store, "test", "", "new", vec![2]);
         let rewrite = KVStore::write(&store, "test", "", "rewritten", vec![2]);
-        drop(store);
-        drop(threads);
+        let is_closed = Arc::clone(&store.is_closed);
+        let drop_thread = std::thread::spawn(move || drop(store));
+        wait_until("store drop sets is_closed", || {
+            is_closed.load(Ordering::Acquire)
+        });
+        drop(blocker);
 
         promptly(new_write).await;
         promptly(rewrite).await;
-        assert_eq!(read(&inner, "new"), Some(2));
-        assert_eq!(read(&inner, "rewritten"), Some(2));
-        assert_eq!(read(&inner, "removed"), Some(1));
+        drop_thread.join().unwrap();
+
+        let reopened = SqliteStore::new(data_dir, None, None).unwrap();
+        reopened.keep_data_dir_on_drop();
+        assert_eq!(read(&reopened, "new").await, Some(2));
+        assert_eq!(read(&reopened, "rewritten").await, Some(2));
+        assert_eq!(read(&reopened, "removed").await, Some(1));
     }
 
     #[tokio::test]
     async fn a_dropped_store_removes_nothing_the_next_one_wrote() {
         let (store, logs) = new_logged_store();
-        write(&store, "key", 1).await;
-        let inner = Arc::clone(&store.inner);
-        let batch = start_stuck_batch(&store, &["key"]).await;
-        let data_dir = store.get_data_dir();
-        drop(store);
-
-        let next_store = SqliteStore::new(data_dir, None, None).unwrap();
-        write(&next_store, "key", 2).await;
-        drop(batch);
-
-        wait_until_idle(&inner);
-        assert_eq!(read(&next_store.inner, "key"), Some(2));
-        assert_eq!(
-            wait_for_logs(&logs, 1),
-            ["DEBUG Dropped 2 lazy removals with the store"]
-        );
-    }
-
-    #[tokio::test]
-    async fn the_next_batch_queues_behind_waiting_operations() {
-        let store = new_store();
-        write(&store, "key", 1).await;
-
-        let batch = start_stuck_batch(&store, &[]).await;
-        let other_thread = BusyThreads::some(&store, 1);
-        let inner = Arc::clone(&store.inner);
-        let waiting = store
-            .internal_runtime
-            .handle()
-            .spawn_blocking(move || read(&inner, "key"));
-        remove_lazily(&store, "key").await;
-        drop(batch);
-
-        let found = tokio::time::timeout(DEADLINE, waiting)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(found, Some(1), "the next batch ran first");
-        wait_until_idle(&store.inner);
-        assert_eq!(read(&store.inner, "key"), None);
-        drop(other_thread);
-    }
-
-    #[tokio::test]
-    async fn a_batch_that_panics_is_logged_and_the_next_one_runs() {
-        let (store, logs) = new_logged_store();
-        write(&store, "key", 1).await;
-        let locking_key = store.build_locking_key("test", "", "poisoned");
-        let poisoned = store.inner.get_inner_lock_ref(locking_key);
-        let guard_of = Arc::clone(&poisoned);
-        std::thread::spawn(move || {
-            let _guard = guard_of.lock().unwrap();
-            panic!("poisons the lock");
-        })
-        .join()
-        .unwrap_err();
-
-        remove_lazily(&store, "poisoned").await;
-        let lines = wait_for_logs(&logs, 1);
-        assert!(
-            lines[0].starts_with("ERROR A batch of 1 lazy removals panicked: lock: PoisonError"),
-            "{lines:?}"
-        );
-
-        remove_lazily(&store, "key").await;
-        wait_until("the next batch has run", || {
-            read(&store.inner, "key").is_none()
-        });
-    }
-
-    #[tokio::test]
-    async fn nothing_is_written_into_a_transaction_a_batch_left_open() {
-        let (store, logs) = new_logged_store();
-        write(&store, "key", 1).await;
-        // Stands in for a failed ROLLBACK, which cannot be forced through sqlite-thin.
-        store
-            .inner
-            .connection
-            .lock()
-            .unwrap()
-            .execute_batch("BEGIN")
-            .unwrap();
-
-        remove_lazily(&store, "key").await;
-        let lines = wait_for_logs(&logs, 1);
-        assert!(
-            lines[0]
-                .starts_with("ERROR A batch of 1 lazy removals panicked: Transaction left open")
-                && lines[0].contains("Failed to start transaction"),
-            "{lines:?}"
-        );
-        let write = KVStore::write(&store, "test", "", "other", vec![2]);
-        let error = tokio::time::timeout(DEADLINE, write)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(error.to_string().contains("panicked"), "{error}");
-    }
-
-    #[test]
-    fn dropping_the_store_waits_for_a_batch_that_has_the_connection() {
-        let store = new_store();
-        let inner = Arc::clone(&store.inner);
-        let connection = inner.connection.lock().unwrap();
-        let (dropped_tx, dropped_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            drop(store);
-            dropped_tx.send(()).unwrap();
-        });
-        assert_eq!(
-            dropped_rx.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
-        drop(connection);
-        dropped_rx.recv_timeout(DEADLINE).unwrap();
-    }
-
-    #[tokio::test]
-    async fn dropping_the_store_checkpoints_wal_while_a_lazy_batch_is_in_flight() {
-        let store = new_store();
         store.keep_data_dir_on_drop();
         let data_dir = store.get_data_dir();
         let _cleanup = TempDirGuard(data_dir.clone());
         write(&store, "key", 1).await;
 
-        let db_path = data_dir.join(DEFAULT_SQLITE_DB_FILE_NAME);
-        let wal_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-wal"));
-        let shm_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-shm"));
-        assert!(db_path.exists());
-        assert!(wal_path.exists());
-        assert!(shm_path.exists());
-
-        let batch = start_stuck_batch(&store, &["key"]).await;
-        let lazy_removals = Arc::clone(&store.inner.lazy_removals);
-        let conn_weak = Arc::downgrade(&store.inner.connection);
-        drop(store);
-
-        assert_eq!(conn_weak.strong_count(), 0);
-        assert!(db_path.exists());
-        assert!(!wal_path.exists());
-        assert!(!shm_path.exists());
-
-        drop(batch);
-        wait_until("the stuck batch exits", || {
-            lazy_removals.lock().unwrap().is_none()
+        let blocker = BlockWorker::new(&store);
+        remove_lazily(&store, "key").await;
+        let is_closed = Arc::clone(&store.is_closed);
+        let drop_thread = std::thread::spawn(move || drop(store));
+        wait_until("store drop sets is_closed", || {
+            is_closed.load(Ordering::Acquire)
         });
+        drop(blocker);
+        drop_thread.join().unwrap();
+
+        let next_store = SqliteStore::new(data_dir, None, None).unwrap();
+        next_store.keep_data_dir_on_drop();
+        write(&next_store, "key", 2).await;
+        assert_eq!(read(&next_store, "key").await, Some(2));
+        assert_eq!(
+            wait_for_logs(&logs, 1),
+            ["DEBUG Dropped 1 lazy removals with the store"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_panic_fails_reads_writes_and_lazy_removals_with_broken_pipe() {
+        let (store, logs) = new_logged_store();
+        write(&store, "key", 1).await;
+        // Stands in for a failed ROLLBACK, which cannot be forced through sqlite-thin.
+        store.run_on_connection(|conn| conn.execute_batch("BEGIN").unwrap());
+
+        remove_lazily(&store, "key").await;
+        let lines = wait_for_logs(&logs, 1);
+        assert!(
+            lines[0].starts_with("ERROR A batch of 1 lazy removals left a transaction open")
+                && lines[0].contains("Failed to start transaction"),
+            "{lines:?}"
+        );
+
+        let write_err = tokio::time::timeout(
+            DEADLINE,
+            KVStore::write(&store, "test", "", "other", vec![2]),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(write_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let read_err = tokio::time::timeout(DEADLINE, KVStore::read(&store, "test", "", "key"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(read_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let remove_err =
+            tokio::time::timeout(DEADLINE, KVStore::remove(&store, "test", "", "key", false))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(remove_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let lazy_err =
+            tokio::time::timeout(DEADLINE, KVStore::remove(&store, "test", "", "key", true))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(lazy_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let list_err = tokio::time::timeout(DEADLINE, KVStore::list(&store, "test", ""))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(list_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let page_err = tokio::time::timeout(
+            DEADLINE,
+            PaginatedKVStore::list_paginated(&store, "test", "", None),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(page_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let all_err = tokio::time::timeout(DEADLINE, MigratableKVStore::list_all_keys(&store))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(all_err.kind(), io::ErrorKind::BrokenPipe);
+
+        drop(store);
+        let all_lines = logs.0.lock().unwrap().clone();
+        assert!(
+            all_lines.iter().any(|line| line
+                .starts_with("ERROR SQLite store worker thread panicked: Transaction left open")),
+            "{all_lines:?}"
+        );
     }
 
     #[tokio::test]
@@ -2918,53 +2764,58 @@ mod lazy_removal_tests {
             .unwrap();
 
         remove_lazily(&store, "key").await;
-        wait_until("the lazy batch holds the gate and connection", || {
-            store.inner.lazy_connection_gate.try_lock().is_err()
-                && store.inner.connection.try_lock().is_err()
-        });
-        assert_eq!(Arc::strong_count(&store.inner.connection), 2);
+        // Let the worker dequeue the lazy removal and enter SQLite's busy handler before drop.
+        std::thread::sleep(Duration::from_millis(50));
 
-        let conn_weak = Arc::downgrade(&store.inner.connection);
-        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = std_mpsc::channel();
         std::thread::spawn(move || {
             drop(store);
             dropped_tx.send(()).unwrap();
         });
         assert_eq!(
             dropped_rx.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
+            Err(std_mpsc::RecvTimeoutError::Timeout)
         );
 
         drop(competing_connection);
         dropped_rx.recv_timeout(DEADLINE).unwrap();
 
-        assert_eq!(conn_weak.strong_count(), 0);
         assert!(db_path.exists());
         assert!(!wal_path.exists());
         assert!(!shm_path.exists());
     }
 
     /// Lets LDK's synchronous persister use the store.
-    struct Blocking(SqliteStore);
+    struct Blocking {
+        store: SqliteStore,
+        runtime: tokio::runtime::Runtime,
+    }
 
     impl Blocking {
+        fn new(store: SqliteStore) -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            Self { store, runtime }
+        }
+
         fn wait_for<T>(&self, call: impl Future<Output = T>) -> T {
-            self.0.internal_runtime.handle().block_on(call)
+            self.runtime.block_on(call)
         }
     }
 
     impl KVStoreSync for Blocking {
         fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
-            self.wait_for(KVStore::read(&self.0, primary, secondary, key))
+            self.wait_for(KVStore::read(&self.store, primary, secondary, key))
         }
         fn write(&self, primary: &str, secondary: &str, key: &str, buf: Vec<u8>) -> io::Result<()> {
-            self.wait_for(KVStore::write(&self.0, primary, secondary, key, buf))
+            self.wait_for(KVStore::write(&self.store, primary, secondary, key, buf))
         }
         fn remove(&self, primary: &str, secondary: &str, key: &str, lazy: bool) -> io::Result<()> {
-            self.wait_for(KVStore::remove(&self.0, primary, secondary, key, lazy))
+            self.wait_for(KVStore::remove(&self.store, primary, secondary, key, lazy))
         }
         fn list(&self, primary: &str, secondary: &str) -> io::Result<Vec<String>> {
-            self.wait_for(KVStore::list(&self.0, primary, secondary))
+            self.wait_for(KVStore::list(&self.store, primary, secondary))
         }
     }
 
@@ -2975,17 +2826,13 @@ mod lazy_removal_tests {
         const UPDATES: u64 = 15;
 
         let chanmon_cfgs = create_chanmon_cfgs(2);
-        let blocking = Arc::new(Blocking(new_store()));
-        let store = &blocking.0;
+        let blocking = Arc::new(Blocking::new(new_store()));
+        let store = &blocking.store;
         // Has the log keep every commit.
-        let sql = "PRAGMA wal_autocheckpoint=0";
-        store
-            .inner
-            .connection
-            .lock()
-            .unwrap()
-            .query_row(sql, [], |_| Ok(()))
-            .unwrap();
+        store.run_on_connection(|conn| {
+            conn.query_row("PRAGMA wal_autocheckpoint=0", [], |_| Ok(()))
+                .unwrap();
+        });
         let new_persister = |store: &Arc<Blocking>| {
             MonitorUpdatingPersister::new(
                 Arc::clone(store),
@@ -3013,7 +2860,7 @@ mod lazy_removal_tests {
         for _ in 0..3 {
             send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
         }
-        wait_until_idle(&store.inner);
+        store.flush_for_test();
 
         let data_dir = store.get_data_dir();
         let database = fs::read(data_dir.join(DEFAULT_SQLITE_DB_FILE_NAME)).unwrap();
@@ -3032,7 +2879,9 @@ mod lazy_removal_tests {
             let wal_name = format!("{DEFAULT_SQLITE_DB_FILE_NAME}-wal");
             fs::write(crashed_dir.join(wal_name), &wal[..crash]).unwrap();
 
-            let crashed = Arc::new(Blocking(SqliteStore::new(crashed_dir, None, None).unwrap()));
+            let crashed = Arc::new(Blocking::new(
+                SqliteStore::new(crashed_dir, None, None).unwrap(),
+            ));
             let monitors = new_persister(&crashed)
                 .read_all_channel_monitors_with_updates()
                 .unwrap();

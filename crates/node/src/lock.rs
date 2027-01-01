@@ -58,7 +58,7 @@ pub enum LockError {
 #[derive(Debug)]
 pub(crate) struct Locked {
     pub(crate) dir: NetworkDir,
-    /// The lock lasts until this is dropped (or forgotten to hold it for the process lifetime).
+    /// The lock lasts until this is dropped.
     pub(crate) file: LockFile,
 }
 

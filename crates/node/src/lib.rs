@@ -39,8 +39,6 @@ mod vss_tests;
 mod wait;
 
 use std::collections::HashMap;
-#[cfg(feature = "storage-sqlite")]
-use std::mem;
 use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -981,6 +979,83 @@ enum MnemonicSource {
     Given(Mnemonic),
 }
 
+/// Keeps the data dir's `wallet.lock` held until the store finishes closing and drops.
+#[cfg(feature = "storage-sqlite")]
+struct LockedStore<S> {
+    // Field drop order is significant: `store` drains writes and closes SQLite before `_lock` unlocks.
+    store: S,
+    _lock: lock::LockFile,
+}
+
+#[cfg(feature = "storage-sqlite")]
+impl<S: tender_ldk_engine::lightning::util::persist::KVStore>
+    tender_ldk_engine::lightning::util::persist::KVStore for LockedStore<S>
+{
+    fn read(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+    ) -> impl Future<Output = Result<Vec<u8>, tender_ldk_engine::lightning::io::Error>> + 'static + Send
+    {
+        self.store.read(primary_namespace, secondary_namespace, key)
+    }
+
+    fn write(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+        buf: Vec<u8>,
+    ) -> impl Future<Output = Result<(), tender_ldk_engine::lightning::io::Error>> + 'static + Send
+    {
+        self.store
+            .write(primary_namespace, secondary_namespace, key, buf)
+    }
+
+    fn remove(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        key: &str,
+        lazy: bool,
+    ) -> impl Future<Output = Result<(), tender_ldk_engine::lightning::io::Error>> + 'static + Send
+    {
+        self.store
+            .remove(primary_namespace, secondary_namespace, key, lazy)
+    }
+
+    fn list(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+    ) -> impl Future<Output = Result<Vec<String>, tender_ldk_engine::lightning::io::Error>>
+    + 'static
+    + Send {
+        self.store.list(primary_namespace, secondary_namespace)
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+impl<S: PaginatedKVStore> PaginatedKVStore for LockedStore<S> {
+    fn list_paginated(
+        &self,
+        primary_namespace: &str,
+        secondary_namespace: &str,
+        page_token: Option<tender_ldk_engine::lightning::util::persist::PageToken>,
+    ) -> impl Future<
+        Output = Result<
+            tender_ldk_engine::lightning::util::persist::PaginatedListResponse,
+            tender_ldk_engine::lightning::io::Error,
+        >,
+    >
+    + 'static
+    + Send {
+        self.store
+            .list_paginated(primary_namespace, secondary_namespace, page_token)
+    }
+}
+
 /// Run by a start between its pre-lock mnemonic check and its lock, so a test can move a path.
 #[cfg(test)]
 static BEFORE_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
@@ -1005,19 +1080,23 @@ impl Wallet {
     /// was first written with; LDK Node refuses another at the build (spec 02, The mnemonic).
     ///
     /// It first locks `<data_dir>/<network>/` and refuses a legacy `fs_store/` without
-    /// `ldk_node_data.sqlite`; once LDK Node's SQLite store is open, it holds the lock until the
-    /// process ends. It resolves a relative `data_dir` against the working directory once, then
-    /// canonicalizes it once, and locks and opens every file through that one path. While the
-    /// wallet runs, the host keeps `wallet.lock` in place (never unlinked or replaced), renames
-    /// or replaces no component of that path, and opens the database only under this lock.
+    /// `ldk_node_data.sqlite`; it holds the lock inside the opened store until that store and
+    /// every in-flight store operation drop (immediately on a failed start or clean [`Self::stop`]
+    /// once the node's handles and disconnecting peer tasks drop, or after a fail-stop once all
+    /// in-flight store operations end). It resolves a relative `data_dir` against the working
+    /// directory once, then canonicalizes it once, and locks and opens every file through that one
+    /// path. While the wallet runs, the host keeps `wallet.lock` in place (never unlinked or
+    /// replaced), renames or replaces no component of that path, and opens the database only under
+    /// this lock.
     ///
     /// `fail_stop` is called once if a write to the node's payment store or to the wallet's lock
     /// records has an unknown outcome: the node then refuses every send with
-    /// [`PayError::FailStopped`] and stops itself, and only a new process recovers, as the data dir
-    /// stays locked. It runs in the thread whose write failed, before that thread logs, possibly
-    /// holding a payment lock or the lock on the wallet's lock records, or in a `Drop` impl, so it
-    /// must return or exit the process without blocking and must not call into the wallet. A panic
-    /// in it is caught, unless that thread is already unwinding, when the process aborts.
+    /// [`PayError::FailStopped`] and stops itself, and only a fresh start after all in-flight
+    /// store operations drop and release the data dir's lock recovers. It runs in the thread whose
+    /// write failed, before that thread logs, possibly holding a payment lock or the lock on the
+    /// wallet's lock records, or in a `Drop` impl, so it must return or exit the process without
+    /// blocking and must not call into the wallet. A panic in it is caught, unless that thread is
+    /// already unwinding, when the process aborts.
     ///
     /// # Errors
     ///
@@ -1087,11 +1166,12 @@ impl Wallet {
             };
             let mode_state = prepare_sqlite_dir(&dir)?;
             restrict_node_sqlite(&dir)?;
-            let sqlite = open_sqlite_store(&dir)?;
+            let sqlite = LockedStore {
+                store: open_sqlite_store(&dir)?,
+                _lock: lock,
+            };
             #[cfg(feature = "fault-injection")]
             let sqlite = faults::FaultyStore::from_env(sqlite).map_err(StartError::Faults)?;
-            // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
-            mem::forget(lock);
             build_and_start(
                 settings,
                 Some(&dir),
@@ -1459,7 +1539,10 @@ impl Wallet {
     /// background processor, and 30 s for persister tasks), and on a healthy stop waits up to
     /// 10 s for the writes that calls already made left running: a receive's buy and record, a
     /// send or bump on chain, a recovery sweep, and the removal of an earlier send's failure. When
-    /// started on a local data dir, that directory stays locked until the process ends.
+    /// started on a local data dir, `wallet.lock` is released once the local SQLite store finishes
+    /// draining its writes, closes the database, and drops (on a clean stop once the node's
+    /// handles and any disconnecting peer tasks drop, or after an unquiescent stop or fail-stop
+    /// once every in-flight store operation drops).
     ///
     /// Once the node has fail-stopped (before `stop`, during the node's stop sequence, or during
     /// the detached-write drain), this skips any remaining detached-write wait and lease release,
@@ -1866,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn a_data_dir_stays_locked_once_the_store_is_open() {
+    fn a_failed_start_after_opening_sqlite_releases_wallet_lock() {
         let dir = TempDataDir::new("store-open");
         let settings = Settings {
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
@@ -1884,7 +1967,7 @@ mod tests {
             unexpected_fail_stop,
         ));
         assert!(refused_with_no_chain_source(&started));
-        assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
+        assert!(lock::locked(&dir.0).is_ok());
     }
 
     #[test]
@@ -3342,9 +3425,9 @@ mod tests {
     }
 
     #[test]
-    fn a_data_dir_stays_locked_after_stop() {
+    fn a_clean_stop_releases_wallet_lock_and_allows_restart() {
         let esplora = StubEsplora::start();
-        let dir = TempDataDir::new("locked-after-stop");
+        let dir = TempDataDir::new("clean-stop-restart");
         let settings = Settings {
             esplora_url: esplora.url().parse().unwrap(),
             rgs_url: "http://127.0.0.1:1".parse().unwrap(),
@@ -3357,15 +3440,168 @@ mod tests {
             .unwrap();
         let handle = runtime.handle().clone();
         let data_dir = dir.data_dir();
-        runtime.block_on(async move {
-            let wallet =
+        runtime.block_on(async {
+            let wallet = Wallet::start(
+                &settings,
+                &data_dir,
+                vector(),
+                handle.clone(),
+                unexpected_fail_stop,
+            )
+            .await
+            .unwrap();
+            assert!(wallet.status().await.unwrap().running);
+            assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
+            wallet.stop().await.unwrap();
+
+            assert!(lock::locked(&dir.0).is_ok());
+
+            let restarted =
                 Wallet::start(&settings, &data_dir, vector(), handle, unexpected_fail_stop)
                     .await
                     .unwrap();
-            assert!(wallet.status().await.unwrap().running);
-            wallet.stop().await.unwrap();
+            assert!(restarted.status().await.unwrap().running);
+            restarted.stop().await.unwrap();
         });
-        assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
+        assert!(lock::locked(&dir.0).is_ok());
+    }
+
+    #[test]
+    fn an_unquiescent_stop_keeps_wallet_lock_held_until_store_drops() {
+        let esplora = StubEsplora::start();
+        let dir = TempDataDir::new("unquiescent-lock-held");
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let data_dir = dir.data_dir();
+        runtime.block_on(async {
+            let wallet = Wallet::start(
+                &settings,
+                &data_dir,
+                vector(),
+                handle.clone(),
+                unexpected_fail_stop,
+            )
+            .await
+            .unwrap();
+            let held_store = wallet.kv.clone();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = wallet.detached.spawn_tracked(&handle, async move {
+                let _store = held_store;
+                let _ = release_rx.await;
+            });
+
+            let err = wallet.stop().await.unwrap_err();
+            assert!(!err.is_quiescent(), "expected unquiescent stop: {err:?}");
+            assert!(
+                matches!(err, StopError::DetachedTasksTimedOut { remaining: 1, .. }),
+                "{err:?}"
+            );
+            assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
+
+            let _ = release_tx.send(());
+            task.await.unwrap();
+        });
+        assert!(lock::locked(&dir.0).is_ok());
+    }
+
+    #[test]
+    fn a_gated_faulty_store_op_holds_wallet_lock_through_fail_stop_until_dropped() {
+        use std::num::NonZeroUsize;
+        use std::path::PathBuf;
+        use tender_ldk_engine::lightning::util::persist::KVStore;
+
+        let esplora = StubEsplora::start();
+        let dir = TempDataDir::new("gated-faulty-lock");
+        let gate_dir = TempDataDir::new("gated-faulty-gates");
+        std::fs::create_dir_all(&gate_dir.0).unwrap();
+        let lock::Locked {
+            dir: locked_dir,
+            file: lock,
+        } = lock::locked(&dir.0).unwrap();
+        let sqlite = LockedStore {
+            store: open_sqlite_store(&locked_dir).unwrap(),
+            _lock: lock,
+        };
+        let rules = vec![
+            faults::Rule {
+                op: faults::Op::Write,
+                primary: "tender".to_string(),
+                secondary: "test".to_string(),
+                key: Some("gated".to_string()),
+                nth: NonZeroUsize::new(1).unwrap(),
+                action: faults::Action::Gate("hold".to_string()),
+            },
+            faults::Rule {
+                op: faults::Op::Write,
+                primary: "payments".to_string(),
+                secondary: String::new(),
+                key: None,
+                nth: NonZeroUsize::new(2).unwrap(),
+                action: faults::Action::Fail,
+            },
+        ];
+        let faulty =
+            faults::FaultyStore::new(sqlite, rules, Some(PathBuf::from(gate_dir.0.as_ref())))
+                .unwrap();
+        // Start the gated op before moving `faulty` into the wallet, so only this future holds
+        // `Arc<LockedStore<SqliteStore>>` after the wallet stops and drops.
+        let gated_write = KVStore::write(&faulty, "tender", "test", "gated", vec![1]);
+        assert!(gate_dir.0.file("hold.parked").exists());
+
+        let settings = offline(&esplora);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let invoice = amountless(PaymentHash([0x55; 32]));
+        runtime.block_on(async {
+            let wallet =
+                Wallet::start_with_store(&settings, vector(), faulty, handle, |_: &FailStop| {})
+                    .await
+                    .unwrap();
+
+            let sent = wallet
+                .blocking(move |node| {
+                    node.bolt11_payment()
+                        .send_using_amount(&invoice, 1_000, None)
+                })
+                .await
+                .unwrap();
+            assert!(sent.is_err());
+
+            let stop_err = wallet.stop().await.unwrap_err();
+            assert!(
+                matches!(
+                    stop_err,
+                    StopError::Node {
+                        source: NodeError::NotRunning,
+                        ..
+                    }
+                ),
+                "{stop_err:?}"
+            );
+            // The parked FaultyStore op still holds Arc<LockedStore<SqliteStore>>.
+            assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
+
+            std::fs::write(gate_dir.0.file("hold.release"), b"error").unwrap();
+            let gated_err = gated_write.await.unwrap_err();
+            assert!(
+                gated_err.to_string().contains("injected fault"),
+                "{gated_err}"
+            );
+        });
+        assert!(lock::locked(&dir.0).is_ok());
     }
 
     /// A regtest invoice for `payment_hash` that names no amount.

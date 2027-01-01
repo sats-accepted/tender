@@ -84,23 +84,31 @@ detection.
 
 - One daemon runs the node for a network's directory of a data dir, from
   its start until it is stopped. No CLI command runs a node.
-- On SIGINT or SIGTERM the daemon ends its event loop, stops the node and
-  exits. A signal while it starts stops the node once it has started. A second
-  signal while it starts or stops exits at once, which counts as a kill (spec
-  04, Failure modes).
-- `Wallet::stop` reports how the event loop ended along with its own result,
-  because a stop ends the only handle that could read it. It succeeds only if
-  the loop stopped as told, the node stopped quiescently, and any detached
-  writes finished within the stop timeout. If the loop ended on an error,
-  either before the stop or on the event it was handling when told to stop,
-  `Wallet::stop` fails with that error. If the node stopped without joining
-  every background task (an unquiescent healthy stop), `Wallet::stop` fails
-  with `StopError::NotQuiescent`, carrying the loop's error too if it had one.
-  A failure of the node's own stop carries the loop's error too, so neither
-  error hides the other. An event of the node's that the loop left unhandled
-  replays at the next start, and that start's repair takes up an expiry the
-  loop left. The daemon writes the failure to stderr and exits 1 (including
-  for `StopError::NotQuiescent`).
+- On SIGINT or SIGTERM the daemon runs a two-phase shutdown and exits. First,
+  it sends a drain signal to the Phase 2 post-commit worker and waits for its
+  acknowledgement so active background work (splice-in driving, invoice expiry,
+  open-send settling and activity reconciliation) pauses while Phase 2 stays
+  alive to finish receive finalisations and subscriber broadcasts. Next, it
+  cancels and waits for the activity index scan, stops the engine (while Phase
+  1 still commits final events into the open Phase 2 channel), drains detached
+  writes while racing against fail-stop completion, and finally closes the
+  Phase 2 channel through EOF. A signal while it starts stops the node once it
+  has started. A second signal while it starts or stops exits at once, which
+  counts as a kill (spec 04, Failure modes).
+- `Wallet::stop` reports how the event pipeline ended along with its own
+  result, because a stop ends the only handle that could read it. It succeeds
+  only if Phase 2 acknowledged the drain, the node stopped quiescently, any
+  detached writes finished within the stop timeout, and Phase 2 exited cleanly
+  through EOF without an unhandled permanent error. If a permanent error ended
+  subscribers before or during stop, `Wallet::stop` fails with that error. If
+  the node stopped without joining every background task, or Phase 2 failed to
+  acknowledge its drain or exit cleanly through EOF, `Wallet::stop` fails with
+  `StopError::NotQuiescent`, carrying any permanent event error too. A failure
+  of the node's own stop carries any event error too, so neither hides the
+  other. Engine producers retry transient Phase 1 failures with backoff until
+  the store recovers or the node restarts, and startup repair takes up any
+  expiry left unfinished. The daemon writes the failure to stderr and exits 1
+  (including for `StopError::NotQuiescent`).
 - A call a host has given up on can leave a write running: a receive's buy and
   record, a Lightning send's hand-over to LDK Node and its activity entry, a
   send or fee bump on chain, the removal of an earlier send's failure before a
@@ -454,22 +462,25 @@ detection.
   after the reconnect holds the coins. That decision waits for the next
   trigger, such as a new block or a deposit, because a reconnect is not a
   trigger. A client that subscribes after the send reads the hold from
-  `/balance` (spec 03, Events). On a clean restart LDK Node does not re-queue
+  `/balance` (spec 03, Events). On a clean restart LDK Node does not re-emit
   `PaymentReceived` once `claim_id` is persisted in `emitted_claim_ids` on the
-  payment record (External evidence), and the wallet drains LDK Node's
-  unacknowledged event queue before `Node::start()` with no client subscribed
-  (spec 04, Atomicity, startup repair and crash recovery). Delivery remains
-  at-least-once. A crash between persisting a claim's event and updating
-  `payment_store` with `emitted_claim_ids`, or between handling an event and
-  acknowledging it with `event_handled()`, replays the event on the next start.
-  An event that LDK re-emits after a crash before `ChannelManager` persists can
-  reach a subscribed client again. During a sustained `payment_store` write
-  failure, LDK Node emits at most one copy per process, even if the host keeps
-  calling `event_handled()`. Upgrading from a pre-`emitted_claim_ids` binary
-  (or returning from a downgrade that dropped the odd TLV) emits one migration
-  copy on first load while a monitor still holds the preimage. The wallet does
-  not drop a repeat: without an acknowledgement from the client it cannot know
-  which event arrived. `onchain_payment_bump_failed` is emitted only live
+  payment record (External evidence). Engine producers deliver each event
+  directly to Tender's `EventSink` before advancing their own durable state and
+  release the returned `EventCommit` only after that engine state commits (spec
+  04, Atomicity, startup repair and crash recovery). On upgrade from an older
+  build, startup performs a one-shot drain of any legacy `("", "", "events")`
+  key before `Node::start()` with no client subscribed. Delivery remains
+  at-least-once. A crash between Phase 1's durable write and LDK Node
+  committing `emitted_claim_ids` (or BDK's changeset), or before
+  `ChannelManager` persists, replays the event on the next start. During a
+  sustained `payment_store` write failure, LDK Node reuses the retained
+  `EventCommit` per process rather than calling `EventSink::on_event` again,
+  emitting at most one copy per process. Upgrading from a pre-`emitted_claim_ids`
+  binary (or returning from a downgrade that dropped the odd TLV) emits one
+  migration copy on first load while a monitor still holds the preimage. The
+  wallet does not drop a repeat: without an acknowledgement from the client it
+  cannot know which event arrived. `onchain_payment_bump_failed` is emitted only
+  live
   (never on startup replay), only for a bump id recorded in `bump_splices`
   whose round is unsigned or dead, and only while the send still reads as
   `confirming`. It carries the `bump_id` it is about. On ordinary reads an
@@ -1217,7 +1228,7 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | A process of another user connects to the socket | The daemon refuses the connection | Unaffected; nothing moved |
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
-| The daemon restarts | Events in between are not replayed. A clean restart does not re-emit `invoice_paid` once `emitted_claim_ids` is persisted. An event unacknowledged or uncommitted before a crash or during a failing `payment_store` write (or a one-time upgrade/downgrade migration while a monitor still holds the preimage) can still replay on the next start. The CLI reads state again | Unaffected |
+| The daemon restarts | Events in between are not replayed. A clean restart does not re-emit `invoice_paid` once `emitted_claim_ids` is persisted. An event whose engine state did not commit before a crash or during a failing `payment_store` write (or a one-time upgrade/downgrade migration while a monitor still holds the preimage) can still replay on the next start. The CLI reads state again | Unaffected |
 | The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` asks it for fee rates and syncs the Lightning wallet from it first (External evidence) | Unaffected; nothing moved |
 | The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` says when that view is from, and each wallet's own time says which sync stopped. The CLI warns once `synced_at` is older than the age the user sets. The node sees a close that the LSP tells it about over their connection. It does not see any other close, or any confirmation, until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (External evidence) |
 | A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted, and `synced_at` and `onchain_synced_at` are from the run before, or null on a node's first start. The CLI warns if `synced_at` is older than the age the user sets, or null | Unaffected |
@@ -1228,7 +1239,7 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | A send whose record an older version lost, once LDK has pruned its payment | If it succeeded, the balance dropped and no send shows. A retry begins a new send. While LDK still tracks the payment, the retry is refused, or the send recorded succeeded if LDK lists it fulfilled. A send refused as a duplicate at its hand-off whose reservation then fails to clear can reach this case at a later start | If it succeeded, the payee's. A retry that settles pays the payee twice, and only the payee can return the second (External evidence) |
 | A failed record an older version wrote over a succeeded send, once LDK has pruned its payment | A retry begins a new attempt | If it settles, the payee holds both payments (External evidence) |
 | A pending record an older version left, whose success it consumed | The send shows pending forever. A retry is a `409` to it and `tender pay` following it never ends. A new invoice, with a new hash, recovers | Unaffected by the record: the payee has what settled |
-| The event loop ends on an error (spec 04, Failure modes) | `/events` answers `503` while the node runs on, and the daemon keeps serving until a signal stops it. It then names the loop's error on stderr and exits 1, even if the node stops cleanly. The next start takes up what the loop left (Processes) | Unaffected |
+| A permanent event error occurs in Phase 1 or Phase 2 (spec 04, Failure modes) | Subscriber channels close independently so `/events` answers `503`, while Phase 2 stays alive and inbound receives keep claiming, updating invoices and finalising activity rows (trade-off: live SSE updates stop until restart so receives are never halted by an unrelated corrupt record). The daemon keeps serving reads and receives until a signal stops it, then names the error on stderr and exits 1 | Unaffected |
 | The node fail-stops (a payment-store call on a send's path, or a write of the wallet's lock records, had an unknown outcome; spec 03) | Every send answers `503 fail-stopped`, then the daemon exits 74 (Processes) and every connection drops without a response. A dropped `POST` does not say whether its send reached LDK, so the client reads it after the restart, and a retry finds its record. The restart recovers. A persistent fault crash-loops until the store is fixed (spec 04, Failure modes) | A send LDK never received: the wallet's, with nothing sent. One that settled: the payee's, even if its success failed to record. One unresolved: in its HTLC until it resolves after the restart. A refund awaiting its invoice: the wallet's, until the restarted node fails it again |
 | A send's rollback write fails as LDK refuses it | The node fail-stops (row above). The restart releases the reservation, or finds the send failed, and a client reads it failed. A failed event publish after the write instead answers `500 record-failed` with the send recorded failed. After a panic in the send that the request catches instead, the node runs on, and a retry is a `409` to the stranded reservation until the next start | The wallet's; nothing was sent |
 | A store that breaks spec 04's host clause loses, after the restart, a write a fail-stop left visible | A lost failure write leaves a send pending forever with nothing in LDK, as for an older version's pending record. A lost success repair returns the send to failed, so a retry once LDK has pruned it pays again. On SQLite this is an assumption, not demonstrated (spec 04, External evidence) | A lost reservation: the wallet's, nothing sent. A second payment: the payee's |
@@ -1382,16 +1393,15 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   `inbound_payment_hash_index.lock_claim` (shared with `Node::remove_payment`,
   `crates/ldk-engine/src/lib.rs:3673`, which Tender does not call; removing a
   payment while a monitor still holds its preimage would let LDK Node replay it
-  on the next start), `PaymentClaimed`
-  (`crates/ldk-engine/src/event.rs:2555-2758`) skips queuing when an `Inbound`
-  record already contains `claim_id`, and otherwise uses
-  `EventQueue::add_event_then` to suppress duplicates in
-  `published_in_process_claims` (at most one copy per process during sustained
-  `payment_store` write failures) or already unhandled in the queue, persisting
-  `Event::PaymentReceived` before updating `payment_store` with
-  `emitted_claim_id`, and publishing to memory and waking waiters once queue
-  persistence succeeds even if `payment_store` returns an error
-  (`crates/ldk-engine/src/event.rs:847, 885-960`).
+  on the next start), `PaymentClaimed` (`crates/ldk-engine/src/event.rs`) skips
+  delivery when an `Inbound` record already contains `claim_id`, calls
+  `EventSink::on_event` unlocked once per claim (retaining the returned
+  `EventCommit` in `pending_claim_commits` so a retry after a failed
+  `payment_store` write reuses it without duplicate delivery), revalidates the
+  `inbound_payments_by_hash` barrier under `lock_claim` before committing
+  `payment_store` with `Succeeded` and `emitted_claim_ids`, and still completes
+  those engine writes when `EventSink::on_event` returns a permanent error so
+  the paid invoice continues to read as paid.
 - **LSPS2 client and LSP quotes**: both timed-out and LSP-refused LSPS2
   requests return `Error::LiquidityRequestFailed`
   (`crates/ldk-engine/src/liquidity/client/lsps2/mod.rs:87-106, 467, 583,

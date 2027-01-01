@@ -458,23 +458,41 @@ across two keyspaces and double the internal runtimes and connections of
   1. **Before `Node::start`** (setup, schema, or freshness refusal), no LDK
      background tasks have started, so skip the node stop.
   2. **During `Node::start`** (chain source unavailable at
-     `initialize_wallets`, or bind failure), check the quiescence result of
-     LDK Node's internal partial-start `shutdown()`. Never call `Node::stop()`
-     on an unstarted node (External evidence).
+     `initialize_wallets`, bind failure, or `Reservations::reconcile` failure),
+     check whether `Node` fail-stopped first: if `fail_stop` is set, await
+     `wait_fail_stop_done()` and **never** call `ReleaseLease`, even if the
+     fail-stop stop sequence completed quiescently
+     (`Node::quiescent_for_lease_release` returns `false` whenever `fail_stop`
+     is set). Otherwise, check the quiescence result of LDK Node's internal
+     partial-start `shutdown()`. Never call `Node::stop()` on an unstarted node
+     (External evidence).
   3. **After `Node::start` succeeded** (clean shutdown, or a startup repair
-     error after start), end Tender's event loop (if started), cancel and wait
-     for the activity index scan, and run the node's async stop sequence.
-     Confirm that peer disconnects, all background tasks (broadcast and sync
-     loops), the background processor, and persister tasks joined cleanly with
-     no timeout or panic. Then wait up to 10 s for the writes that `Wallet`
-     calls left running (spec 01). A node that fail-stopped before or during
-     shutdown awaits its fail-stop task to finish instead of waiting on
-     `Wallet`'s detached writes, and never calls `ReleaseLease` (including when
-     the fail-stop occurs during the detached-write drain).
-  4. **Fail closed if quiescence is uncertain.** If any task timed out,
-     panicked, or failed to stop, or the wait for `Wallet`'s writes was skipped
-     or ran out, **do not call `ReleaseLease`**. Leave the
-     lease `held` and halt or abort.
+     error after start), run the acknowledged two-phase shutdown:
+     - send `Drain` to Phase 2 and await its acknowledgement (so active work
+       such as `splice_in::drive`, invoice expiry, open-send settling and
+       reconciliation pauses cleanly while Phase 2 stays alive to finish
+       receive finalisations and subscriber broadcasts);
+     - cancel and wait for the activity index scan;
+     - run the node's async stop sequence (`stop_async`), confirming that peer
+       disconnects, all background tasks (broadcast and sync loops), the
+       background processor, and persister tasks joined cleanly with no timeout
+       or panic;
+     - on a healthy stop, race waiting up to 10 s for `Wallet`'s detached
+       writes (spec 01) against `wait_fail_stop_done()` while the Phase 2
+       channel is still open, so a late detached reservation rollback still
+       delivers `PaymentFailed` cleanly;
+     - strictly after detached writes drain with no fail-stop, close the Phase
+       2 sender channel and wait for Phase 2 to drain remaining commits and
+       exit cleanly through EOF.
+     A node that fail-stopped before or during shutdown (including during the
+     detached-write drain) skips remaining detached waits, awaits its fail-stop
+     task to finish, closes Phase 2, and never calls `ReleaseLease`.
+  4. **Fail closed if quiescence is uncertain.** If `Drain` acknowledgement
+     timed out or dropped, any engine task timed out, panicked, or failed to
+     stop, Phase 2 panicked, returned an error, or timed out before EOF,
+     `fail_stop` fired at any point, or the wait for `Wallet`'s writes was
+     skipped or ran out, **do not call `ReleaseLease`**. Leave the lease `held`
+     and halt or abort.
   5. Once quiescence is confirmed, stop `RenewLease`, drop every `lazy: true`
      removal still waiting its turn so that none takes it, and drain all
      in-flight writes and the one lazy removal in flight. If draining fails or

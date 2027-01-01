@@ -326,54 +326,88 @@ Rejected:
      - `Skip` (undecodable `invoices/<h>`): keep `open_invoices/<h>` untouched.
 
      On any read or lookup error, remove zero keys, emit zero `InvoiceExpired`,
-     and stop the event loop with `Unhandled::Expiry` naming the unresolved
-     `payment_hashes`. On a task join failure, stop it with
+     and report `Unhandled::Expiry` naming the failing invoice and unresolved
+     `payment_hashes`. On a task join failure, report
      `Unhandled::ExpiryUnfinished` naming the full `due` slice.
   2. **Index removal.** Remove `open_invoices/<h>` only for `Claimed`, `Missing`
-     and `Expired`. On a removal error in the middle of the batch, stop
-     immediately with `Unhandled::Expiry` naming the unresolved `payment_hashes`
-     (`/events` `503`) and emit zero `InvoiceExpired`.
+     and `Expired`. On a removal error in the middle of the batch, stop the
+     batch immediately, emit zero `InvoiceExpired`, and report
+     `Unhandled::Expiry` naming the failing invoice and unresolved
+     `payment_hashes`.
   3. **Event emission.** Once all Phase 2 removals succeed, emit
      `InvoiceExpired` for each `Expired` item and re-add `Open(deadline)` items
      to memory.
 
-  After an error or crash in the middle of Phase 2:
+  After an expiry error (or a crash in the middle of Phase 2):
+  - on a transient error, Phase 2 restores every due deadline to memory and
+    retries with backoff while keeping `/events` open;
+  - on a permanent error, Phase 2 closes `/events` subscribers (`503`), drops
+    only the failing invoice's deadline while restoring the remaining due
+    deadlines, and stays alive for receives and broadcasts;
   - `Claimed` and `Expired` items that were already removed still read `paid` or
     `expired` from the permanent `invoices/<h>` and `inbound_payment_by_hash`;
-  - the next startup repair (below) re-evaluates the remaining entries;
+  - remaining entries re-evaluate on live retry or on the next startup repair
+    (below);
   - live `/events` clients re-read state when the stream ends (spec 01, Invoices
     and sends).
 - **Exclusive startup repair.** These steps complete before `Wallet::start` or
   `Wallet::start_with_store` returns a live `Wallet`: schema check and
-  migration, replay of queued LDK events, `open_invoices` repair and deadline
-  load, and `splice_ins` and `onchain_payments` reconciliation. On every
-  startup, `open_invoices` repair lists only `tender / open_invoices`, reads
-  only the referenced `tender / invoices/<h>` keys (it never scans all
-  historical `invoices` or rebuilds a cache via `list_payments`), and queries
-  `Node::inbound_payment_by_hash`:
-  - remove `open_invoices/<h>` (with no event raised, spec 01) only on an
-    authoritative `ErrorKind::NotFound` from `invoices/<h>`, on `Claimed`, or on
-    an authoritative `None` with `now > deadline`;
-  - retain `open_invoices/<h>` untouched in these cases:
-    - `invoices/<h>` fails to decode (repair passes over it so reads report
-      `500`);
-    - `inbound_payment_by_hash` reports `ClaimInProgress` (repair requeues its
-      `deadline` into the in-memory deadline set, so expiry stays tracked if the
-      claim fails back);
-    - the invoice is unclaimed with `now <= deadline` (repair requeues its
-      `deadline` into the in-memory deadline set);
-  - on any backend or transport error, fail startup rather than drop index
-    entries.
-- **Durable event acknowledgement.** `EventQueue` (`crates/ldk-engine`) serialises
-  `add_event` and `event_handled` under one async lock across `read/encode ->
-  persist_queue -> publish to memory`. A failure before commit replays on
-  restart. If a reply is lost after a remote commit, the event may already be
-  acknowledged. Tender persists its own record before it calls `event_handled`,
-  and keeps every event handler idempotent on replay.
-- **Two-phase activity checkpointing.** Pruning of `tender / activity` runs only
-  after `event_handled` returns. It is serialised with upserts and
-  reconciliation under one writer lock, and it never folds `Pending` entries or
-  refuses writes.
+  migration, `activity.resume_pending_delete`, one-shot drain of any legacy
+  `("", "", "events")` key, `splice_ins` and `onchain_payments` reconciliation,
+  `open_invoices` repair and deadline load, and `Reservations::reconcile` once
+  inside `Node::start()` after `EventSink` is registered.
+  - **One-shot legacy `("", "", "events")` drain.** Stores written by older
+    builds may hold an unacknowledged `EventQueue` blob at `("", "", "events")`
+    (the empty primary namespace stays in `LDK_NAMESPACES`). Startup decodes it
+    in FIFO order, replays each event idempotently (deriving `lr_` `finalised`
+    from `Node::is_claim_committed` so uncommitted legacy receives stay
+    unfinalised until LDK replays `PaymentClaimed`), and removes
+    `("", "", "events")` non-lazily only after every event replays cleanly.
+  - **`open_invoices` repair** lists only `tender / open_invoices`, reads only
+    the referenced `tender / invoices/<h>` keys (it never scans all historical
+    `invoices` or rebuilds a cache via `list_payments`), and queries
+    `Node::inbound_payment_by_hash`:
+    - remove `open_invoices/<h>` (with no event raised, spec 01) only on an
+      authoritative `ErrorKind::NotFound` from `invoices/<h>`, on `Claimed`, or
+      on an authoritative `None` with `now > deadline`;
+    - retain `open_invoices/<h>` untouched in these cases:
+      - `invoices/<h>` fails to decode (repair passes over it so reads report
+        `500`);
+      - `inbound_payment_by_hash` reports `ClaimInProgress` (repair requeues
+        its `deadline` into the in-memory deadline set, so expiry stays tracked
+        if the claim fails back);
+      - the invoice is unclaimed with `now <= deadline` (repair requeues its
+        `deadline` into the in-memory deadline set);
+    - on any backend or transport error, fail startup rather than drop index
+      entries.
+- **Direct `EventSink` delivery and Phase 1 / Phase 2 split.** LDK Node
+  (`crates/ldk-engine`) delivers events directly to Tender's `EventSink` rather
+  than persisting an intermediate `EventQueue` key:
+  1. **Phase 1 (`EventSink::on_event`).** Runs synchronously before the engine
+     producer advances its durable state (`payment_store` `emitted_claim_ids`,
+     BDK changeset persistence, `ChannelManager` persistence, or tracker
+     cleanup). Tender persists its own durable updates idempotently (writing
+     newly settled `lr_<claim_id>`, `od_<payment_id>`, `ab_<txid>`, and
+     `cc_<channel_id>` rows with `finalised: false`, fencing on-chain send
+     failure reports and capturing deferred direct-broadcast intents before
+     fallible activity writes) and returns a consuming `EventCommit`.
+  2. **Engine commit and `EventCommit::release()`.** The engine producer
+     commits its durable state (for `EventHandler`, after draining the current
+     `ChannelManager` event batch; for `Wallet`, after `KVStoreWalletPersister`
+     commits) and only then calls `EventCommit::release()`, which publishes
+     fenced send reports and enqueues post-commit work into Phase 2.
+  3. **Phase 2 (post-commit worker).** Serialises non-blocking follow-up work:
+     flipping committed `lr_<claim_id>`, `od_<payment_id>`, `ab_<txid>`, and
+     `cc_<channel_id>` rows to `finalised: true` (including post-scan startup
+     finalisation of crash-left committed rows), removing paid invoice
+     deadlines, broadcasting SSE events, executing deferred direct broadcasts,
+     settling open on-chain sends, driving splice-ins, expiring due invoices,
+     and running two-phase activity checkpointing and reconciliation.
+- **Two-phase activity checkpointing.** Pruning of `tender / activity` runs in
+  Phase 2 strictly after `EventCommit::release()`. It is serialised with
+  upserts and reconciliation under one writer lock, and it never folds
+  unfinalised entries (`Pending` or pre-commit `lr_`, `od_`, `ab_`, and `cc_`
+  rows) or refuses writes.
   1. **Phase 1.** Write `tender / activity_meta / checkpoint` with the updated
      `checkpoint_balance`, `checkpoint_count`, and a non-empty `pending_delete`
      that maps each folded key to its signed delta. Immediately after Phase 1
@@ -612,8 +646,9 @@ must uphold:
 | `tender` namespace wiped while LDK state or a `ready` marker remains | Refused at start (`TenderNamespaceMissing`, releasing VSS lease cleanly per spec 05), blocking on-chain send retries until explicit recovery acknowledges ledger loss. Residual undetectable loss: selective deletion of individual `onchain_payments/<id>` keys while `schema_version` remains, or full store wipe + seed-only restore | Stopped while refused (subject to spec 01's `to_self_delay`). Once resumed, custody unaffected; **payment-safety failure**: reusing a prior `id` after `onchain_payments` loss risks duplicate on-chain sends (spec 03) |
 | Shared store backend fails while running (disk full, I/O error, VSS down) | Both Tender and LDK persistence fail; LDK panics on unrecoverable persistence failure (External evidence); on VSS, transient outages without unrecoverable persistence failure are ridden out (spec 05) | Unaffected while stopped, within `to_self_delay` |
 | A payment-store call on a send's path, or a write of the wallet's lock records (spec 03), has an unknown outcome (a write that returned an error or was abandoned) | The node fail-stops: every send answers `503 fail-stopped`, the node stops itself, receiving included, and `tenderd` exits 74 without draining, so every connection drops without a response (spec 01). A known limitation: one storage error stops the whole node until a restart. There is no sends-only mode, and the only recovery is the restart, which the deployment runs. A persistent fault, such as a full disk or a read-only filesystem, crash-loops the node until the operator fixes the store; the first exit is 74, a later one can fail earlier with 1 on Tender's own writes or 101 on the file logger. A backend that hangs hangs the call; LDK Node adds no deadline | As spec 01's fail-stop row. While it is down the node is offline like any stopped node: an inbound HTLC left unresolved near its expiry can make the LSP close the channel on chain, and a revoked commitment broadcast then goes unpunished if the outage outlasts `to_self_delay` |
-| Event-loop write or `event_handled` persistence fails | Event loop stops and `/events` answers `503` naming record (spec 01). Serialised `EventQueue` replays pre-commit failures. After a lost remote reply following commit, the event may already be acked. Tender is safe under both via persist-before-ack and idempotent handlers | Unaffected (shared-backend row applies if backend is down) |
-| Batch expiry check or `open_invoices/<h>` removal fails in event loop | Zero `InvoiceExpired` emitted and event loop stops (`/events` `503`). Evaluation or removal errors report `Unhandled::Expiry` naming the unresolved `payment_hashes`. Join failure reports `Unhandled::ExpiryUnfinished` naming the full `due` slice. Already-removed items still read `paid`/`expired`. Remaining entries re-evaluate on next startup repair (retaining corrupt, `ClaimInProgress`, and clock-rolled-back `Open`). Subscribers re-read on stream end (spec 01) | Unaffected (shared-backend row applies if backend is down) |
+| Phase 1 `EventSink::on_event` hits a transient KV I/O or node error | Returns `EventSinkError::Transient`: the engine producer backs off (waking immediately on shutdown) and replays without committing engine state or releasing `EventCommit`. A lasting `Transient` error blocks LDK's receive queue until the store recovers or the node stops, and settled-snapshot reconciliation may temporarily record a phantom `Unattributed` row if it observes settled funds ahead of the delayed `lr_` entry | Unaffected (shared-backend row applies if backend is down) |
+| Phase 1 or Phase 2 hits a permanent event error (such as a corrupt payment record) | Subscriber channels close independently so `/events` answers `503` (spec 01), while Phase 2 stays alive to finish pending broadcasts and receive finalisations and inbound receives keep running (trade-off: live SSE stops until restart so payment receiving is not halted by an unrelated permanent error). For `PaymentClaimed`, LDK Node still completes its `Succeeded` and barrier writes so the paid invoice reads as paid | Unaffected |
+| Batch expiry check or `open_invoices/<h>` removal fails in Phase 2 | Zero `InvoiceExpired` emitted. A transient error schedules Phase 2 backoff retry; a permanent error closes `/events` subscribers (`503`) while Phase 2 stays alive for receives and broadcasts. Evaluation or removal errors report `Unhandled::Expiry` naming the unresolved `payment_hashes`; join failure reports `Unhandled::ExpiryUnfinished` naming the full `due` slice. Already-removed items still read `paid`/`expired`. Remaining entries re-evaluate on retry or next startup repair (retaining corrupt, `ClaimInProgress`, and clock-rolled-back `Open`). Subscribers re-read on stream end (spec 01) | Unaffected (shared-backend row applies if backend is down) |
 | Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
 | Single wallet record has version `0`, malformed bytes, or unknown future version | Reading that resource answers `500` naming record and version; collection reads carry that `500` in that entry's `problem` while serving the rest of the page; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
 | An older build opens a store holding `open_invoices` rows of version `2` | It passes them over: no `invoice_expired` for those invoices, and each row stays until its invoice is paid or a newer build expires it | Unaffected; payments to them still claim |
@@ -659,8 +694,11 @@ required by this spec (each offered upstream):
   - set `PRAGMA journal_mode = WAL` and `PRAGMA synchronous = FULL`, verify the
     effective pragmas on open, and refuse incompatible settings;
   - delete lazy removals in one background transaction per contiguous run.
-- **`EventQueue`**: serialise `add_event` and `event_handled` under one async
-  lock across `read/encode -> persist_queue -> publish to memory`.
+- **`EventSink`**: deliver engine events synchronously to `EventSink::on_event`
+  before committing producer state, returning a consuming `EventCommit`
+  released only after the producer commits; retain `decode_legacy_event_queue`
+  and `("", "")` in `LDK_NAMESPACES` for one-shot upgrade drain of legacy
+  `("", "", "events")` keys.
 - **`PaymentStore` / `Node`**: a durable `inbound_payments_by_hash` index and
   pre-`claim_funds` barrier in `KVStore`, with these properties:
   - written immediately before `claim_funds` on an accepted `PaymentClaimable`,
@@ -767,27 +805,27 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   empty `next_page_token` to `None` (`:923`); `read_internal` maps
   `Storable::decode` failures (`:964`) to `io::ErrorKind::InvalidData`
   (`:1531-1534`).
-- **Persistence failure, `ChainMonitor`, BDK sync and `EventQueue`**:
+- **Persistence failure, `ChainMonitor`, BDK sync and `EventSink`**:
   `process_events_async` panics on unrecoverable persistence failure
-  (`crates/ldk-engine/src/lib.rs:880`). `ChainMonitor` is built deferred
+  (`crates/ldk-engine/src/lib.rs`). `ChainMonitor` is built deferred
   (`ChainMonitor::new_async_beta(..., true)`,
-  `crates/ldk-engine/src/builder.rs:1618-1632`); `Node::stop` cancels
-  monitor-write tasks at `5138502` (checked 2026-11-26, `src/lib.rs:1020`;
-  `crates/ldk-engine` now waits on `PersisterSpawner` tasks in
-  `wait_on_persister_tasks_async`, `crates/ldk-engine/src/runtime.rs:384-419,
-  552-576`, `crates/ldk-engine/src/lib.rs:4245`); `SqliteStore`'s worker drains
-  every submitted non-lazy write synchronously on `Drop`
-  (`crates/ldk-engine/src/io/sqlite_store/mod.rs`), while `VssStore` runs on
-  the caller's Tokio runtime (`crates/ldk-engine/src/io/vss_store.rs`).
-  BDK wallet sync defaults to 80 s (`crates/ldk-engine/src/config.rs:30`,
+  `crates/ldk-engine/src/builder.rs`); `Node::stop` cancels monitor-write tasks
+  at `5138502` (checked 2026-11-26, `src/lib.rs:1020`; `crates/ldk-engine` now
+  waits on `PersisterSpawner` tasks in `wait_on_persister_tasks_async`,
+  `crates/ldk-engine/src/runtime.rs`, `crates/ldk-engine/src/lib.rs`);
+  `SqliteStore`'s worker drains every submitted non-lazy write synchronously on
+  `Drop` (`crates/ldk-engine/src/io/sqlite_store/mod.rs`), while `VssStore`
+  runs on the caller's Tokio runtime (`crates/ldk-engine/src/io/vss_store.rs`).
+  BDK wallet sync defaults to 80 s (`crates/ldk-engine/src/config.rs`,
   `DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS`) and `persist_inner`
-  (`crates/ldk-engine/src/wallet/persist.rs:111`) merges changes into
+  (`crates/ldk-engine/src/wallet/persist.rs`) merges changes into
   `latest_change_set.tx_graph` and rewrites the whole `tx_graph` key on every
-  non-empty `tx_graph` change. `EventQueue` (cherry-picking upstream
-  `lightningdevkit/ldk-node#1050`, fixing `#1027`) serialises `add_event` and
-  `event_handled` under one `operation_lock: tokio::sync::Mutex<()>` across
-  snapshot computation, `persist_queue`, and committing to `self.queue`
-  (`crates/ldk-engine/src/event.rs:843, 877-1050`).
+  non-empty `tx_graph` change. `EventHandler`, `Wallet`, `SpliceWatch`, and
+  `Reservations::reconcile` deliver directly to `EventSink`
+  (`crates/ldk-engine/src/event.rs`, `crates/ldk-engine/src/wallet/mod.rs`,
+  `crates/ldk-engine/src/splice_watch.rs`,
+  `crates/ldk-engine/src/payment/reservation.rs`), releasing `EventCommit`
+  closures only after batch drain or `KVStoreWalletPersister` commit.
 - **Inbound payment-hash index and pre-`claim_funds` barrier**:
   `resolve_inbound_payment_id_stored` (`crates/ldk-engine/src/event.rs:1620`)
   uses LDK's event-supplied `PaymentId` (differing from

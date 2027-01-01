@@ -261,10 +261,10 @@ the `VssStoreBuildError` named below.
   archived monitor (spec 05, External evidence); those removals bypass the
   manifest and `FreshnessCell`.
 - Non-money periodic or rebuildable keys (`network_graph`, `scorer`,
-  `node_metrics`, `external_pathfinding_scores_cache`, `peers`, `events`,
-  `payments`, `pending_payments`, `bdk_wallet`, archived monitors) and their
-  removals (`lazy: true` and `lazy: false`) bypass `vss_freshness_manifest` and
-  `FreshnessCell`.
+  `node_metrics`, `external_pathfinding_scores_cache`, `peers`, legacy `events`
+  drained once at startup, `payments`, `pending_payments`, `bdk_wallet`,
+  archived monitors) and their removals (`lazy: true` and `lazy: false`) bypass
+  `vss_freshness_manifest` and `FreshnessCell`.
 - **Coverage vs residual**: `FreshnessCell` catches whole-store rollback after
   any money-state write. The manifest's per-key `(version: u64,
   content_sha256)` catches selective rollback, substitution or deletion of
@@ -308,8 +308,9 @@ the `VssStoreBuildError` named below.
   order per target key across both `PutObjectRequest` and `DeleteObjectRequest`
   (including `lazy: true`, spec 04, Contract #4; spec 05).
   - Unrelated non-money `PutObjectRequest`s (`network_graph`, `scorer`,
-    `bdk_wallet`, `payments`, `events`, `peers`, etc.) and standalone non-lazy
-    non-money `DeleteObjectRequest`s run **concurrently** across unrelated keys
+    `bdk_wallet`, `payments`, `peers`, etc.) and standalone non-lazy
+    non-money `DeleteObjectRequest`s (including the one-shot startup removal of
+    a legacy `events` key) run **concurrently** across unrelated keys
     under per-key locks, conditional per-key `KeyValue.version`, and
     `vss_key_fences`. They never block behind a global `PutObject` lock or
     `RenewLease`.
@@ -362,6 +363,21 @@ the `VssStoreBuildError` named below.
       session's mark, a divergent lineage, or `HandedOff`: a normal restart
       checks VSS against that newer mark, or refuses with
       `FreshnessMismatch::HandedOff` when handed off.
+  - **Lasting `Transient` `EventSink` error vs frozen `FreshnessCell`**: a
+    lasting pre-submission transient error during Phase 1 `EventSink::on_event`
+    (such as a local SQLite I/O error, a pre-send read failure before
+    `put_object`, or a non-money key write) does **not** freeze the money-state
+    freshness gate; instead, the engine producer backs off and retries
+    (blocking LDK's receive queue until the store recovers or the node stops,
+    which may also let Phase 2 settled-snapshot reconciliation record a
+    temporary phantom `Unattributed` entry until recovery, spec 03). By
+    contrast, any post-submission `put_object` failure, cancelled future, or
+    `cell.write` error on a money-state key — including `tender/*` keys such as
+    `tender/activity`, which route through `Slot::Unlisted` and
+    `commit_money_state` with `FreezeOnDrop` armed before `put_object` —
+    freezes the money-state freshness gate immediately, refusing every further
+    money-state write until restart and reconciliation even though the sink
+    classifies the returned `io::Error` as `Transient`.
 - **Crash between VSS ack and `cell.write` completion** (impact by write
   class): if the server kept `new_seq`, startup catches the cell up to
   `new_seq` and resumes. An adversarial server can instead roll back *only*

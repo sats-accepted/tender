@@ -953,9 +953,9 @@ checked on the date in External evidence.
   2026-12-31):
   - **Wallet engine (`crates/ldk-engine`, extracted from `amackillop/ldk-node`
     `6d3123f` on rust-lightning `6e32e1fa5`, checked 2027-01-01)**: based on
-    upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
-    `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
-    provider (`23d1c3b`, spec 01), trimmed in-repo to Esplora, SQLite/VSS, and
+    upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5), direct
+    `EventSink` delivery (replacing `EventQueue`), and optional `aws-lc-rs`
+    rustls provider (`23d1c3b`, spec 01), trimmed in-repo to Esplora, SQLite/VSS, and
     LSPS2 client (UniFFI, bitcoind, filesystem/postgres stores, LSPS1, LSPS2
     service, probing, forwarding, keysend, HRN/unified, async payments,
     LNURL-auth, and BOLT 12 wrappers removed; `OnionMessenger`,
@@ -1006,7 +1006,11 @@ checked on the date in External evidence.
     wallet graph, read-only send and splice-out estimates, 25 sat/kWu on-chain
     send floor, `Node::onchain_fee_estimates`, and the +2 sat/kWu splice bump
     RBF margin, spec 03),
-    `Node::event_handled_async`, `Node::has_open_bump_claims`,
+    `EventSink` / `EventCommit` / `Node::set_event_sink` /
+    `decode_legacy_event_queue` / `Node::{is_claim_committed,
+    is_claim_committed_async, is_channel_close_committed, payment_record_async}`
+    / `OnchainPayment::{committed_tx_statuses, prepared_onchain_tx_async}`,
+    `Node::has_open_bump_claims`,
     `Node::close_bump_status` (`CloseBumpFundingNeeded`),
     `CloseChannelError` and
     `Node::{close_channel_detailed, force_close_channel_detailed}`
@@ -1366,7 +1370,8 @@ checked on the date in External evidence.
     `replace_network_graph_with_bounds`, and
     `BackgroundProcessorOptions::persist_network_graph`.
   - Upstream LDK Node takes `ldk-node#1231`, `PaymentReceiveFailed`,
-    `event_handled_async`, the open-claim query, bump transaction recording
+    direct `EventSink` delivery (`EventSink`, `EventCommit`,
+    `Node::set_event_sink`), the open-claim query, bump transaction recording
     and reservation, the close and claim fee planner,
     `Node::close_bump_status` with `CloseBumpFundingNeeded`,
     `CloseChannelError` with `Node::{close_channel_detailed,
@@ -1382,9 +1387,9 @@ checked on the date in External evidence.
     `lsps2_offers`, `receive_via_jit_channel_with_offer`,
     `LSPS2Offer::allows_to_self_delay`, `NetworkGraph::{node_count,
     channel_count}`, `SqliteStore`'s verified WAL + `FULL` durability,
-    `ldk-node#1050`'s serialised `EventQueue`, `PaymentReceived` replay
+    `PaymentReceived` replay
     deduplication (`StoredPaymentDetails` `emitted_claim_ids` at fork-private
-    odd TLV `1_000_001`, upstream `11`, and `EventQueue::add_event_then`),
+    odd TLV `1_000_001`, upstream `11`),
     applying own splice rounds to the on-chain wallet at broadcast with
     outputs unspendable until synced, the outbound send reservation with
     attempt number and failure reason (odd TLVs `1_000_003` and `1_000_005`),

@@ -631,13 +631,13 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
 
 | Prefix | Kind | Source | Net delta (`msat`) |
 |---|---|---|---|
-| `lr_` | Lightning receive (the claim's `claim_id`, or the `PaymentId` of an event queued without one) | `PaymentReceived` | `+amount` |
+| `lr_` | Lightning receive (the claim's `claim_id`, or the `PaymentId` of an event without one) | `PaymentReceived` (Phase 1 writes `lr_` with `finalised: false` before `payment_store` commits `emitted_claim_ids`; Phase 2 flips `finalised: true` after `EventCommit::release()`) | `+amount` |
 | `ls_` | Lightning send (`PaymentHash`) | `Wallet::send`, `PaymentSuccessful`, and `PaymentFailed` (each serialised around reading `Node::payment_record` and updating `ls_`; status, amount, and failure reason follow the record, never downgrading `Settled`) | `-(amount + fee)` when `Settled` with known fee. `0` when `Pending` or `Failed`. `Unknown` while `Settled` without fee until finalised, then `0` |
-| `od_` | On-chain deposit (`PaymentId`) | `OnchainWalletSynced` (`tx_type: None`, inbound). The authoritative `txid` always comes from `Node::payment_record(payment_id)`, never from `OnchainSyncedTx.txid` (a replaced transaction can emit an older txid under the same `PaymentId`) | `+amount` when `Confirmed` or `Unconfirmed` and still in `list_unspent()`. `0` when evicted or `Conflicted` |
+| `od_` | On-chain deposit (`PaymentId`) | `OnchainWalletSynced` (`tx_type: None`, inbound; Phase 1 writes `od_` with `finalised: false` before BDK persists the sync changeset, and Phase 2 flips `finalised: true` after `EventCommit::release()`). The authoritative `txid` always comes from `Node::payment_record(payment_id)`, never from `OnchainSyncedTx.txid` (a replaced transaction can emit an older txid under the same `PaymentId`) | `+amount` when `Confirmed` or `Unconfirmed` and still in `list_unspent()`. `0` when evicted or `Conflicted` |
 | `os_` | On-chain send (`OnchainSendId`) | `onchain_sends` creation, signing, RBF bump, and settlement | `-(amount + fee) + returned_to_wallet` when `Confirmed`, or `Confirming` while `is_canonical`. `0` when evicted (`!is_canonical`), `Negotiating`, `Failed`, or `Conflicted`. `Unknown` while `Confirmed` without amount/fee until finalised, then `0` |
 | `si_` | Splice-in (`UserSpliceId`) | `SpliceNegotiated`, `SpliceDiscarded`, `SpliceNegotiationFailed`, `ChannelReady`, and `OnchainWalletSynced` (persisted before `tender / splice_ins` removes the record) | `-fee` when `Unconfirmed` or `Confirmed`. `0` when `Conflicted` or `Failed` |
-| `ab_` | Anchor bump (`Txid`) | `OnchainWalletSynced` (`TransactionType::AnchorBump`) | `-fee` when `Confirmed`, or `Unconfirmed` and `is_canonical`. `0` when evicted or `Conflicted`. The fee is `None` if `sent_sats < received_sats` |
-| `cc_` | Channel close (`ChannelId`) | `ChannelClosed` plus confirmed `CooperativeClose`, `UnilateralClose`, `Claim`, and `Sweep` transactions tracked in `tender / activity_meta / close_txs_<channel_id_hex>` | `0` while `Closing`. Once `Settled`, `claimed - channel_balance` for cooperative closes that carry `channel_balance`, `-fee` when `channel_balance` is absent and fee is known, `Unknown` when both are absent until finalised, then `0` |
+| `ab_` | Anchor bump (`Txid`) | `OnchainWalletSynced` (`TransactionType::AnchorBump`; Phase 1 writes `ab_` with `finalised: false` before BDK persists the sync changeset, and Phase 2 flips `finalised: true` after `EventCommit::release()`) | `-fee` when `Confirmed`, or `Unconfirmed` and `is_canonical`. `0` when evicted or `Conflicted`. The fee is `None` if `sent_sats < received_sats` |
+| `cc_` | Channel close (`ChannelId`) | `ChannelClosed` plus confirmed `CooperativeClose`, `UnilateralClose`, `Claim`, and `Sweep` transactions tracked in `tender / activity_meta / close_txs_<channel_id_hex>` (Phase 1 writes `cc_` with `finalised: false` before `ChannelManager` and BDK commit, and Phase 2 flips `finalised: true` once committed) | `0` while `Closing`. Once `Settled`, `claimed - channel_balance` for cooperative closes that carry `channel_balance`, `-fee` when `channel_balance` is absent and fee is known, `Unknown` when both are absent until finalised, then `0` |
 | `un_` | Unattributed drift (`UnattributedId`) | Settled-snapshot reconciliation | `delta` (signed) |
 
 - **`returned_to_wallet` for self-sends.** For a direct on-chain send,
@@ -679,9 +679,16 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
   checkpoint, and settled reconciliation absorbs the late sweep.
 - **Finalisation and read-only live joins.** Entries finalise once confirmed
   at least `6` blocks deep (`FINALIZATION_DEPTH = 6`, matching
-  `ANTI_REORG_DELAY`), immediately on creation or settlement (`lr_`,
-  `ls_::Settled`, and `un_`), or immediately for terminal zero-delta entries
-  (failed `si_`, and non-open failed or conflicted `os_`). An `os_` entry does
+  `ANTI_REORG_DELAY`), immediately on creation or settlement (`lr_` after
+  Phase 2 commit release, `ls_::Settled`, and `un_`), or immediately for
+  terminal zero-delta entries (failed `si_`, and non-open failed or conflicted
+  `os_`). In Phase 1, newly settled `lr_`, `od_`, `ab_`, and `cc_` rows stay
+  `finalised: false` until their engine producer commits (`payment_store`
+  `emitted_claim_ids`, BDK `persist_staged()`, or `ChannelManager`
+  persistence); Phase 2 flips `finalised: true` after `EventCommit::release()`
+  (and startup post-scan finalisation completes any crash-left committed rows
+  using `is_claim_committed_async`, `committed_tx_statuses`, and
+  `is_channel_close_committed`). An `os_` entry does
   not finalise at any depth while its send stays in the open set, including
   when a request or baseline seeding writes it; it finalises once the send
   leaves the set. Failed `ls_` sends
@@ -726,7 +733,8 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
   - A fee bump that fails to negotiate changes nothing once a candidate is
     signed.
 - **Settled-snapshot gate, baseline, and unattributed drift.** Reconciliation
-  runs strictly after `event_handled()` under the writer lock, only when:
+  runs in Phase 2 strictly after `EventCommit::release()` under the writer
+  lock, only when:
   - the background index scan has completed (`index_ready`),
   - both `lightning` and `onchain` wallets have synced strictly after
     `wallet_started_at_secs`,
@@ -748,17 +756,28 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
   candidate. At most `32` unfolded `un_` entries
   (`MAX_UNATTRIBUTED_ENTRIES = 32`) are retained, and further confirmed drift
   coalesces into the newest unfolded `un_` entry.
-- **Event-hook errors, corrupt rows, and post-ack checkpointing.** Activity
-  hooks run in both startup replay (`replay_queued_events`) and the live event
-  loop (`on_event`) strictly before `event_handled()`. A real KV I/O or
-  node-read error stops replay or the event loop before acknowledgement so the
-  event replays cleanly on restart. A corrupt existing activity row, corrupt
-  close-tx metadata, or corrupt checkpoint metadata is passed over without
-  overwriting bytes, sets `corrupt_rows_present = true` (suspending `un_`
-  reconciliation), and leaves payments running. Bounded two-phase pruning
-  (`PRUNE_BATCH = 50`, `Settings::max_activity_entries` default `10_000`,
-  minimum `50`) and `resume_pending_delete` run strictly after
-  `event_handled()` (and `resume_pending_delete` at startup before replay).
+- **Event-hook errors, corrupt rows, and post-commit checkpointing.** Activity
+  hooks run in Phase 1 (`EventSink::on_event`) before the engine producer
+  commits its own state, and during the one-shot startup drain of any legacy
+  `("", "", "events")` key. For live `PaymentReceived`, `OnchainWalletSynced`,
+  and `ChannelClosed`, Phase 1 writes newly settled `lr_<claim_id>`,
+  `od_<payment_id>`, `ab_<txid>`, and `cc_<channel_id>` rows with
+  `finalised: false` (using the skimmed fee carried on `PaymentReceived` and
+  CAS refresh on live `od_`, `ab_`, and `si_` rows), so an over-limit
+  checkpoint cannot fold an uncommitted row before its producer commits;
+  Phase 2 flips `finalised: true` after `EventCommit::release()` (and startup
+  post-scan finalisation completes any crash-left committed rows). A transient KV I/O or node-read error in
+  Phase 1 returns `EventSinkError::Transient`, causing the engine producer to
+  back off and retry without advancing engine state; a permanent error closes
+  `/events` subscribers (`503`) independently while Phase 2 stays alive and
+  inbound receives continue. A corrupt existing activity row, corrupt close-tx
+  metadata, or corrupt checkpoint metadata is passed over without overwriting
+  bytes, sets `corrupt_rows_present = true` (suspending `un_` reconciliation),
+  and leaves payments running. Bounded two-phase pruning (`PRUNE_BATCH = 50`,
+  `Settings::max_activity_entries` default `10_000`, minimum `50`) and
+  `resume_pending_delete` run in Phase 2 strictly after
+  `EventCommit::release()` (and `resume_pending_delete` at startup before the
+  legacy drain).
 
 ### Events
 
@@ -1258,7 +1277,7 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | The wallet restarts with a send in flight | The send is `outgoing` at once, however young, as the wallet does not remember when it was sent | As the row above |
 | LDK has released a closed channel's output, and its sweeper does not track it yet or the on-chain wallet has not synced it (known limitation) | The funds are in neither number and `uncounted` is false, for as long as LDK Node takes to handle the event, or until the next on-chain sync. It is longer if handling the event fails and is replayed. LDK Node does not expose anything that says so | The wallet's, on chain |
 | The LSP closes the channel while coins wait to splice in | The coins wait as `no_channel` for the next channel | The wallet's, on chain |
-| An activity hook hits a KV I/O error or node-read error in startup replay or the live event loop | Replay or the loop stops before `event_handled()`, leaving the event unacknowledged to replay idempotently on restart. Pruning and reconciliation never run before `event_handled()` | Unaffected |
+| An activity hook hits a transient KV I/O or node-read error in Phase 1 or legacy startup drain | Startup drain fails before deleting the legacy `events` key. Live Phase 1 returns `Transient`, so the engine producer backs off without committing engine state or releasing `EventCommit`. While a lasting `Transient` error blocks the receive queue, settled-snapshot reconciliation in Phase 2 may observe a settled balance change ahead of the delayed `lr_` row and record a temporary phantom `Unattributed` entry until the transient error clears. Pruning and reconciliation never run before `EventCommit::release()` | Unaffected |
 | An existing activity row, close-tx metadata record, or checkpoint metadata record is corrupt | The corrupt record is passed over untouched with a warning, `corrupt_rows_present` stays true to suspend `un_` reconciliation, payments keep running, and `Wallet::activity` surfaces an entry-level or page-level error | Unaffected |
 | A late confirmed sweep or claim attaches after a channel close entry finalised | The `cc_` entry updates under the writer lock with the attached payout and fee, and adjusts the in-memory settled sum by the delta difference | Unaffected |
 

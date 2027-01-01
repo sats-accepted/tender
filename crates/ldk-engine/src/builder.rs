@@ -606,22 +606,9 @@ impl NodeBuilder {
     /// Configures the [`Node`] instance to source its gossip data from the given RapidGossipSync
     /// server.
     pub fn set_gossip_source_rgs(&mut self, rgs_server_url: String) -> &mut Self {
-        self.set_gossip_source_rgs_with_timeout(rgs_server_url, RGS_SYNC_TIMEOUT_SECS)
-    }
-
-    /// Configures the [`Node`] instance to source its gossip data from the given RapidGossipSync
-    /// server, giving each snapshot download `timeout_secs` seconds.
-    ///
-    /// [`Self::set_gossip_source_rgs`] allows a few seconds, which a slow link cannot fetch a full
-    /// snapshot in.
-    pub fn set_gossip_source_rgs_with_timeout(
-        &mut self,
-        rgs_server_url: String,
-        timeout_secs: u64,
-    ) -> &mut Self {
         self.set_gossip_source_rgs_with_config(
             rgs_server_url,
-            timeout_secs,
+            RGS_SYNC_TIMEOUT_SECS,
             GraphSyncBounds::default(),
         )
     }

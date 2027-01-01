@@ -333,7 +333,48 @@ questions).
   settings name the nodes and channels to reserve: on mainnet the default is
   room for the whole public network, which a device with little memory cannot
   spare. On other networks the default reserves no room (External evidence). A
-  graph read back from the node's store is sized from its contents.
+  graph read back from the node's store is sized from its contents and ignores
+  `network_graph_capacity`.
+- Network graph persistence (`persist_network_graph`) defaults to `true` so
+  desktop and SQLite nodes warm-start routing without re-downloading a
+  snapshot. Setting `persist_network_graph` to `false` keeps the graph in
+  memory only: startup skips reading the persisted `network_graph` key (so an
+  oversized or corrupt legacy key cannot fail boot) and constructs a fresh
+  graph using any configured `network_graph_capacity`, while background
+  processing skips serialising and writing the graph during hourly pruning and
+  on shutdown without disabling stale-channel pruning or failed-payment graph
+  updates. Pre-reserved tombstone-proof sizing via `network_graph_capacity`
+  holds only when `persist_network_graph` is `false`.
+- Runtime RGS limits (`RgsLimits`) default to `None` on every field, leaving
+  graph and entry counts uncapped while keeping the engine's built-in 15 MiB
+  (`RGS_SNAPSHOT_MAX_SIZE`) download cap for `max_snapshot_bytes`. Untrusted
+  public-gossip per-entry fields (per-node socket addresses above
+  `max_node_addresses`, per-node custom `NodeFeatures` above
+  `max_feature_bytes`, and per-channel `ChannelFeatures` above
+  `max_feature_bytes`) use per-entry containment: the oversized entry is
+  skipped without allocating its bytes while keeping `node_ids` slots and SCID
+  delta decoding intact, and skipped counts are logged at `warn`.
+  Server-controlled limits (`max_snapshot_bytes` — including the built-in
+  15 MiB default — `max_channels`, `max_nodes`, and v2 `default_node_features`
+  above `max_feature_bytes`) reject the snapshot atomically before mutating
+  the graph, returning
+  `NodeError::GossipUpdateBoundExceeded(GraphSyncBoundError)`, except where
+  the in-place replacement below applies.
+- `max_channels` and `max_nodes` bound the resulting graph, not just the
+  incoming snapshot. When an incremental RGS delta (timestamp above `0`)
+  exceeds `max_channels` or `max_nodes`, the engine drops the delta HTTP body
+  first so two snapshot bodies are never live in memory together, fetches the
+  full snapshot at timestamp `0`, pre-validates it, clears the graph in place
+  to reuse its allocated tables, and applies the full snapshot. Likewise, when
+  a cold sync at timestamp `0` exceeds `max_channels` or `max_nodes` against a
+  non-empty persisted graph (such as one saved mid-replace), the engine
+  replaces the graph in place from the body already downloaded. If either
+  replacement fails or exceeds bounds, the previous graph and sync timestamp
+  stay untouched.
+- `WalletStatus::rgs_sync` reports the outcome of the most recent RGS attempt
+  (`RgsSyncStatus::NotSynced`, `Synced { timestamp }`,
+  `Rejected(GraphSyncBoundError)`, or `Failed`) without blocking on an
+  in-flight download.
 - A send made before any snapshot is applied, by a wallet with a channel,
   first syncs one, or takes the outcome of a sync already in flight, while it
   waits for the channel with the LSP. So it waits up to the download timeout
@@ -406,6 +447,7 @@ daemon does not register a webhook.
 | The wallet broadcasts a revoked state | Nothing. Only a buggy or malicious wallet does this, or one on a stale store (above) | The LSP claims the state's outputs with the revocation key. With no reserve the wallet's side of that state may be empty, so the wallet risks nothing by trying. This is the risk the LSP accepts for its clients. On a stale store that side can be the whole channel balance (above) |
 | The LSP and the VSS operator collude to stall a cooperative close on a rolled-back store | After two one-minute timer ticks the wallet force-closes on its own commitment, which is revoked (spec 06, Closes the user asks for) | The LSP can claim the whole channel balance |
 | RGS snapshot unavailable | Sends route on the last snapshot applied. On a cold start a send routes on the invoice's route hints alone, and one they do not reach is refused, naming the RGS server and why the sync failed (Routing) | Unaffected |
+| RGS snapshot exceeds bounds (built-in 15 MiB download cap or configured `RgsLimits`) | The previous valid graph and sync timestamp stay unchanged. Receives are unaffected. `WalletStatus::rgs_sync` reports `RgsSyncStatus::Rejected` with the exceeded bound; sends route on the prior graph if one exists, or on route hints alone on a cold start, refusing with `PayError::NoSnapshot` carrying `NodeError::GossipUpdateBoundExceeded` if no route is found | Unaffected |
 | A store write stalls while the wallet stops | The stop waits. The event loop awaits an event's acknowledgement without blocking a thread, but ends only between events. LDK Node's `stop` still blocks, so the wallet runs it on a blocking thread | Unaffected |
 | Wallet state lost, seed kept | See Open questions | See Open questions |
 
@@ -681,24 +723,31 @@ checked on the date in External evidence.
 ### LDK and rust-lightning
 
 - **Current fork pins** (`github.com/amackillop/rust-lightning`, branch
-  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2026-12-31): wallet pins
-  `1e8a300cc`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
+  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2027-01-01): wallet pins
+  `6e32e1fa5`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
   `8653ce2e1`. Wallet-only additions above `8653ce2e1` change no feature bits
   or wire messages: `ChannelManager::has_pending_inbound_payment`,
   `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` (fork variant
   253), `UnilateralClose`/`Claim` broadcast tag fixes,
   `ChannelMonitor::{has_payment_preimage, open_bump_claims}`, the nonlinear
   success probability computed in `f32` (`lightning/src/routing/scoring.rs`;
-  penalties can differ slightly from upstream's `f64`), and four
+  penalties can differ slightly from upstream's `f64`), four
   `OutputSweeper`
   commits from upstream PR #5181 (retaining a broadcast sweep until a
   replacement meets LDK's fee rule, plus the fork's fee-bump adjustment;
-  spec 03, External evidence). Also wallet-only:
+  spec 03, External evidence),
   `KeysManager::{v2_counterparty_closed_balance_spks,
-  sign_v2_static_payment_outputs}`, which list and sweep the static
-  `to_remote` scripts from the seed, and a public
-  `ChannelMonitor::get_counterparty_payment_script`. Both ends share the fork
-  patches: per-splice
+  sign_v2_static_payment_outputs}`, `ChannelMonitor::get_counterparty_payment_script`,
+  in-place `IndexedMap::clear` and `NetworkGraph::clear` plus atomic bounded
+  channel insertion (`958953421`), `GraphSyncBounds`/`GraphSyncBoundError`
+  with read-only pre-validation, per-entry containment, and in-place
+  `replace_network_graph_with_bounds` (`ab5bedbc1`), and
+  `BackgroundProcessorOptions::persist_network_graph` with
+  `process_events_async_with_options` (`6e32e1fa5`). Commit `4490c9360` on the
+  shared fork branch also omits absent `"data": null` fields when serialising
+  `LSPSResponseError` (while still accepting them on decode) and adds LSPS2
+  service rejection/snapshot and unfunded-close/cancel-funding helpers. Both
+  ends share the fork patches: per-splice
   RBF eligibility (`24fb1e247`), contribute-only-to-own-splices, the in-flight
   cap that follows splices (`outbound_max_htlc_value_in_flight_msat` at odd
   TLV `1_000_001`), per-attempt `user_splice_id`,
@@ -820,13 +869,21 @@ checked on the date in External evidence.
   (`lightning/src/routing/router.rs:928, 1351`). The router reports no route
   without distinguishing fee-limit rejection from insufficient liquidity.
 - **RGS client, network graph sizing and `compact-graph`** (checked 2027-01-01
-  at `1e8a300cc`): `lightning-rapid-gossip-sync` records a snapshot's timestamp
-  only if the snapshot contains an update (`processing.rs:357-359, 488`);
+  at `6e32e1fa5`): `lightning-rapid-gossip-sync` records a snapshot's timestamp
+  only if the snapshot contains an update (`processing.rs:894-896, 1026`);
   inference: an empty snapshot causes a resync before every send.
   `NetworkGraph::new` pre-allocates 20,000 nodes and 63,000 channels on mainnet
-  and none on other networks (`gossip.rs:1778-1818`), which OOMed on a 32 MB
-  PSRAM ESP32-P4; `with_capacity` overrides it for new graphs. Fork feature
-  `compact-graph` (`c541875f2`, off by default) removes `repr(C, align(32))` /
+  and none on other networks (`gossip.rs:1799-1836`), which OOMed on a 32 MB
+  PSRAM ESP32-P4; `with_capacity` overrides it for new graphs (a graph
+  deserialised via `NetworkGraph::read` ignores `network_graph_capacity`, so
+  pre-reserved sizing requires `persist_network_graph = false`). Under
+  `hashbrown 0.13.2` (`lightning/src/util/hash_tables.rs:137`),
+  `reserve_rehash_inner` rehashes tombstones in place rather than doubling
+  buckets only while `items + 1 <= capacity / 2`: pre-reserving 28,673 channels
+  (65,536 buckets, max load 57,344) and 8,000 nodes (16,384 buckets, max load
+  14,336) prevents table doubling under unbounded churn while live counts stay
+  at or below 28,671 channels and 7,167 nodes. Fork feature `compact-graph`
+  (`c541875f2`, off by default) removes `repr(C, align(32))` /
   `repr(align(128), C)` on `ChannelUpdateInfo` (64 to 40 B) and `ChannelInfo`
   (384 to 216 B on x86_64) without changing TLV serialisation.
 - **Zero-fee commitment force-close and fee-bumping mechanics** (checked
@@ -883,11 +940,11 @@ checked on the date in External evidence.
   (`:11172-11188`). A claim on a spent output is dropped after
   `ANTI_REORG_DELAY` (`chain/onchaintx.rs:1102-1130`). Inference: a queued
   revoked close loses to an honest LSP's close once that confirms.
-- **Signet chain-hash checks** (checked 2027-01-01 at `1e8a300cc` and
+- **Signet chain-hash checks** (checked 2027-01-01 at `6e32e1fa5` and
   `rust-bitcoin` 0.32.102): `ChainHash::SIGNET` is the shared BIP 325 genesis
   hash; `ChannelManager` checks only that single chain hash on peer `init`
   (`lightning/src/ln/peer_handler.rs:2335`) and RGS snapshots
-  (`lightning-rapid-gossip-sync/src/processing.rs:81-90`).
+  (`lightning-rapid-gossip-sync/src/processing.rs:170-178, 518-527`).
 
 ### LDK Node and LDK Server
 
@@ -895,7 +952,7 @@ checked on the date in External evidence.
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
   2026-12-31):
   - **Wallet engine (`crates/ldk-engine`, extracted from `amackillop/ldk-node`
-    `6d3123f` on rust-lightning `1e8a300cc`, checked 2026-12-31)**: based on
+    `6d3123f` on rust-lightning `6e32e1fa5`, checked 2027-01-01)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01), trimmed in-repo to Esplora, SQLite/VSS, and
@@ -929,8 +986,10 @@ checked on the date in External evidence.
     spec 01); `lsps2_offers`, `receive_via_jit_channel_with_offer`,
     `LSPS2Offer::{max_invoice_expiry_secs, allows_to_self_delay}`,
     `Config::our_to_self_delay` (`BuildError::InvalidToSelfDelay`),
-    `Error::LiquidityToSelfDelayTooHigh`; `set_gossip_source_rgs_with_timeout`,
-    `Node::sync_rgs`, `Error::RouteNotFound`, `set_network_graph_capacity`,
+    `Error::LiquidityToSelfDelayTooHigh`; `set_gossip_source_rgs_with_config`,
+    `set_persist_network_graph`, `Error::GossipUpdateBoundExceeded`,
+    `RgsSyncStatus`, `Node::sync_rgs`, `Error::RouteNotFound`,
+    `set_network_graph_capacity`,
     `NetworkGraph::{node_count, channel_count}`,
     `Bolt11Payment::{estimate_routing_fee, estimate_routing_fee_using_amount}`;
     and splice/on-chain APIs (`splice_in_with_inputs`, `Event::SpliceDiscarded`
@@ -1062,14 +1121,17 @@ checked on the date in External evidence.
     `max_client_to_self_delay = 1440`, `min_payment_size_msat = 1_010_102`,
     `max_payment_size_msat = 250_000_000`, `valid_until` 48 h, and observed
     over-provisioning of 1,000,000 ppm.
-- **RGS in LDK Node** (checked 2026-12-06 at `477417e`): `start` spawns a
-  background RGS sync immediately and every hour (`RGS_SYNC_INTERVAL`), with a
-  5 s default download timeout (`RGS_SYNC_TIMEOUT_SECS`, overridden by
-  `set_gossip_source_rgs_with_timeout`; a full mainnet snapshot took 9 to 68 s
+- **RGS in LDK Node** (checked 2027-01-01 in `crates/ldk-engine/src/gossip.rs`
+  and `builder.rs`): `start` spawns a background RGS sync immediately and
+  every hour (`RGS_SYNC_INTERVAL`), with a 5 s default download timeout
+  (`RGS_SYNC_TIMEOUT_SECS`) and 15 MiB default body cap
+  (`RGS_SNAPSHOT_MAX_SIZE`, both overridden by
+  `set_gossip_source_rgs_with_config`; a full mainnet snapshot took 9 to 68 s
   over Wi-Fi on an ESP32-P4, measured 2026-11-17), ignores peer gossip
   (`IgnoringMessageHandler`), and only logs background sync failures.
   `Node::sync_rgs` waits on an in-flight sync and returns its outcome
-  (`NotRunning`, `GossipUpdateTimeout`, `GossipUpdateFailed`).
+  (`NotRunning`, `GossipUpdateTimeout`, `GossipUpdateBoundExceeded`,
+  `GossipUpdateFailed`).
 - **LSPS5 integration** (checked 2026-11-16): tracked in open `ldk-node#993`
   (`Node::liquidity().lsps5()` client, service holding HTLCs to an offline
   private channel for up to 10 s).
@@ -1279,7 +1341,7 @@ checked on the date in External evidence.
   bLIP. Settled by a spec for force-closes, and by whether LDK can carry the
   extra signatures.
 - **Leaving the forks.** The wallet extracts the fork's LDK Node `6d3123f` into
-  the internal `crates/ldk-engine` crate on rust-lightning `1e8a300cc`, and the
+  the internal `crates/ldk-engine` crate on rust-lightning `6e32e1fa5`, and the
   LSP runs its `8902f23` on rust-lightning `8653ce2e1` (both on branch
   `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora, bitreq, vss-client-ng and
@@ -1298,8 +1360,11 @@ checked on the date in External evidence.
     `OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess` at variant
     253, `OutboundJITChannelState::PendingSplice` at tag 253, and
     `settled_fee_payment_htlcs` at odd TLV `1_000_001`), the `KeysManager`
-    static `to_remote` script list and sweep signing, and the public
-    `get_counterparty_payment_script`.
+    static `to_remote` script list and sweep signing, the public
+    `get_counterparty_payment_script`, `NetworkGraph::clear` and bounded
+    partial announcements, `GraphSyncBounds` and
+    `replace_network_graph_with_bounds`, and
+    `BackgroundProcessorOptions::persist_network_graph`.
   - Upstream LDK Node takes `ldk-node#1231`, `PaymentReceiveFailed`,
     `event_handled_async`, the open-claim query, bump transaction recording
     and reservation, the close and claim fee planner,
@@ -1311,7 +1376,9 @@ checked on the date in External evidence.
     at fork TLV `1_000_001`), `Node::splice_in_with_inputs`,
     `Node::splice_request_pending`, the splice min-depth knobs, the LSPS2
     splice-in service with its advertised-cap planner,
-    `set_gossip_source_rgs_with_timeout`, `sync_rgs`, `RouteNotFound`,
+    `set_gossip_source_rgs_with_config`, `set_persist_network_graph`,
+    `Error::GossipUpdateBoundExceeded`, `RgsSyncStatus`, `sync_rgs`,
+    `RouteNotFound`,
     `lsps2_offers`, `receive_via_jit_channel_with_offer`,
     `LSPS2Offer::allows_to_self_delay`, `NetworkGraph::{node_count,
     channel_count}`, `SqliteStore`'s verified WAL + `FULL` durability,

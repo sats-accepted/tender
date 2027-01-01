@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tender_core::error::ErrorKind;
 use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
-use tender_ldk_engine::{NodeStatus, PeerDetails};
+use tender_ldk_engine::{NodeStatus, PeerDetails, RgsSyncStatus};
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -47,6 +47,8 @@ pub struct WalletStatus {
     pub lsp_connected: bool,
     pub graph: GraphSize,
     pub synced: SyncTimes,
+    /// Outcome of the most recent Rapid Gossip Sync attempt.
+    pub rgs_sync: RgsSyncStatus,
 }
 
 fn snapshot(
@@ -72,6 +74,7 @@ fn snapshot(
                 .latest_rgs_snapshot_timestamp
                 .map(Duration::from_secs),
         },
+        rgs_sync: status.rgs_sync_status,
     }
 }
 
@@ -129,6 +132,7 @@ mod tests {
         lightning: Option<u64>,
         onchain: Option<u64>,
         rgs: Option<u64>,
+        rgs_sync_status: RgsSyncStatus,
     ) -> NodeStatus {
         NodeStatus {
             is_running,
@@ -141,7 +145,7 @@ mod tests {
             latest_onchain_wallet_sync_timestamp: onchain,
             latest_fee_rate_cache_update_timestamp: None,
             latest_rgs_snapshot_timestamp: rgs,
-            rgs_sync_status: tender_ldk_engine::RgsSyncStatus::NotSynced,
+            rgs_sync_status,
             latest_pathfinding_scores_sync_timestamp: None,
             latest_node_announcement_broadcast_timestamp: None,
             node_features: NodeFeatures::empty(),
@@ -151,7 +155,13 @@ mod tests {
     #[test]
     fn a_snapshot_reads_running_lsp_connection_graph_and_sync_times() {
         let lsp = key(1);
-        let status = node_status(true, Some(100), Some(200), Some(300));
+        let status = node_status(
+            true,
+            Some(100),
+            Some(200),
+            Some(300),
+            RgsSyncStatus::Synced { timestamp: 300 },
+        );
         let graph = GraphSize {
             nodes: 42,
             channels: 120,
@@ -167,6 +177,7 @@ mod tests {
                     onchain: Some(Duration::from_secs(200)),
                     rgs_snapshot: Some(Duration::from_secs(300)),
                 },
+                rgs_sync: RgsSyncStatus::Synced { timestamp: 300 },
             }
         );
     }
@@ -175,7 +186,7 @@ mod tests {
     fn only_a_connected_lsp_peer_counts_as_lsp_connected() {
         let lsp = key(1);
         let other = key(2);
-        let status = node_status(true, None, None, None);
+        let status = node_status(true, None, None, None, RgsSyncStatus::NotSynced);
         let graph = GraphSize {
             nodes: 0,
             channels: 0,
@@ -189,7 +200,7 @@ mod tests {
     #[test]
     fn stopped_and_unsynced_fields_read_as_false_and_none() {
         let lsp = key(1);
-        let status = node_status(false, None, None, None);
+        let status = node_status(false, None, None, None, RgsSyncStatus::NotSynced);
         let graph = GraphSize {
             nodes: 0,
             channels: 0,
@@ -205,7 +216,37 @@ mod tests {
                     onchain: None,
                     rgs_snapshot: None,
                 },
+                rgs_sync: RgsSyncStatus::NotSynced,
             }
+        );
+    }
+
+    #[test]
+    fn rgs_sync_status_passes_through_rejected_and_failed_states() {
+        let lsp = key(1);
+        let graph = GraphSize {
+            nodes: 10,
+            channels: 20,
+        };
+        let bound_err = tender_ldk_engine::GraphSyncBoundError::TooManyChannels {
+            count: 30_000,
+            max: 28_671,
+        };
+        let rejected = node_status(
+            true,
+            None,
+            None,
+            Some(300),
+            RgsSyncStatus::Rejected(bound_err),
+        );
+        assert_eq!(
+            snapshot(&rejected, &[], lsp, graph).rgs_sync,
+            RgsSyncStatus::Rejected(bound_err)
+        );
+        let failed = node_status(true, None, None, Some(300), RgsSyncStatus::Failed);
+        assert_eq!(
+            snapshot(&failed, &[], lsp, graph).rgs_sync,
+            RgsSyncStatus::Failed
         );
     }
 

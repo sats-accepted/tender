@@ -413,8 +413,10 @@ detection.
   giving no quote, or failing a liquidity request, the node refusing a bump
   (`/problems/bump-refused`), a direct bump while a closed channel has
   unresolved funds (`/problems/channel-unusable`), a send the node refused with
-  no snapshot of the network after the RGS server failed to give one (spec 00,
-  Routing), a cooperative close while the LSP is offline
+  no snapshot of the network after the RGS server failed to give one or served
+  one over the wallet's limit (`/problems/no-snapshot`, whose `reason` separates
+  `unavailable` from `bound_exceeded`; spec 00, Routing), a cooperative close
+  while the LSP is offline
   (`/problems/peer-disconnected`), while the channel has a monitor update or
   HTLC events pending (`/problems/channel-busy`), or while a buy or the start
   of a splice keeps the splice slot (`/problems/splice-starting`), the wallet
@@ -1110,8 +1112,10 @@ detection.
   surfaces that display diagnostics: whether the node is running, whether
   its peer connection to the LSP is live, its network graph's node and
   channel counts, the last successful sync times of its Lightning and
-  on-chain wallets, and the generation timestamp of the last applied RGS
-  snapshot (each null until synced or applied; External evidence).
+  on-chain wallets, the generation timestamp of the last applied RGS
+  snapshot (each null until synced or applied; External evidence), and
+  `rgs_sync` (the `RgsSyncStatus` outcome of the most recent RGS attempt,
+  spec 00, Routing).
 - A balance says how current it is: `synced_at` is the older of the node's
   Lightning and on-chain wallets' last successful syncs, because the balance is
   missing any close or confirmation that either wallet has not seen. It is null

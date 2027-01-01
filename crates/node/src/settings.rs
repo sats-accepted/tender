@@ -12,6 +12,7 @@ use tender_core::network::Network;
 use tender_core::outgoing::StuckSendAfter;
 use tender_core::splice_in::MaxSpliceInFeeShare;
 use tender_core::to_self_delay::ToSelfDelay;
+use tender_ldk_engine::GraphSyncBounds;
 use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
 use tender_ldk_engine::lightning::ln::msgs::SocketAddress;
 use tender_ldk_engine::logger::LogLevel;
@@ -237,9 +238,61 @@ impl fmt::Display for RgsUrl {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RgsTimeout(pub NonZeroU64);
 
+impl RgsTimeout {
+    /// Engine `RGS_SYNC_TIMEOUT_SECS`, used when [`Settings::rgs_timeout`] is `None`.
+    pub const DEFAULT_SECS: u64 = tender_ldk_engine::config::RGS_SYNC_TIMEOUT_SECS;
+}
+
 impl fmt::Display for RgsTimeout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} s", self.0)
+    }
+}
+
+/// Bounds on Rapid Gossip Sync snapshots and the network graph they populate (spec 00, Routing).
+/// `None` leaves each graph or entry limit unset and keeps the engine's built-in 15 MiB download
+/// cap for `max_snapshot_bytes`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RgsLimits {
+    pub max_channels: Option<u32>,
+    pub max_nodes: Option<u32>,
+    pub max_snapshot_bytes: Option<u32>,
+    pub max_feature_bytes: Option<u16>,
+    pub max_node_addresses: Option<u8>,
+}
+
+impl From<RgsLimits> for GraphSyncBounds {
+    fn from(limits: RgsLimits) -> Self {
+        Self {
+            max_channels: limits.max_channels,
+            max_nodes: limits.max_nodes,
+            max_snapshot_bytes: limits.max_snapshot_bytes,
+            max_feature_bytes: limits.max_feature_bytes,
+            max_node_addresses: limits.max_node_addresses,
+        }
+    }
+}
+
+impl fmt::Display for RgsLimits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let parts = [
+            self.max_channels.map(|v| format!("max_channels {v}")),
+            self.max_nodes.map(|v| format!("max_nodes {v}")),
+            self.max_snapshot_bytes
+                .map(|v| format!("max_snapshot_bytes {v} B")),
+            self.max_feature_bytes
+                .map(|v| format!("max_feature_bytes {v} B")),
+            self.max_node_addresses
+                .map(|v| format!("max_node_addresses {v}")),
+        ];
+        let mut shown = parts.into_iter().flatten();
+        match shown.next() {
+            None => f.write_str("defaults"),
+            Some(first) => {
+                f.write_str(&first)?;
+                shown.try_for_each(|part| write!(f, ", {part}"))
+            }
+        }
     }
 }
 
@@ -632,9 +685,15 @@ pub struct Settings {
     pub rgs_url: RgsUrl,
     /// LDK Node's 5 s when `None`.
     pub rgs_timeout: Option<RgsTimeout>,
+    /// Runtime bounds on RGS snapshots and the network graph they populate; each field defaults to
+    /// `None` (spec 00, Routing).
+    pub rgs_limits: RgsLimits,
     /// LDK's default when `None`: room for mainnet's public network there, none elsewhere (spec
     /// 00, External evidence).
     pub network_graph_capacity: Option<NetworkGraphCapacity>,
+    /// Whether to read the network graph from storage at startup and persist it during periodic
+    /// pruning and on shutdown (defaults to `true` in daemon callers; spec 00, Routing).
+    pub persist_network_graph: bool,
     pub our_to_self_delay: ToSelfDelay,
     pub max_liquidity_fee: MaxLiquidityFee,
     pub max_routing_fee: Option<MaxRoutingFee>,
@@ -658,6 +717,9 @@ impl fmt::Display for Settings {
         )?;
         self.rgs_timeout
             .map_or(Ok(()), |timeout| write!(f, " within {timeout}"))?;
+        if self.rgs_limits != RgsLimits::default() {
+            write!(f, ", RGS limits ({})", self.rgs_limits)?;
+        }
         if self.esplora_limits != EsploraLimits::default() {
             write!(f, ", Esplora limits ({})", self.esplora_limits)?;
         }
@@ -672,6 +734,9 @@ impl fmt::Display for Settings {
         }
         self.network_graph_capacity
             .map_or(Ok(()), |room| write!(f, ", graph room for {room}"))?;
+        if !self.persist_network_graph {
+            f.write_str(", network graph in memory only")?;
+        }
         if self.our_to_self_delay != ToSelfDelay::default() {
             write!(f, ", to_self_delay {}", self.our_to_self_delay)?;
         }
@@ -913,7 +978,9 @@ mod tests {
             },
             rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
             rgs_timeout: Some(RgsTimeout(NonZeroU64::new(120).unwrap())),
+            rgs_limits: RgsLimits::default(),
             network_graph_capacity: None,
+            persist_network_graph: true,
             our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
@@ -932,6 +999,8 @@ mod tests {
             ),
             "{shown}"
         );
+        assert!(!shown.contains("RGS limits"), "{shown}");
+        assert!(!shown.contains("network graph in memory only"), "{shown}");
         assert!(!shown.contains("logs to"), "{shown}");
         assert!(!shown.contains("Lightning sync"), "{shown}");
         assert!(!shown.contains("on-chain sync"), "{shown}");
@@ -943,6 +1012,14 @@ mod tests {
         assert!(!shown.contains("max activity entries"), "{shown}");
         assert!(!shown.contains("sends stuck"), "{shown}");
         let with_facade = Settings {
+            rgs_limits: RgsLimits {
+                max_channels: Some(28_671),
+                max_nodes: Some(7_167),
+                max_snapshot_bytes: Some(2_097_152),
+                max_feature_bytes: Some(256),
+                max_node_addresses: Some(4),
+            },
+            persist_network_graph: false,
             lightning_sync_interval: Some(LightningSyncInterval::new(11).unwrap()),
             onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
             log: LogSink::Facade,
@@ -958,7 +1035,15 @@ mod tests {
         };
         assert!(
             with_facade.to_string().contains(
-                ", Lightning sync every 11 s, on-chain sync every 10 s, logs to log facade, to_self_delay 288 blocks, at most"
+                ", RGS limits (max_channels 28671, max_nodes 7167, max_snapshot_bytes 2097152 B, \
+                 max_feature_bytes 256 B, max_node_addresses 4), Esplora limits"
+            ),
+            "{with_facade}"
+        );
+        assert!(
+            with_facade.to_string().contains(
+                ", Lightning sync every 11 s, on-chain sync every 10 s, logs to log facade, \
+                 network graph in memory only, to_self_delay 288 blocks, at most"
             ),
             "{with_facade}"
         );
@@ -1072,5 +1157,41 @@ mod tests {
             .to_string(),
             "default file at Warn"
         );
+    }
+
+    #[test]
+    fn rgs_limits_default_displays_defaults_and_converts_into_graph_sync_bounds() {
+        let default = RgsLimits::default();
+        assert_eq!(default.to_string(), "defaults");
+        assert_eq!(GraphSyncBounds::from(default), GraphSyncBounds::default());
+
+        let custom = RgsLimits {
+            max_channels: Some(1_000),
+            max_nodes: Some(500),
+            max_snapshot_bytes: Some(1_048_576),
+            max_feature_bytes: Some(128),
+            max_node_addresses: Some(4),
+        };
+        assert_eq!(
+            custom.to_string(),
+            "max_channels 1000, max_nodes 500, max_snapshot_bytes 1048576 B, max_feature_bytes 128 B, max_node_addresses 4"
+        );
+        assert_eq!(
+            GraphSyncBounds::from(custom),
+            GraphSyncBounds {
+                max_channels: Some(1_000),
+                max_nodes: Some(500),
+                max_snapshot_bytes: Some(1_048_576),
+                max_feature_bytes: Some(128),
+                max_node_addresses: Some(4),
+            }
+        );
+
+        let partial = RgsLimits {
+            max_nodes: Some(250),
+            max_node_addresses: Some(2),
+            ..RgsLimits::default()
+        };
+        assert_eq!(partial.to_string(), "max_nodes 250, max_node_addresses 2");
     }
 }

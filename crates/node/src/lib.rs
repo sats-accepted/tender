@@ -88,8 +88,8 @@ pub use recover::{
 };
 pub use settings::{
     DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LightningSyncInterval, LogFilePath,
-    LogSink, Lsp, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl,
-    Settings, SettingsError, TxPrevoutBudget, VssUrl,
+    LogSink, Lsp, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsLimits, RgsTimeout,
+    RgsUrl, Settings, SettingsError, TxPrevoutBudget, VssUrl,
 };
 use slot::SpliceSlot;
 use splice_in::{SpliceInConfig, SpliceInEvent, SpliceInStoreError};
@@ -167,7 +167,7 @@ pub use tender_ldk_engine::lightning_types::payment::PaymentHash;
 pub use tender_ldk_engine::logger::LogLevel;
 pub use tender_ldk_engine::{
     BuildError, ChainQuery, CloseChannelError, FailStop, FailStopCause, FailStopOperation,
-    FailStopRecord, NodeError, bip39, bitcoin, io,
+    FailStopRecord, GraphSyncBoundError, NodeError, RgsSyncStatus, bip39, bitcoin, io,
 };
 use tender_ldk_engine::{Builder, ChannelDetails, CloseBumpConfig, Node};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -827,11 +827,12 @@ fn build_node<S: PaginatedKVStore + Send + Sync + 'static>(
             None,
             false,
         );
+    builder.set_persist_network_graph(settings.persist_network_graph);
     let rgs_url = settings.rgs_url.to_string();
-    match settings.rgs_timeout {
-        None => builder.set_gossip_source_rgs(rgs_url),
-        Some(timeout) => builder.set_gossip_source_rgs_with_timeout(rgs_url, timeout.0.get()),
-    };
+    let rgs_timeout = settings
+        .rgs_timeout
+        .map_or(RgsTimeout::DEFAULT_SECS, |timeout| timeout.0.get());
+    builder.set_gossip_source_rgs_with_config(rgs_url, rgs_timeout, settings.rgs_limits.into());
     if let Some(room) = settings.network_graph_capacity {
         builder.set_network_graph_capacity(room.nodes, room.channels);
     }
@@ -1439,7 +1440,9 @@ mod tests {
             },
             rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
             rgs_timeout: None,
+            rgs_limits: RgsLimits::default(),
             network_graph_capacity: None,
+            persist_network_graph: true,
             our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,

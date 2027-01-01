@@ -26,9 +26,9 @@ use tender_node::{
     ActivityArithmeticError, ActivityEntryError, ActivityPageError, ActivityPageNext, AddressError,
     BalanceError, Bolt11SendAllError, BumpOnchainError, BumpOnchainReason, ChannelsError,
     CloseError, Found, InvoiceEntryError, InvoiceError, InvoicesError, LnurlError, LnurlSendError,
-    Method, NameHint, OnchainRefused, OnchainSendError, OnchainSendId, OnchainSendReason,
-    OnchainSendState, PageNext, ParseInvoiceError, PayError, PaymentHash, RateRefused,
-    ReceiveError, RecoverError, RoutingFeeError, ScanError, SendAllError, SettleError,
+    Method, NameHint, NodeError, OnchainRefused, OnchainSendError, OnchainSendId,
+    OnchainSendReason, OnchainSendState, PageNext, ParseInvoiceError, PayError, PaymentHash,
+    RateRefused, ReceiveError, RecoverError, RoutingFeeError, ScanError, SendAllError, SettleError,
     SignedSplice, UnlockedSplice,
 };
 
@@ -248,7 +248,9 @@ pub(super) enum WalletProblem {
     NoChannel,
     NoChannelToClose,
     NoQuotes,
-    NoSnapshot,
+    NoSnapshot {
+        bound_exceeded: bool,
+    },
     NoUsableChannel,
     NothingToSend,
     OnchainAmountOverMaximum {
@@ -397,7 +399,7 @@ impl WalletProblem {
             Self::NoChannel => "no-channel",
             Self::NoChannelToClose => "no-channel-to-close",
             Self::NoQuotes => "no-quotes",
-            Self::NoSnapshot => "no-snapshot",
+            Self::NoSnapshot { .. } => "no-snapshot",
             Self::NoUsableChannel => "no-usable-channel",
             Self::NothingToSend => "nothing-to-send",
             Self::OnchainAmountOverMaximum { .. } => "amount-over-maximum",
@@ -505,7 +507,7 @@ impl WalletProblem {
             Self::NoChannel => "The wallet has no channel yet",
             Self::NoChannelToClose => "The wallet has no channel to close",
             Self::NoQuotes => "The LSP sells no liquidity for now",
-            Self::NoSnapshot => "No route without a snapshot of the network",
+            Self::NoSnapshot { .. } => "No route without a snapshot of the network",
             Self::NoUsableChannel => "No channel is usable to send over now",
             Self::NothingToSend => "Nothing can be sent on chain at this fee rate",
             Self::OnchainAmountOverMaximum { .. } => {
@@ -727,11 +729,22 @@ impl WalletProblem {
                 "The payee takes no whole number of satoshis from `min_msat` to `max_msat`."
             }
             Self::SendAllNothing => "Under one satoshi can be sent; receive more first.",
-            Self::NoSnapshot => {
+            Self::NoSnapshot {
+                bound_exceeded: false,
+            } => {
                 "The wallet could not fetch its first snapshot of the network from its RGS server, \
                  and found no route on the invoice's route hints alone. Ask again once the server \
                  answers; if the hints reach the payee, the fee limit or the channel's balance may \
                  be why."
+            }
+            Self::NoSnapshot {
+                bound_exceeded: true,
+            } => {
+                "The wallet refused its first snapshot of the network because it is larger than \
+                 the wallet accepts, and found no route on the invoice's route hints alone. Check \
+                 that the RGS URL names a Rapid Gossip Sync server; asking again will not help \
+                 while it serves the same snapshot. If the hints reach the payee, the fee limit or \
+                 the channel's balance may be why."
             }
             Self::NothingToSend => {
                 "The wallet has no confirmed, unlocked funds that cover a dust-sized output and \
@@ -965,7 +978,6 @@ impl WalletProblem {
             | Self::NoChannel
             | Self::NoChannelToClose
             | Self::NoQuotes
-            | Self::NoSnapshot
             | Self::NoUsableChannel
             | Self::NothingToSend
             | Self::OnchainOnly
@@ -1056,6 +1068,15 @@ impl WalletProblem {
             ],
             Self::MethodUnsupported { method } => vec![("method", method_code(*method).into())],
             Self::MultipleChannels { count } => vec![("count", (*count).into())],
+            Self::NoSnapshot { bound_exceeded } => vec![(
+                "reason",
+                if *bound_exceeded {
+                    "bound_exceeded"
+                } else {
+                    "unavailable"
+                }
+                .into(),
+            )],
             Self::OnchainAmountOverMaximum { max } => {
                 vec![("max_msat", msat(Msat::from(*max)))]
             }
@@ -1162,7 +1183,7 @@ impl WalletProblem {
             | Self::NoChannel
             | Self::NoChannelToClose
             | Self::NoQuotes
-            | Self::NoSnapshot
+            | Self::NoSnapshot { .. }
             | Self::NoUsableChannel
             | Self::NothingToSend
             | Self::OnchainAmountOverMaximum { .. }
@@ -1719,7 +1740,9 @@ fn pay_problem(error: &PayError) -> WalletProblem {
         PayError::FailStopped { .. } => WalletProblem::FailStopped,
         PayError::Kv(_) | PayError::RecordFailed { .. } => WalletProblem::RecordFailed,
         PayError::NoChannel { .. } => WalletProblem::NoChannel,
-        PayError::NoSnapshot { .. } => WalletProblem::NoSnapshot,
+        PayError::NoSnapshot { source, .. } => WalletProblem::NoSnapshot {
+            bound_exceeded: matches!(source, NodeError::GossipUpdateBoundExceeded(_)),
+        },
         PayError::NotRunning { .. } | PayError::ReadShutdown { .. } | PayError::Shutdown { .. } => {
             WalletProblem::Stopping
         }
@@ -3103,6 +3126,8 @@ mod tests {
         let details = Problem::from(error).details();
         assert_eq!(details.status, 503);
         assert_eq!(details.kind, "/problems/no-snapshot");
+        assert_eq!(details.fields.get("reason"), Some(&json!("unavailable")));
+        assert!(details.detail.contains("Ask again once the server answers"));
         assert_eq!(
             details.causes,
             vec![
@@ -3112,6 +3137,43 @@ mod tests {
                     "07".repeat(32)
                 ),
                 NodeError::GossipUpdateTimeout.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_send_with_bound_rejected_snapshot_does_not_advise_waiting_for_the_server() {
+        let bound_err = tender_node::GraphSyncBoundError::SnapshotTooLarge {
+            actual: None,
+            max: 15_728_640,
+        };
+        let error = PayError::NoSnapshot {
+            payment_hash: tender_node::PaymentHash([8; 32]),
+            max_fee: tender_core::fee_limit::MaxRoutingFee(Msat(1)),
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            source: NodeError::GossipUpdateBoundExceeded(bound_err),
+        };
+        let details = Problem::from(error).details();
+        assert_eq!(details.status, 503);
+        assert_eq!(details.kind, "/problems/no-snapshot");
+        assert_eq!(details.fields.get("reason"), Some(&json!("bound_exceeded")));
+        assert!(!details.detail.contains("Ask again once the server answers"));
+        assert!(!details.detail.contains("configured RGS limits"));
+        assert!(details.detail.contains("larger than the wallet accepts"));
+        assert!(
+            details
+                .detail
+                .contains("Check that the RGS URL names a Rapid Gossip Sync server")
+        );
+        assert_eq!(
+            details.causes,
+            vec![
+                format!(
+                    "sending payment {} within 1 msat of routing fees: no route on the invoice's \
+                     route hints alone, and no snapshot of the network from http://127.0.0.1:1",
+                    "08".repeat(32)
+                ),
+                NodeError::GossipUpdateBoundExceeded(bound_err).to_string(),
             ]
         );
     }

@@ -15,28 +15,29 @@ use tender_node::{
     Currency, CursorError, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, Destination,
     DuplicateSend, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl,
     ExactAmount, FINALIZATION_DEPTH, FailStop, FailStopCause, FailStopOperation, FailStopRecord,
-    FailedBack, FeePriority, FeeRate, FeeSelection, Found, HeldCoin, HeldPart, InvalidCursorCause,
-    Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd, InvoiceEntry, InvoiceEntryError,
-    InvoiceError, InvoicePage, InvoiceState, InvoicesError, LeftOut, LightningSyncInterval,
-    LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
-    LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed, MaxActivityEntries,
-    MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate,
-    MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
-    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
-    NotNetwork, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainFeeEstimates,
-    OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused, OnchainSendActivityStatus,
-    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendSource,
-    OnchainSendState, OnchainSyncInterval, OnchainTierPreflight, OnchainTierQuote, PRUNE_BATCH,
-    PageNext, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError, Payable,
-    Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PreviewedRecoverySweep,
-    Priced, PublicKey, QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordAccess,
-    RecordDecodeError, RecoverError, RecoveredSweep, Refusal, ResolvedRate, RetrySet, RgsTimeout,
-    RgsUrl, Sat, SatPerKvb, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings,
-    SignedMsat, SignedSend, SignedSplice, SocketAddress, SocketAddressParseError,
-    SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError, StaticRemoteRecoveryReport,
-    StuckSendAfter, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks,
-    UserSpliceId, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr,
-    bip39, bitcoin, destination, ldk_network, receive_qr,
+    FailedBack, FeePriority, FeeRate, FeeSelection, Found, GraphSyncBoundError, HeldCoin, HeldPart,
+    InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd, InvoiceEntry,
+    InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError, LeftOut,
+    LightningSyncInterval, LnSendActivityStatus, LockReport, LockReportError, LogFilePath,
+    LogLevel, LogSink, LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed,
+    MaxActivityEntries, MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee,
+    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method,
+    Mnemonic, Msat, NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError,
+    NotExactAmount, NotFailedBack, NotMsat, NotNetwork, NotSendFailure, OnchainActivityStatus,
+    OnchainAmount, OnchainFeeEstimates, OnchainPayee, OnchainPayment, OnchainPreflight,
+    OnchainRefused, OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
+    OnchainSendReason, OnchainSendSource, OnchainSendState, OnchainSyncInterval,
+    OnchainTierPreflight, OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError,
+    ParseOrSemanticError, ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId,
+    PaymentSizes, PendingPart, Ppm, PreviewedRecoverySweep, Priced, PublicKey, QuoteRefusal,
+    RateRefused, Receivable, ReceiveError, RecordAccess, RecordDecodeError, RecoverError,
+    RecoveredSweep, Refusal, ResolvedRate, RetrySet, RgsLimits, RgsSyncStatus, RgsTimeout, RgsUrl,
+    Sat, SatPerKvb, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat,
+    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInActivityStatus,
+    SpliceInError, SpliceInFailure, StartError, StaticRemoteRecoveryReport, StuckSendAfter,
+    TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId,
+    VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin,
+    destination, ldk_network, receive_qr,
 };
 use tender_node::{
     Bolt11SendAllError, LnurlError, LnurlSendError, LnurlTransportError, NameHint,
@@ -596,7 +597,7 @@ fn lnurl_types_are_accessible() {
 }
 
 #[test]
-fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
+fn settings_and_rgs_types_are_accessible_from_tender_node_alone() {
     let address: SocketAddress = "127.0.0.1:9735".parse().unwrap();
     let node_id: PublicKey = "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
         .parse()
@@ -624,10 +625,18 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         lsp: Lsp { address, node_id },
         rgs_url,
         rgs_timeout: Some(RgsTimeout(NonZeroU64::new(30).unwrap())),
+        rgs_limits: RgsLimits {
+            max_channels: Some(28_671),
+            max_nodes: Some(7_167),
+            max_snapshot_bytes: Some(2_097_152),
+            max_feature_bytes: Some(256),
+            max_node_addresses: Some(4),
+        },
         network_graph_capacity: Some(NetworkGraphCapacity {
             nodes: 100,
             channels: 200,
         }),
+        persist_network_graph: true,
         our_to_self_delay: ToSelfDelay::new(ToSelfDelay::MIN).unwrap(),
         max_liquidity_fee: MaxLiquidityFee {
             proportional: Ppm(20_000),
@@ -643,7 +652,21 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         stuck_send_after: StuckSendAfter::default(),
     };
     assert_eq!(ldk_network(settings.network), bitcoin::Network::Regtest);
+    let status = RgsSyncStatus::Rejected(GraphSyncBoundError::TooManyNodes {
+        count: 8_000,
+        max: 7_167,
+    });
+    assert!(matches!(
+        status,
+        RgsSyncStatus::Rejected(GraphSyncBoundError::TooManyNodes {
+            count: 8_000,
+            max: 7_167,
+        })
+    ));
+}
 
+#[test]
+fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     let mnemonic = Mnemonic::from_entropy(&[0_u8; 16]).unwrap();
     let _entropy: NodeEntropy = mnemonic.entropy();
     let store_id: Result<VssStoreId, VssStoreIdError> = mnemonic.vss_store_id(Network::Regtest);

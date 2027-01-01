@@ -247,10 +247,12 @@ impl Config {
                 },
                 rgs_url: self.rgs_url,
                 rgs_timeout: None,
+                rgs_limits: tender_node::RgsLimits::default(),
                 network_graph_capacity: self
                     .graph_capacity_nodes
                     .zip(self.graph_capacity_channels)
                     .map(|(nodes, channels)| NetworkGraphCapacity { nodes, channels }),
+                persist_network_graph: true,
                 our_to_self_delay: ToSelfDelay::default(),
                 max_liquidity_fee: MaxLiquidityFee {
                     proportional: self
@@ -363,10 +365,12 @@ mod tests {
                 },
                 rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
                 rgs_timeout: None,
+                rgs_limits: tender_node::RgsLimits::default(),
                 network_graph_capacity: Some(NetworkGraphCapacity {
                     nodes: 1000,
                     channels: 4000,
                 }),
+                persist_network_graph: true,
                 our_to_self_delay: ToSelfDelay::default(),
                 max_liquidity_fee: MaxLiquidityFee {
                     proportional: Ppm(50_000),

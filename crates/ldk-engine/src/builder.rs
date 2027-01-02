@@ -38,7 +38,7 @@ use lightning::util::persist::{
     CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE, CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
 };
 use lightning::util::ser::ReadableArgs;
-use lightning::util::sweep::OutputSweeper;
+use lightning::util::sweep::{OutputSweeper, SweepFeePercent, SweepFeePolicy};
 use lightning_rapid_gossip_sync::GraphSyncBounds;
 #[cfg(feature = "storage-vss")]
 use vss_client::headers::VssHeaderProvider;
@@ -451,6 +451,7 @@ pub struct NodeBuilder {
     pathfinding_scores_sync_config: Option<PathfindingScoresSyncConfig>,
     network_graph_capacity: Option<NetworkGraphCapacity>,
     close_bump_config: CloseBumpConfig,
+    sweep_config: SweepConfig,
     fail_stop_handler: Option<FailStopHandler>,
 }
 
@@ -459,6 +460,26 @@ pub struct NodeBuilder {
 struct NetworkGraphCapacity {
     nodes: usize,
     channels: usize,
+}
+
+/// Fee policy bounding automatic `OutputSweeper` sweeps of closed-channel outputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SweepConfig {
+    /// Maximum feerate in sat/kWu for automatic `OutputSweeper` sweeps, or `None` for uncapped.
+    /// Values below LDK's 253 sat/kWu floor are raised to the floor.
+    pub max_fee_rate_sat_per_kwu: Option<u32>,
+    /// Validated maximum share (`1..=99`%) of a fresh sweep batch's input value its fee may
+    /// consume, or `None` for uncapped.
+    pub max_fee_percent: Option<SweepFeePercent>,
+}
+
+impl From<SweepConfig> for SweepFeePolicy {
+    fn from(config: SweepConfig) -> Self {
+        Self {
+            max_feerate_sat_per_1000_weight: config.max_fee_rate_sat_per_kwu,
+            max_fee_percent: config.max_fee_percent,
+        }
+    }
 }
 
 pub use self::NodeBuilder as Builder;
@@ -488,6 +509,7 @@ impl NodeBuilder {
             pathfinding_scores_sync_config,
             network_graph_capacity: None,
             close_bump_config: CloseBumpConfig::default(),
+            sweep_config: SweepConfig::default(),
             fail_stop_handler: None,
         }
     }
@@ -535,6 +557,12 @@ impl NodeBuilder {
     /// Configures fee-bumping limits for unilateral channel closes and HTLC claims.
     pub fn set_close_bump_config(&mut self, config: CloseBumpConfig) -> &mut Self {
         self.close_bump_config = config;
+        self
+    }
+
+    /// Configures fee limits for automatic `OutputSweeper` sweeps of closed-channel outputs.
+    pub fn set_sweep_config(&mut self, config: SweepConfig) -> &mut Self {
+        self.sweep_config = config;
         self
     }
 
@@ -1093,6 +1121,7 @@ impl NodeBuilder {
             self.pathfinding_scores_sync_config.as_ref(),
             self.network_graph_capacity,
             self.close_bump_config,
+            self.sweep_config,
             seed_bytes,
             runtime,
             logger,
@@ -1111,6 +1140,7 @@ fn build_with_store_internal(
     pathfinding_scores_sync_config: Option<&PathfindingScoresSyncConfig>,
     network_graph_capacity: Option<NetworkGraphCapacity>,
     close_bump_config: CloseBumpConfig,
+    sweep_config: SweepConfig,
     seed_bytes: [u8; 64],
     runtime: Arc<Runtime>,
     logger: Arc<Logger>,
@@ -1985,10 +2015,10 @@ fn build_with_store_internal(
     ));
 
     let output_sweeper = match sweeper_bytes_res {
-        Ok(output_sweeper) => Arc::new(output_sweeper),
+        Ok(output_sweeper) => output_sweeper,
         Err(e) => {
             if e.kind() == std::io::ErrorKind::NotFound {
-                Arc::new(OutputSweeper::new(
+                OutputSweeper::new(
                     channel_manager.current_best_block(),
                     Arc::clone(&tx_broadcaster),
                     Arc::clone(&fee_estimator),
@@ -1997,7 +2027,7 @@ fn build_with_store_internal(
                     Arc::clone(&keys_manager),
                     Arc::clone(&kv_store),
                     Arc::clone(&logger),
-                ))
+                )
             } else {
                 log_error!(
                     logger,
@@ -2008,6 +2038,7 @@ fn build_with_store_internal(
             }
         }
     };
+    let output_sweeper = Arc::new(output_sweeper.with_fee_policy(sweep_config.into()));
 
     // The wallet drops the facts it recorded for a channel once that channel is not live
     // anymore, and records on start what a live channel's producers never reported. Both need the
@@ -3088,5 +3119,433 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(stored, corrupt);
+    }
+
+    #[test]
+    fn sweep_config_does_not_cap_close_bump_executor_output_spending_fee() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use bdk_wallet::chain::{BlockId, CheckPoint, ConfirmationBlockTime};
+        use bdk_wallet::Update;
+        use bitcoin::absolute::LockTime;
+        use bitcoin::constants::genesis_block;
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::secp256k1::ecdsa::Signature;
+        use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        use bitcoin::{
+            Amount, BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+            TxOut, Txid, WPubkeyHash, Witness,
+        };
+        use lightning::chain::chaininterface::{
+            ConfirmationTarget as LdkConfirmationTarget, FeeEstimator as _,
+        };
+        use lightning::chain::transaction::OutPoint as LdkOutPoint;
+        use lightning::chain::ClaimId;
+        use lightning::events::bump_transaction::BumpTransactionEvent;
+        use lightning::ln::chan_utils::{
+            ChannelPublicKeys, ChannelTransactionParameters,
+            CounterpartyChannelTransactionParameters, HTLCOutputInCommitment,
+        };
+        use lightning::ln::types::ChannelId;
+        use lightning::sign::{
+            ChannelDerivationParameters, ChannelSigner, HTLCDescriptor, SignerProvider,
+            SpendableOutputDescriptor, StaticPaymentOutputDescriptor,
+        };
+        use lightning::util::sweep::{SweepFeePercent, SweepHoldReason};
+        use lightning_types::features::ChannelTypeFeatures;
+        use lightning_types::payment::PaymentHash;
+
+        use super::SweepConfig;
+        use crate::balance::PendingSweepBalance;
+        use crate::config::EsploraSyncConfig;
+        use crate::fee_estimator::ConfirmationTarget;
+        use crate::wallet::close_bump::CloseBumpConfig;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = SpyNetworkGraphStore::new();
+        let entropy = NodeEntropy::from_seed_bytes([71; 64]);
+        let esplora_url = crate::fail_stop_tests::fake_esplora();
+        let esplora_cfg = EsploraSyncConfig {
+            background_sync_config: None,
+            ..EsploraSyncConfig::default()
+        };
+
+        let mut builder = NodeBuilder::new();
+        builder
+            .set_network(Network::Regtest)
+            .set_disable_lightning_connections(true)
+            .set_chain_source_esplora(esplora_url, Some(esplora_cfg))
+            .set_sweep_config(SweepConfig {
+                max_fee_rate_sat_per_kwu: Some(2_500),
+                max_fee_percent: Some(SweepFeePercent::new(30).unwrap()),
+            })
+            .set_close_bump_config(CloseBumpConfig {
+                max_fee_rate_sat_per_kwu: Some(25_000),
+                allow_above_limit_for_claimed_htlcs: false,
+            });
+        builder.set_runtime(rt.handle().clone()).unwrap();
+        let node = builder
+            .build_with_store_and_logger(entropy, store, Arc::new(Logger::new_log_facade()))
+            .unwrap();
+
+        node.fee_estimator.set_fee_rate_cache(HashMap::from([
+            (
+                ConfirmationTarget::Lightning(LdkConfirmationTarget::UrgentOnChainSweep),
+                FeeRate::from_sat_per_kwu(15_000),
+            ),
+            (
+                ConfirmationTarget::Lightning(LdkConfirmationTarget::OutputSpendingFee),
+                FeeRate::from_sat_per_kwu(12_500),
+            ),
+            (
+                ConfirmationTarget::Lightning(LdkConfirmationTarget::ChannelCloseMinimum),
+                FeeRate::from_sat_per_kwu(253),
+            ),
+        ]));
+
+        // OnchainFeeEstimator must remain uncapped by SweepConfig.
+        assert_eq!(
+            node.fee_estimator
+                .get_est_sat_per_1000_weight(LdkConfirmationTarget::OutputSpendingFee),
+            12_500
+        );
+
+        let secp = Secp256k1::new();
+        let keys_id = [0x11u8; 32];
+        let signer = node.keys_manager.derive_channel_signer(keys_id);
+        let payment_point = signer.pubkeys(&secp).payment_point;
+        let sweep_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::hash(&payment_point.serialize()));
+        let ch = ChannelId([0x22; 32]);
+        let sweep_desc =
+            SpendableOutputDescriptor::StaticPaymentOutput(StaticPaymentOutputDescriptor {
+                outpoint: LdkOutPoint {
+                    txid: Txid::from_byte_array([0x33; 32]),
+                    index: 0,
+                },
+                output: TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey: sweep_script,
+                },
+                channel_keys_id: keys_id,
+                channel_value_satoshis: 500_000,
+                channel_transaction_parameters: None,
+            });
+        rt.block_on(node.output_sweeper.track_spendable_outputs(
+            vec![sweep_desc],
+            Some(ch),
+            None,
+            true,
+            None,
+        ))
+        .unwrap();
+        rt.block_on(
+            node.output_sweeper
+                .regenerate_and_broadcast_spend_if_necessary(),
+        )
+        .unwrap();
+
+        let pending = node.list_balances().pending_balances_from_channel_closures;
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending[0],
+            PendingSweepBalance::PendingBroadcast {
+                channel_id: Some(id),
+                amount_satoshis: 100_000,
+                hold: Some(SweepHoldReason::FeeRateOverLimit {
+                    estimate_sat_per_1000_weight: 12_500,
+                    max_sat_per_1000_weight: 2_500,
+                }),
+            } if id == ch
+        ));
+
+        // Seed a confirmed 500,000 sat UTXO in the on-chain wallet for the HTLC timeout claim.
+        let addr = rt.block_on(node.wallet.get_new_address()).unwrap();
+        let fund_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x44; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(500_000),
+                script_pubkey: addr.script_pubkey(),
+            }],
+        };
+        let mut graph = bdk_wallet::chain::TxGraph::default();
+        let _ = graph.insert_tx(fund_tx.clone());
+        let anchor = ConfirmationBlockTime {
+            block_id: BlockId {
+                height: 100,
+                hash: BlockHash::from_byte_array([0x45; 32]),
+            },
+            confirmation_time: 1_700_000_000,
+        };
+        let _ = graph.insert_anchor(fund_tx.compute_txid(), anchor);
+        let cp = CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis_block(Network::Regtest).block_hash(),
+        })
+        .insert(anchor.block_id);
+        rt.block_on(node.wallet.apply_update(Update {
+            tx_update: graph.into(),
+            chain: Some(cp),
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let pk =
+            |b: u8| PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[b; 32]).unwrap());
+        let params = ChannelTransactionParameters {
+            holder_pubkeys: signer.pubkeys(&secp).clone(),
+            holder_selected_contest_delay: 144,
+            is_outbound_from_holder: true,
+            counterparty_parameters: Some(CounterpartyChannelTransactionParameters {
+                pubkeys: ChannelPublicKeys {
+                    funding_pubkey: pk(10),
+                    revocation_basepoint: pk(11).into(),
+                    payment_point: pk(12),
+                    delayed_payment_basepoint: pk(13).into(),
+                    htlc_basepoint: pk(14).into(),
+                },
+                selected_contest_delay: 144,
+            }),
+            funding_outpoint: Some(LdkOutPoint {
+                txid: Txid::from_byte_array([0x55; 32]),
+                index: 0,
+            }),
+            splice_parent_funding_txid: None,
+            channel_type_features: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+            channel_value_satoshis: 500_000,
+        };
+        let dummy_sig = Signature::from_compact(&[1u8; 64]).unwrap();
+        let htlc_event = BumpTransactionEvent::HTLCResolution {
+            channel_id: ch,
+            counterparty_node_id: pk(2),
+            claim_id: ClaimId([0x66; 32]),
+            target_feerate_sat_per_1000_weight: 12_500,
+            htlc_descriptors: vec![HTLCDescriptor {
+                channel_derivation_parameters: ChannelDerivationParameters {
+                    value_satoshis: 500_000,
+                    keys_id,
+                    transaction_parameters: params,
+                },
+                commitment_txid: Txid::from_byte_array([0x67; 32]),
+                per_commitment_number: 1,
+                per_commitment_point: pk(15),
+                feerate_per_kw: 0,
+                htlc: HTLCOutputInCommitment {
+                    offered: true,
+                    amount_msat: 200_000_000,
+                    cltv_expiry: 200,
+                    payment_hash: PaymentHash([0x68; 32]),
+                    transaction_output_index: Some(0),
+                },
+                preimage: None,
+                counterparty_sig: dummy_sig,
+            }],
+            tx_lock_time: LockTime::ZERO,
+        };
+
+        rt.block_on(
+            node.close_bump_executor
+                .handle_event(&htlc_event, &node.chain_monitor, 100),
+        );
+        let pkg = rt
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), node.tx_broadcaster.next_package())
+                    .await
+            })
+            .expect("HTLC timeout claim must broadcast unaffected by SweepConfig");
+        let txs = pkg.into_sorted_transactions();
+        assert_eq!(txs.len(), 1);
+        let tx = &txs[0];
+        let total_in_sat = 500_000u64 + 200_000u64;
+        let total_out_sat: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        let fee_sat = total_in_sat - total_out_sat;
+        let actual_rate_kwu = fee_sat * 1000 / tx.weight().to_wu();
+        assert!(
+            actual_rate_kwu >= 11_000,
+            "HTLC timeout claim should bid ~50 sat/vB (12_500 sat/kWu), unaffected by 10 sat/vB SweepConfig; got {actual_rate_kwu} sat/kWu"
+        );
+    }
+
+    #[test]
+    fn output_sweeper_persists_deferred_output_and_sweeps_after_restart_with_raised_config() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::secp256k1::Secp256k1;
+        use bitcoin::{Amount, FeeRate, Network, ScriptBuf, TxOut, Txid, WPubkeyHash};
+        use lightning::chain::chaininterface::ConfirmationTarget as LdkConfirmationTarget;
+        use lightning::chain::transaction::OutPoint as LdkOutPoint;
+        use lightning::ln::types::ChannelId;
+        use lightning::sign::{
+            ChannelSigner, SignerProvider, SpendableOutputDescriptor, StaticPaymentOutputDescriptor,
+        };
+        use lightning::util::sweep::{SweepFeePercent, SweepHoldReason};
+
+        use super::SweepConfig;
+        use crate::balance::PendingSweepBalance;
+        use crate::config::EsploraSyncConfig;
+        use crate::fee_estimator::ConfirmationTarget;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = SpyNetworkGraphStore::new();
+        let entropy = NodeEntropy::from_seed_bytes([72; 64]);
+        let esplora_url = crate::fail_stop_tests::fake_esplora();
+        let esplora_cfg = EsploraSyncConfig {
+            background_sync_config: None,
+            ..EsploraSyncConfig::default()
+        };
+
+        let ch = ChannelId([0x88; 32]);
+        {
+            let mut builder = NodeBuilder::new();
+            builder
+                .set_network(Network::Regtest)
+                .set_disable_lightning_connections(true)
+                .set_chain_source_esplora(esplora_url.clone(), Some(esplora_cfg.clone()))
+                .set_sweep_config(SweepConfig {
+                    max_fee_rate_sat_per_kwu: Some(2_500),
+                    max_fee_percent: Some(SweepFeePercent::new(30).unwrap()),
+                });
+            builder.set_runtime(rt.handle().clone()).unwrap();
+            let node = builder
+                .build_with_store_and_logger(
+                    entropy,
+                    store.clone(),
+                    Arc::new(Logger::new_log_facade()),
+                )
+                .unwrap();
+
+            node.fee_estimator.set_fee_rate_cache(HashMap::from([(
+                ConfirmationTarget::Lightning(LdkConfirmationTarget::OutputSpendingFee),
+                FeeRate::from_sat_per_kwu(12_500),
+            )]));
+
+            let secp = Secp256k1::new();
+            let keys_id = [0x89u8; 32];
+            let signer = node.keys_manager.derive_channel_signer(keys_id);
+            let payment_point = signer.pubkeys(&secp).payment_point;
+            let script_pubkey =
+                ScriptBuf::new_p2wpkh(&WPubkeyHash::hash(&payment_point.serialize()));
+            let desc =
+                SpendableOutputDescriptor::StaticPaymentOutput(StaticPaymentOutputDescriptor {
+                    outpoint: LdkOutPoint {
+                        txid: Txid::from_byte_array([0x8a; 32]),
+                        index: 0,
+                    },
+                    output: TxOut {
+                        value: Amount::from_sat(100_000),
+                        script_pubkey,
+                    },
+                    channel_keys_id: keys_id,
+                    channel_value_satoshis: 500_000,
+                    channel_transaction_parameters: None,
+                });
+
+            rt.block_on(node.output_sweeper.track_spendable_outputs(
+                vec![desc],
+                Some(ch),
+                None,
+                true,
+                None,
+            ))
+            .unwrap();
+            rt.block_on(
+                node.output_sweeper
+                    .regenerate_and_broadcast_spend_if_necessary(),
+            )
+            .unwrap();
+
+            let pending = node.list_balances().pending_balances_from_channel_closures;
+            assert_eq!(pending.len(), 1);
+            assert!(matches!(
+                pending[0],
+                PendingSweepBalance::PendingBroadcast {
+                    channel_id: Some(id),
+                    amount_satoshis: 100_000,
+                    hold: Some(SweepHoldReason::FeeRateOverLimit {
+                        estimate_sat_per_1000_weight: 12_500,
+                        max_sat_per_1000_weight: 2_500,
+                    }),
+                } if id == ch
+            ));
+            let bcast = rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(50),
+                    node.tx_broadcaster.next_package(),
+                )
+                .await
+            });
+            assert!(bcast.is_err(), "deferred sweep must not broadcast");
+        }
+
+        // Restart from the persisted store with a raised SweepConfig.
+        let mut builder2 = NodeBuilder::new();
+        builder2
+            .set_network(Network::Regtest)
+            .set_disable_lightning_connections(true)
+            .set_chain_source_esplora(esplora_url, Some(esplora_cfg))
+            .set_sweep_config(SweepConfig {
+                max_fee_rate_sat_per_kwu: Some(15_000),
+                max_fee_percent: Some(SweepFeePercent::new(30).unwrap()),
+            });
+        builder2.set_runtime(rt.handle().clone()).unwrap();
+        let node2 = builder2
+            .build_with_store_and_logger(entropy, store, Arc::new(Logger::new_log_facade()))
+            .unwrap();
+
+        node2.fee_estimator.set_fee_rate_cache(HashMap::from([(
+            ConfirmationTarget::Lightning(LdkConfirmationTarget::OutputSpendingFee),
+            FeeRate::from_sat_per_kwu(12_500),
+        )]));
+
+        let pending_before = node2.list_balances().pending_balances_from_channel_closures;
+        assert_eq!(pending_before.len(), 1);
+        assert!(matches!(
+            pending_before[0],
+            PendingSweepBalance::PendingBroadcast {
+                channel_id: Some(id),
+                amount_satoshis: 100_000,
+                hold: None,
+            } if id == ch
+        ));
+
+        rt.block_on(
+            node2
+                .output_sweeper
+                .regenerate_and_broadcast_spend_if_necessary(),
+        )
+        .unwrap();
+
+        let pending_after = node2.list_balances().pending_balances_from_channel_closures;
+        assert_eq!(pending_after.len(), 1);
+        assert!(matches!(
+            pending_after[0],
+            PendingSweepBalance::BroadcastAwaitingConfirmation {
+                channel_id: Some(id),
+                amount_satoshis: 100_000,
+                ..
+            } if id == ch
+        ));
+        let pkg = rt
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), node2.tx_broadcaster.next_package())
+                    .await
+            })
+            .expect("raised SweepConfig on restored sweeper must broadcast immediately");
+        assert_eq!(pkg.into_sorted_transactions().len(), 1);
     }
 }

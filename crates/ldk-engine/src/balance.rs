@@ -10,7 +10,7 @@ use bitcoin::{Amount, BlockHash, Txid};
 use lightning::chain::channelmonitor::{Balance as LdkBalance, BalanceSource};
 use lightning::ln::types::ChannelId;
 use lightning::sign::SpendableOutputDescriptor;
-use lightning::util::sweep::{OutputSpendStatus, TrackedSpendableOutput};
+use lightning::util::sweep::{OutputSpendStatus, SweepHoldReason, TrackedSpendableOutput};
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
 /// Details of the known available balances returned by [`Node::list_balances`].
@@ -322,6 +322,8 @@ pub enum PendingSweepBalance {
         channel_id: Option<ChannelId>,
         /// The amount, in satoshis, of the output being swept.
         amount_satoshis: u64,
+        /// The in-memory reason this unbroadcast output is currently held from sweeping, if any.
+        hold: Option<SweepHoldReason>,
     },
     /// A spending transaction has been generated and broadcast and is awaiting confirmation
     /// on-chain.
@@ -355,7 +357,10 @@ pub enum PendingSweepBalance {
 }
 
 impl PendingSweepBalance {
-    pub(crate) fn from_tracked_spendable_output(output_info: TrackedSpendableOutput) -> Self {
+    pub(crate) fn from_tracked_spendable_output(
+        output_info: TrackedSpendableOutput,
+        hold: Option<SweepHoldReason>,
+    ) -> Self {
         match output_info.status {
             OutputSpendStatus::PendingInitialBroadcast { .. } => {
                 let channel_id = output_info.channel_id;
@@ -363,6 +368,7 @@ impl PendingSweepBalance {
                 Self::PendingBroadcast {
                     channel_id,
                     amount_satoshis,
+                    hold,
                 }
             }
             OutputSpendStatus::PendingFirstConfirmation {

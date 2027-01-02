@@ -181,6 +181,7 @@ fn swept(
         | PendingSweepBalance::PendingBroadcast {
             channel_id,
             amount_satoshis,
+            ..
         } => (channel_id, amount_satoshis),
     };
     ChannelClaim {
@@ -1337,6 +1338,7 @@ mod tests {
         PendingSweepBalance::PendingBroadcast {
             channel_id: Some(closed()),
             amount_satoshis: OWED,
+            hold: None,
         }
     }
 
@@ -1669,6 +1671,7 @@ mod tests {
             PendingSweepBalance::PendingBroadcast {
                 channel_id: None,
                 amount_satoshis,
+                hold: None,
             },
         ]
         .map(|sweep| Stage {

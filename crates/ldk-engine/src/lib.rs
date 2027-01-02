@@ -116,7 +116,7 @@ pub use bip39;
 pub use bitcoin;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Address, Amount, BlockHash, FeeRate, Network, Txid};
-pub use builder::{BuildError, Builder};
+pub use builder::{BuildError, Builder, SweepConfig};
 use chain::ChainSource;
 pub use close_channel::CloseChannelError;
 use config::{
@@ -173,6 +173,7 @@ use lightning::util::persist::{
     KVStore, PageToken, PaginatedListResponse, CHANNEL_MANAGER_PERSISTENCE_KEY,
     CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE, CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
 };
+pub use lightning::util::sweep::{InvalidSweepFeePercent, SweepFeePercent, SweepHoldReason};
 use lightning::util::wallet_utils::ConfirmedUtxo;
 use lightning_background_processor::{
     process_events_async_with_options, BackgroundProcessorOptions,
@@ -3987,9 +3988,9 @@ impl Node {
 
         let pending_balances_from_channel_closures = self
             .output_sweeper
-            .tracked_spendable_outputs()
+            .tracked_spendable_outputs_with_holds()
             .into_iter()
-            .map(PendingSweepBalance::from_tracked_spendable_output)
+            .map(|(output, hold)| PendingSweepBalance::from_tracked_spendable_output(output, hold))
             .collect();
 
         BalanceDetails {

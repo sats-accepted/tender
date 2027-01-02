@@ -915,13 +915,23 @@ earlier can already read the deposit and raise its `splice_in_held` or
 - A cooperative close the LSP does not finish ends in a force-close. The event
   that reports the close names how it actually ended.
 - While a force-close or a claim of an HTLC cannot broadcast for want of
-  confirmed coins, the balance reports the deposit it needs: the least that
-  lets it broadcast, the amount that broadcasts it at the target rate, and the
-  unconfirmed coins already arriving. The figures go once it can broadcast.
-  When several claims wait at once, the least amount covers only the first.
+  confirmed coins, the balance reports an advisory deposit estimate (Failure
+  modes): the least that lets it broadcast, the amount that broadcasts it at
+  the rate the close and claim planner would reach, and the unconfirmed coins
+  already arriving. The planner decides whether a claim needs coins at all, and
+  closed-form weight and fee arithmetic sizes the deposit. The inputs are open
+  bump claims, the channel monitor, fee estimates and eligible coins, so the
+  figures are the same before and after a restart. When several claims wait at
+  once, the least amount covers only the first.
+- Before a force-close commitment confirms, the estimate counts the inbound
+  HTLCs whose preimage the wallet holds: they add to the commitment's weight,
+  price it urgently and let it exceed the fee limit by their share, as in the
+  close planner, and the recommended amount also holds back the fee of their
+  later claim.
 - A force-close made while the channel's open or latest splice is unconfirmed
   cannot confirm until that transaction does (spec 00, Failure modes). The
-  reported deposit is still what its child transaction needs.
+  reported deposit still estimates what its child transaction needs, counting
+  the fees of the unconfirmed splice rounds it replaces (Failure modes).
 
 ### Records and restarts
 
@@ -1297,6 +1307,7 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | A splice-in or on-chain send record cannot be decoded | The node still starts and `/balance` still answers. Any request naming an unreadable send by `id` (read, retry or bump) answers `500` naming the record, blocking duplicate sends on an ambiguous record, and a live splice-in whose record is missing or cannot be decoded, or any undecodable splice-in record (which may be a negotiation not yet in `splice_details`), shows in `uncounted`, not `pending`. Unlocked-splice checks still read LDK's pending splices. The duplicate scan for requests under another `id` skips unreadable records | Custody unaffected. Ambiguous sends are blocked rather than retried |
 | The LSP disconnects after receiving the wallet's `closing_signed` and broadcasts the cooperative close (traced in source, not reproduced) | LDK forgets its closing signature on disconnect and keeps listing the channel as closing while the on-chain wallet may already list the payout (External evidence). `uncounted` stays true while the channel is listed as closing so the payout is not double-counted | The wallet's, on chain once the close confirms |
 | The wallet closes the channel by force, as LDK does when a payment it sent is past its expiry and the LSP is gone | The channel's funds leave `spendable_msat` and stay behind `uncounted` until a commitment confirms. The wallet broadcasts its own once it has confirmed coins to pay for it, and without any it waits for a deposit or for the LSP's commitment (spec 00, Channel type). Once the wallet's confirms, its output is `closing` with an `unlock_height` the LSP's `to_self_delay` away, then the sweep's coins as in the row below. Payments that were on the channel stay behind `uncounted`. If the LSP's confirms instead, it is as the row below | The wallet's. Spec 00's Failure modes say what is at risk while the close waits |
+| The deposit estimate differs from what the close or claim planner needs (known limitation) | A splice round whose fee the wallet cannot calculate counts as paying none, so the estimate can be too low. Where a splice round's fee is so large against the fee limit that only a child with several inputs could replace it, no deposit may be asked. The estimate ignores the coins of a claim's own superseded bump and coins of a timeout claim that a preimage claim may take, so it can ask for a deposit the planner does not need. A live HTLC claim beside an uncovered sibling may take a deposit first. Several small unconfirmed deposits are summed before their input fees, so `covered_by_unconfirmed` can read true for one block. The planner enforces exact weights, fee limits and replacement floors regardless | The wallet's. No custody or fee-limit effect |
 | The LSP closes the channel by force | `uncounted` until its commitment is six blocks deep. Then `closing` with no `unlock_height` (and `held` if deferred by the sweep fee limits) until LDK's sweeper spends the output, within about 30 s unless it waits for fees to fall (above). Then the sweep's coins in `pending`, which wait as `no_channel` for the next channel. `uncounted` clears once the on-chain wallet has the sweep confirmed. Payments that were on the channel are behind `uncounted` | The wallet's, on chain |
 | The LSP's own transaction spends an output LDK's sweeper tracks, as it can when the wallet closed on a revoked state (or `tender recover` from another restored copy sweeps a deferred output; on the same node, `static_remote_sweep.rs:526` skips outputs the sweeper tracks) (known limitation) | Because `OutputSweeper` registers each tracked output with `Filter` at intake and handles `PendingInitialBroadcast` confirmations cleanly without panicking, it observes the external spend both before and after a restart. Until that spend confirms (or the sweeper builds its own), `pending_msat` still counts the output as `closing` (with any `held` reason). Once confirmed, it exits `closing`; for a counterparty spend that pays the wallet nothing, `uncounted` stays true until the transaction is 4,038 blocks deep, about four weeks, as LDK tracks the output that long (External evidence) | The LSP's on a revoked close; the wallet's on an external self-sweep |
 | A channel closes, or a splice locks, while the balance is read | It is read again, up to three times in all. A channel that changes across each is left out of both numbers, with `uncounted` true, until the next read | Unaffected |
@@ -1407,6 +1418,21 @@ earlier can already read the deposit and raise its `splice_in_held` or
 Checked 2026-12-25 (and `closing_negotiation_ready` on 2026-12-26) at pinned
 fork `b050555cf` (paths under `lightning/src/` unless noted).
 
+- **Pending HTLCs before a commitment confirms** (checked 2027-01-02 at
+  `32384f445`). `ChannelMonitor::get_claimable_balances` lists an offered HTLC
+  as `MaybeTimeoutClaimableHTLC` and an inbound one without a known preimage as
+  `MaybePreimageClaimableHTLC`. An inbound HTLC with a known preimage only adds
+  to `ClaimableOnChannelClose`'s amount
+  (`chain/channelmonitor.rs:3161-3209`). The fork's
+  `unconfirmed_holder_commitment` reads the holder commitment from the open
+  claim on the funding output, until a spend of that output is in the chain
+  (`:3443-3474`, `chain/onchaintx.rs:756-774`). It reports the non-dust HTLC
+  count, the inbound amounts with a known preimage, and the signed weight with
+  a holder signature of maximal length (`chain/package.rs:682-696`). A later
+  holder update is applied to the monitor but leaves the claim unchanged. A
+  zero-fee channel queues no HTLC claim until its commitment confirms
+  (`:4150-4161`). Its commitment carries a shared P2A output
+  (`ln/chan_utils.rs:1953-1961`).
 - **Claims precede delisting** (checked 2026-12-29 at `750a731ba`). When a
   channel monitor force-closes on its own, `block_confirmed` generates the
   holder claims (`chain/channelmonitor.rs:6104-6118`), queues

@@ -1387,11 +1387,14 @@ impl Node {
     /// Returns confirmed on-chain funds needed before waiting force-close or HTLC claim
     /// transactions can broadcast.
     ///
-    /// Returns `None` when no uncovered claim needs additional coins, all waiting closes belong to
-    /// `trusted_peers_no_reserve` counterparties, pending HTLCs are worth less than their claim
-    /// fee, the node is fail-stopped, open claims cannot be read, or no deposit can satisfy the
-    /// configured fee cap. Answers from cached inputs and monitor state even when the node is not
-    /// running.
+    /// Returns `None` when no uncovered claim needs additional coins, no deposit would let a
+    /// claim build within the fee limits, all waiting closes belong to `trusted_peers_no_reserve`
+    /// counterparties, pending HTLCs are worth less than their claim fee, the node is
+    /// fail-stopped, or open claims cannot be read.
+    ///
+    /// The close planner decides whether a deposit is needed and closed-form weight and fee
+    /// arithmetic sizes it, from open bump claims, monitor state, fee estimates, and wallet UTXOs,
+    /// even when the node is not running.
     ///
     /// When multiple waiting claims exist simultaneously, a single deposited coin only guarantees
     /// the first claim broadcasts until its change confirms; this method continues reporting

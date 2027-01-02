@@ -231,7 +231,7 @@ questions).
   while it runs, across restarts too, so a deposit made later gets the close
   out once it has confirmed, meets the replacement floor under the fee ceiling,
   and the wallet has synced it (External evidence). While it waits, the balance
-  names the deposit it needs (spec 03, Closing the channel).
+  estimates the deposit it needs (spec 03, Closing the channel).
 - The user can close the channel, to leave the LSP or when the LSP does not
   answer: cooperatively, or by force-close, which is refused on a store whose
   freshness is not proven (spec 06, Closes the user asks for).
@@ -1083,8 +1083,9 @@ checked on the date in External evidence.
     `src/wallet/close_bump/planner.rs`).
   - `Node::close_bump_status` returns `Option<CloseBumpFundingNeeded>`
     (`min_sat`, `recommended_sat`, `unconfirmed_coins_sat`) read-only from
-    cached `BumpTransactionEvent` inputs, monitor state, and the planner
-    without mutating wallet state or pruning cached inputs
+    open bump claims, monitor state, fee estimates, and eligible wallet UTXOs,
+    using the planner and closed-form weight and fee arithmetic without
+    mutating wallet state
     (`src/lib.rs`, `src/wallet/close_bump/{mod,planner}.rs`).
 - **Why pinned past LDK Node 0.7.x** (checked 2026-11-16 and 2026-11-22):
   LDK Node 0.7.1 lacks zero-fee commitments (`ldk-node#987`), classified splice

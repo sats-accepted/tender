@@ -11,36 +11,37 @@ use tender_node::{
     ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpCheck,
     BumpEnd, BumpOnchainError, BumpOnchainReason, CashuRequest, ChainQuery, ChainRequestError,
     Channel, ChannelId, CheckpointSummary, CloseAccepted, CloseActivityStatus, CloseChannelError,
-    CloseError, CloseFundingNeeded, CloseMode, ClosingType, CorruptMetaError, CorruptRowError,
-    CreationError, Currency, CursorError, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation,
-    Destination, DuplicateSend, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency,
-    EsploraUrl, ExactAmount, FINALIZATION_DEPTH, FailStop, FailStopCause, FailStopOperation,
-    FailStopRecord, FailedBack, FeePriority, FeeRate, FeeSelection, FollowBumpError,
-    FollowOnchainError, Found, GraphSyncBoundError, HeldCoin, HeldPart, InvalidCursorCause,
-    Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd, InvoiceEntry, InvoiceEntryError,
-    InvoiceError, InvoicePage, InvoiceState, InvoicesError, LeftOut, LightningSyncInterval,
-    LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
-    LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed, MaxActivityEntries,
-    MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate,
-    MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
-    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
-    NotNetwork, NotReason, NotSendFailure, OnchainActivityStatus, OnchainAmount,
-    OnchainFeeEstimates, OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused,
-    OnchainSendActivityStatus, OnchainSendEnd, OnchainSendError, OnchainSendFailure, OnchainSendId,
-    OnchainSendReason, OnchainSendSource, OnchainSendState, OnchainSyncInterval,
-    OnchainTierPreflight, OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError,
-    ParseOrSemanticError, ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId,
-    PaymentSizes, PendingPart, Ppm, PreviewedRecoverySweep, Priced, PublicKey, QuoteRefusal,
-    RateRefused, Reason, Receivable, ReceiveError, RecordAccess, RecordDecodeError, RecoverError,
-    RecoveredSweep, Refusal, ResolvedRate, RetrySet, RgsLimits, RgsSyncStatus, RgsTimeout, RgsUrl,
-    Sat, SatPerKvb, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat,
-    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInActivityStatus,
-    SpliceInError, SpliceInFailure, StartError, StaticRemoteRecoveryReport, StuckSendAfter,
-    Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks,
-    UserSpliceId, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr,
-    bip39, bitcoin, bump_baseline_txid, check_confirming_bump, core as tender_node_core,
-    destination, estimated_replacement_fee, ldk_network, parse_lnurl_target,
-    payable_from_destination, receive_qr,
+    CloseError, CloseFundingNeeded, CloseMode, ClosingHold, ClosingType, CorruptMetaError,
+    CorruptRowError, CreationError, Currency, CursorError, DEFAULT_EXPIRY_SECS, DecodeError,
+    DepositConfirmation, Destination, DuplicateSend, EntropyError, ErrorKind, EsploraLimits,
+    EsploraSyncConcurrency, EsploraUrl, ExactAmount, FINALIZATION_DEPTH, FailStop, FailStopCause,
+    FailStopOperation, FailStopRecord, FailedBack, FeePriority, FeeRate, FeeSelection,
+    FeeShareOutOfRange, FollowBumpError, FollowOnchainError, Found, GraphSyncBoundError, HeldCoin,
+    HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd,
+    InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError,
+    LeftOut, LightningSyncInterval, LnSendActivityStatus, LockReport, LockReportError, LogFilePath,
+    LogLevel, LogSink, LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed,
+    MaxActivityEntries, MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee,
+    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, MaxSweepFeeRate,
+    MaxSweepFeeShare, Method, Mnemonic, Msat, NamedRate, Network, NetworkGraphCapacity,
+    NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotFeeShare, NotMsat, NotNetwork,
+    NotReason, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainFeeEstimates,
+    OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused, OnchainSendActivityStatus,
+    OnchainSendEnd, OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason,
+    OnchainSendSource, OnchainSendState, OnchainSyncInterval, OnchainTierPreflight,
+    OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError, ParseOrSemanticError,
+    ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart,
+    Ppm, PreviewedRecoverySweep, Priced, PublicKey, QuoteRefusal, RateRefused, Reason, Receivable,
+    ReceiveError, RecordAccess, RecordDecodeError, RecoverError, RecoveredSweep, Refusal,
+    ResolvedRate, RetrySet, RgsLimits, RgsSyncStatus, RgsTimeout, RgsUrl, Sat, SatPerKvb, SatPerVb,
+    ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat, SignedSend, SignedSplice,
+    SocketAddress, SocketAddressParseError, SpliceInActivityStatus, SpliceInError, SpliceInFailure,
+    StartError, StaticRemoteRecoveryReport, StuckSendAfter, Subscription, TierQuoteOutcome,
+    ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId,
+    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin,
+    bump_baseline_txid, check_confirming_bump, core as tender_node_core, destination,
+    estimated_replacement_fee, ldk_network, parse_lnurl_target, payable_from_destination,
+    receive_qr,
 };
 use tender_node::{
     Bolt11SendAllError, LnurlError, LnurlSendError, LnurlTransportError, NameHint,
@@ -710,6 +711,8 @@ fn settings_and_rgs_types_are_accessible_from_tender_node_alone() {
         max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
         max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
         max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        max_sweep_fee_rate: MaxSweepFeeRate::default(),
+        max_sweep_fee_share: MaxSweepFeeShare::default(),
         max_close_fee_rate: MaxCloseFeeRate::default(),
         allow_close_fee_above_limit: true,
         max_activity_entries: MaxActivityEntries::default(),
@@ -727,6 +730,25 @@ fn settings_and_rgs_types_are_accessible_from_tender_node_alone() {
             max: 7_167,
         })
     ));
+
+    let err_range: Result<MaxSweepFeeShare, FeeShareOutOfRange> = MaxSweepFeeShare::new(0);
+    assert_eq!(err_range, Err(FeeShareOutOfRange { percent: 0 }));
+    let err_parse: Result<MaxSweepFeeShare, NotFeeShare> = "100".parse();
+    assert_eq!(err_parse, Err(NotFeeShare::OutOfRange { percent: 100 }));
+    for hold in [
+        ClosingHold::FeeOverLimit {
+            estimate: SatPerVb::new(50).unwrap(),
+            limit: MaxSweepFeeRate::default(),
+        },
+        ClosingHold::FeeOverShare {
+            fee: Msat(3_019_000),
+            max_share: MaxSweepFeeShare::default(),
+        },
+        ClosingHold::Uneconomic { fee: Msat(111_000) },
+    ] {
+        let unlocks = Unlocks::Released { held: Some(hold) };
+        assert!(matches!(unlocks, Unlocks::Released { held: Some(_) }));
+    }
 }
 
 #[test]

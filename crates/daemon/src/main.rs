@@ -512,6 +512,8 @@ mod tests {
                 max_splice_in_fee_rate: tender_node::MaxSpliceInFeeRate::default(),
                 max_onchain_send_fee_rate: tender_node::MaxOnchainSendFeeRate::default(),
                 max_splice_in_fee_share: tender_node::MaxSpliceInFeeShare::default(),
+                max_sweep_fee_rate: tender_node::MaxSweepFeeRate::default(),
+                max_sweep_fee_share: tender_node::MaxSweepFeeShare::default(),
                 max_close_fee_rate: tender_node::MaxCloseFeeRate::default(),
                 allow_close_fee_above_limit: true,
                 max_activity_entries: tender_node::MaxActivityEntries::default(),

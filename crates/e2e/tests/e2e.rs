@@ -1820,8 +1820,8 @@ fn embedded_settings(
 ) -> Result<tender_node::Settings, Box<dyn Error>> {
     use tender_node::{
         EsploraLimits, LogSink, MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee,
-        MaxOnchainSendFeeRate, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Settings, StuckSendAfter,
-        ToSelfDelay,
+        MaxOnchainSendFeeRate, MaxSpliceInFeeRate, MaxSpliceInFeeShare, MaxSweepFeeRate,
+        MaxSweepFeeShare, Settings, StuckSendAfter, ToSelfDelay,
     };
 
     Ok(Settings {
@@ -1849,6 +1849,8 @@ fn embedded_settings(
         max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
         max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
         max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        max_sweep_fee_rate: MaxSweepFeeRate::default(),
+        max_sweep_fee_share: MaxSweepFeeShare::default(),
         max_close_fee_rate: MaxCloseFeeRate::default(),
         allow_close_fee_above_limit: true,
         max_activity_entries: MaxActivityEntries::default(),

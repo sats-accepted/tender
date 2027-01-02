@@ -10,9 +10,9 @@ use tender_core::balance::{
     Balance, BalanceSnapshot, CloseFundingNeeded, LiveSpliceIn, PendingPart, UnconfirmedCoin,
     compute_balance, synced_at,
 };
-use tender_core::closing::{ChannelClaim, Claim, Listing};
+use tender_core::closing::{ChannelClaim, Claim, ClosingHold, Listing, MaxSweepFeeShare};
 use tender_core::error::ErrorKind;
-use tender_core::fee_rate::{Bid, FeeRate};
+use tender_core::fee_rate::{Bid, FeeRate, MaxSweepFeeRate, SatPerVb};
 use tender_core::outgoing::{Htlc, HtlcState, SendInFlight, SendStatus, StuckSendAfter};
 use tender_ldk_engine::bitcoin::{OutPoint, Txid};
 use tender_ldk_engine::lightning::chain::channelmonitor::BalanceSource;
@@ -26,7 +26,7 @@ use tender_ldk_engine::payment::{
 use tender_ldk_engine::{
     BalanceDetails, ChannelDetails, InboundHTLCDetails, InboundHTLCStateDetails, LightningBalance,
     Node, OutboundHTLCDetails, OutboundHTLCStateDetails, PendingSweepBalance, SpliceCandidate,
-    SpliceParameters, UserSpliceId,
+    SpliceParameters, SweepHoldReason, UserSpliceId,
 };
 use tokio::task::JoinError;
 
@@ -157,32 +157,82 @@ fn spending_txid(balance: &PendingSweepBalance) -> Option<Txid> {
     }
 }
 
+fn closing_hold(reason: SweepHoldReason) -> ClosingHold {
+    match reason {
+        SweepHoldReason::FeeRateOverLimit {
+            estimate_sat_per_1000_weight,
+            max_sat_per_1000_weight,
+        } => {
+            let estimate = FeeRate::from_sat_per_kwu(u64::from(estimate_sat_per_1000_weight))
+                .sat_per_vb_ceil();
+            // Floor with max(1) so 253 sat/kWu -> 1 sat/vB and estimate > limit holds strictly.
+            let limit_vb = (u64::from(max_sat_per_1000_weight) / 250).max(1);
+            #[expect(
+                clippy::expect_used,
+                reason = "limit_vb is clamped with .max(1) and SatPerVb::MIN is 1"
+            )]
+            let limit = MaxSweepFeeRate(
+                SatPerVb::new(limit_vb).expect("limit_vb is clamped to at least 1 sat/vB"),
+            );
+            ClosingHold::FeeOverLimit { estimate, limit }
+        }
+        SweepHoldReason::FeeShareOverLimit {
+            fee_sat,
+            max_percent,
+        } => {
+            #[expect(
+                clippy::expect_used,
+                reason = "SweepFeePercent and MaxSweepFeeShare both validate 1..=99"
+            )]
+            let max_share = MaxSweepFeeShare::new(max_percent.as_u8())
+                .expect("SweepFeePercent is validated in 1..=99");
+            ClosingHold::FeeOverShare {
+                fee: Msat::from(Sat(fee_sat)),
+                max_share,
+            }
+        }
+        SweepHoldReason::Uneconomic { fee_sat } => ClosingHold::Uneconomic {
+            fee: Msat::from(Sat(fee_sat)),
+        },
+    }
+}
+
 fn swept(
     balance: &PendingSweepBalance,
     settled: &BTreeSet<Txid>,
     listing: impl Fn(ChannelId) -> Listing,
 ) -> ChannelClaim<ChannelId> {
-    let claim = match spending_txid(balance) {
-        None => Claim::Unswept { hold: None },
-        Some(txid) if settled.contains(&txid) => Claim::Settled,
-        Some(_) => Claim::Swept,
-    };
-    let (channel, amount) = match *balance {
+    let (channel, amount, claim) = match *balance {
         PendingSweepBalance::AwaitingThresholdConfirmations {
             channel_id,
+            latest_spending_txid,
             amount_satoshis,
             ..
         }
         | PendingSweepBalance::BroadcastAwaitingConfirmation {
             channel_id,
+            latest_spending_txid,
             amount_satoshis,
             ..
+        } => {
+            let claim = if settled.contains(&latest_spending_txid) {
+                Claim::Settled
+            } else {
+                Claim::Swept
+            };
+            (channel_id, amount_satoshis, claim)
         }
-        | PendingSweepBalance::PendingBroadcast {
+        PendingSweepBalance::PendingBroadcast {
             channel_id,
             amount_satoshis,
-            ..
-        } => (channel_id, amount_satoshis),
+            hold,
+        } => (
+            channel_id,
+            amount_satoshis,
+            Claim::Unswept {
+                hold: hold.map(closing_hold),
+            },
+        ),
     };
     ChannelClaim {
         channel,
@@ -2673,5 +2723,195 @@ mod tests {
             config(),
         );
         assert_eq!(reported.close_needs_coins, Some(need));
+    }
+
+    #[test]
+    fn sweep_hold_reasons_map_one_to_one_with_strict_floor_vs_ceil_rounding() {
+        use tender_ldk_engine::SweepFeePercent;
+
+        for (est_kwu, max_kwu, exp_est, exp_lim) in [
+            (254_u32, 253_u32, 2_u64, 1_u64),
+            (1_250, 253, 5, 1),
+            (6_251, 6_250, 26, 25),
+            (500_000, 6_250, 2_000, 25),
+        ] {
+            let mapped = closing_hold(SweepHoldReason::FeeRateOverLimit {
+                estimate_sat_per_1000_weight: est_kwu,
+                max_sat_per_1000_weight: max_kwu,
+            });
+            assert_eq!(
+                mapped,
+                ClosingHold::FeeOverLimit {
+                    estimate: SatPerVb::new(exp_est).unwrap(),
+                    limit: MaxSweepFeeRate(SatPerVb::new(exp_lim).unwrap()),
+                },
+                "est={est_kwu}, max={max_kwu}"
+            );
+            assert!(exp_est > exp_lim);
+        }
+
+        assert_eq!(
+            closing_hold(SweepHoldReason::FeeShareOverLimit {
+                fee_sat: 3_019,
+                max_percent: SweepFeePercent::new(30).unwrap(),
+            }),
+            ClosingHold::FeeOverShare {
+                fee: Msat(3_019_000),
+                max_share: MaxSweepFeeShare::new(30).unwrap(),
+            }
+        );
+
+        assert_eq!(
+            closing_hold(SweepHoldReason::Uneconomic { fee_sat: 111 }),
+            ClosingHold::Uneconomic { fee: Msat(111_000) }
+        );
+    }
+
+    #[test]
+    fn held_unswept_output_surfaces_in_pending_without_uncounted() {
+        use tender_ldk_engine::SweepFeePercent;
+
+        for (reason, expected_hold) in [
+            (
+                SweepHoldReason::FeeRateOverLimit {
+                    estimate_sat_per_1000_weight: 1_250,
+                    max_sat_per_1000_weight: 253,
+                },
+                ClosingHold::FeeOverLimit {
+                    estimate: SatPerVb::new(5).unwrap(),
+                    limit: MaxSweepFeeRate(SatPerVb::new(1).unwrap()),
+                },
+            ),
+            (
+                SweepHoldReason::FeeShareOverLimit {
+                    fee_sat: 3_019,
+                    max_percent: SweepFeePercent::new(30).unwrap(),
+                },
+                ClosingHold::FeeOverShare {
+                    fee: Msat(3_019_000),
+                    max_share: MaxSweepFeeShare::default(),
+                },
+            ),
+            (
+                SweepHoldReason::Uneconomic { fee_sat: 111 },
+                ClosingHold::Uneconomic { fee: Msat(111_000) },
+            ),
+        ] {
+            let held_stage = Stage {
+                sweep: Some(PendingSweepBalance::PendingBroadcast {
+                    channel_id: Some(closed()),
+                    amount_satoshis: OWED,
+                    hold: Some(reason),
+                }),
+                ..released()
+            };
+            let reported = at_rest(held_stage);
+            assert_eq!(
+                reported.pending,
+                vec![closing_part(Unlocks::Released {
+                    held: Some(expected_hold),
+                })]
+            );
+            assert_eq!(
+                reported.balance,
+                Balance::new([Msat(OTHER)], [Msat(OWED * 1_000)])
+            );
+            assert!(!reported.uncounted);
+        }
+    }
+
+    #[test]
+    fn two_held_outputs_on_one_channel_sum_amount_and_report_largest_single_output_fee() {
+        use tender_ldk_engine::SweepFeePercent;
+
+        let max_percent = SweepFeePercent::new(30).unwrap();
+        let share_outputs = [
+            PendingSweepBalance::PendingBroadcast {
+                channel_id: Some(closed()),
+                amount_satoshis: 10_000,
+                hold: Some(SweepHoldReason::FeeShareOverLimit {
+                    fee_sat: 3_500,
+                    max_percent,
+                }),
+            },
+            PendingSweepBalance::PendingBroadcast {
+                channel_id: Some(closed()),
+                amount_satoshis: 20_000,
+                hold: Some(SweepHoldReason::FeeShareOverLimit {
+                    fee_sat: 6_500,
+                    max_percent,
+                }),
+            },
+        ];
+        for pair in [
+            vec![share_outputs[0].clone(), share_outputs[1].clone()],
+            vec![share_outputs[1].clone(), share_outputs[0].clone()],
+        ] {
+            let reported = report(
+                &[],
+                &BalanceDetails {
+                    pending_balances_from_channel_closures: pair,
+                    ..balances(Vec::new())
+                },
+                &[],
+                FeeRate::from_sat_per_kwu(500),
+                &SpliceInRecords::default(),
+                config(),
+            );
+            assert_eq!(
+                reported.pending,
+                vec![PendingPart::Closing {
+                    amount: Msat(30_000_000),
+                    channel: closed(),
+                    unlocks: Unlocks::Released {
+                        held: Some(ClosingHold::FeeOverShare {
+                            fee: Msat(6_500_000),
+                            max_share: MaxSweepFeeShare::new(30).unwrap(),
+                        }),
+                    },
+                }]
+            );
+            assert!(!reported.uncounted);
+        }
+
+        let uneconomic_outputs = [
+            PendingSweepBalance::PendingBroadcast {
+                channel_id: Some(closed()),
+                amount_satoshis: 400,
+                hold: Some(SweepHoldReason::Uneconomic { fee_sat: 500 }),
+            },
+            PendingSweepBalance::PendingBroadcast {
+                channel_id: Some(closed()),
+                amount_satoshis: 600,
+                hold: Some(SweepHoldReason::Uneconomic { fee_sat: 900 }),
+            },
+        ];
+        for pair in [
+            vec![uneconomic_outputs[0].clone(), uneconomic_outputs[1].clone()],
+            vec![uneconomic_outputs[1].clone(), uneconomic_outputs[0].clone()],
+        ] {
+            let reported = report(
+                &[],
+                &BalanceDetails {
+                    pending_balances_from_channel_closures: pair,
+                    ..balances(Vec::new())
+                },
+                &[],
+                FeeRate::from_sat_per_kwu(500),
+                &SpliceInRecords::default(),
+                config(),
+            );
+            assert_eq!(
+                reported.pending,
+                vec![PendingPart::Closing {
+                    amount: Msat(1_000_000),
+                    channel: closed(),
+                    unlocks: Unlocks::Released {
+                        held: Some(ClosingHold::Uneconomic { fee: Msat(900_000) }),
+                    },
+                }]
+            );
+            assert!(!reported.uncounted);
+        }
     }
 }

@@ -268,6 +268,8 @@ impl Config {
                     .max_onchain_send_fee_rate_sat_per_vb
                     .unwrap_or_default(),
                 max_splice_in_fee_share: self.max_splice_in_fee_percent.unwrap_or_default(),
+                max_sweep_fee_rate: tender_node::MaxSweepFeeRate::default(),
+                max_sweep_fee_share: tender_node::MaxSweepFeeShare::default(),
                 max_close_fee_rate: self.max_close_fee_rate_sat_per_vb.unwrap_or_default(),
                 allow_close_fee_above_limit: self.allow_close_fee_above_limit,
                 max_activity_entries: tender_node::MaxActivityEntries::default(),
@@ -380,6 +382,8 @@ mod tests {
                 max_splice_in_fee_rate: "12".parse().unwrap(),
                 max_onchain_send_fee_rate: "9".parse().unwrap(),
                 max_splice_in_fee_share: "15".parse().unwrap(),
+                max_sweep_fee_rate: tender_node::MaxSweepFeeRate::default(),
+                max_sweep_fee_share: tender_node::MaxSweepFeeShare::default(),
                 max_close_fee_rate: "40".parse().unwrap(),
                 allow_close_fee_above_limit: false,
                 max_activity_entries: tender_node::MaxActivityEntries::default(),

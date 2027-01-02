@@ -114,14 +114,14 @@ pub use tender_core::activity::{
 };
 pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
 pub use tender_core::balance::{Balance, CloseFundingNeeded, PendingPart, SignedSplice};
-pub use tender_core::closing::Unlocks;
+pub use tender_core::closing::{ClosingHold, MaxSweepFeeShare, Unlocks};
 pub use tender_core::cursor::{ActivityCursor, CursorError, InvoiceCursor};
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{
     FeePriority, FeeRate, MaxCloseFeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate,
-    NotFeePriority, NotSatPerKvb, NotSatPerVb, OnchainFeeEstimates, ResolvedRate, SatPerKvb,
-    SatPerKvbTooLow, SatPerVb, SatPerVbZero,
+    MaxSweepFeeRate, NotFeePriority, NotSatPerKvb, NotSatPerVb, OnchainFeeEstimates, ResolvedRate,
+    SatPerKvb, SatPerKvbTooLow, SatPerVb, SatPerVbZero,
 };
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, address_qr, receive_qr};
 pub use tender_core::lnurl::{
@@ -177,7 +177,9 @@ pub use tender_ldk_engine::{
     FailStopRecord, FailStopWaitOutcome, GraphSyncBoundError, NodeError, RgsSyncStatus, bip39,
     bitcoin, io,
 };
-use tender_ldk_engine::{Builder, ChannelDetails, CloseBumpConfig, Node};
+use tender_ldk_engine::{
+    Builder, ChannelDetails, CloseBumpConfig, Node, SweepConfig, SweepFeePercent,
+};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 #[cfg(feature = "storage-vss")]
@@ -443,6 +445,23 @@ fn close_bump_config(settings: &Settings) -> CloseBumpConfig {
     CloseBumpConfig {
         max_fee_rate_sat_per_kwu: Some(u32::try_from(limit).unwrap_or(u32::MAX)),
         allow_above_limit_for_claimed_htlcs: settings.allow_close_fee_above_limit,
+    }
+}
+
+/// Spec 03, Fee rate: the fee limits on LDK's automatic closed-channel output sweeper.
+fn sweep_config(settings: &Settings) -> SweepConfig {
+    let limit = FeeRate::from(settings.max_sweep_fee_rate).sat_per_kwu();
+    #[expect(
+        clippy::expect_used,
+        reason = "MaxSweepFeeShare and SweepFeePercent both validate 1..=99"
+    )]
+    let max_fee_percent = Some(
+        SweepFeePercent::new(settings.max_sweep_fee_share.percent())
+            .expect("MaxSweepFeeShare is validated in 1..=99"),
+    );
+    SweepConfig {
+        max_fee_rate_sat_per_kwu: Some(u32::try_from(limit).unwrap_or(u32::MAX)),
+        max_fee_percent,
     }
 }
 
@@ -936,6 +955,7 @@ fn build_node<S: PaginatedKVStore + BatchKVStore + Send + Sync + 'static>(
     builder.set_runtime(runtime.clone()).map_err(refused)?;
     builder.set_fail_stop_handler(fail_stop);
     builder.set_close_bump_config(close_bump_config(settings));
+    builder.set_sweep_config(sweep_config(settings));
     match &settings.log {
         LogSink::Facade => {
             builder.set_log_facade_logger();
@@ -1891,6 +1911,8 @@ mod tests {
             max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
             max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            max_sweep_fee_rate: MaxSweepFeeRate::default(),
+            max_sweep_fee_share: MaxSweepFeeShare::default(),
             max_close_fee_rate: MaxCloseFeeRate::default(),
             allow_close_fee_above_limit: true,
             max_activity_entries: MaxActivityEntries::default(),
@@ -1940,6 +1962,42 @@ mod tests {
                     allow_above_limit_for_claimed_htlcs: false,
                 },
                 "{sat_per_vb} sat/vB"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sweep_is_limited_to_25_sat_per_vb_and_30_percent_by_default() {
+        assert_eq!(
+            sweep_config(&settings()),
+            SweepConfig {
+                max_fee_rate_sat_per_kwu: Some(6_250),
+                max_fee_percent: Some(SweepFeePercent::new(30).unwrap()),
+            }
+        );
+    }
+
+    #[test]
+    fn the_sweep_fee_limit_reaches_ldk_node_in_sat_per_kwu_saturated_to_32_bits() {
+        for (sat_per_vb, sat_per_kwu, share) in [
+            ("1", 253, 1_u8),
+            ("25", 6_250, 30),
+            ("17179869", 4_294_967_250, 99),
+            ("17179870", u32::MAX, 50),
+            ("18446744073709551615", u32::MAX, 10),
+        ] {
+            let custom = Settings {
+                max_sweep_fee_rate: sat_per_vb.parse().unwrap(),
+                max_sweep_fee_share: MaxSweepFeeShare::new(share).unwrap(),
+                ..settings()
+            };
+            assert_eq!(
+                sweep_config(&custom),
+                SweepConfig {
+                    max_fee_rate_sat_per_kwu: Some(sat_per_kwu),
+                    max_fee_percent: Some(SweepFeePercent::new(share).unwrap()),
+                },
+                "{sat_per_vb} sat/vB, {share}%"
             );
         }
     }

@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use tender_core::activity::MaxActivityEntries;
+use tender_core::closing::MaxSweepFeeShare;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-use tender_core::fee_rate::{MaxCloseFeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate};
+use tender_core::fee_rate::{
+    MaxCloseFeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate, MaxSweepFeeRate,
+};
 use tender_core::network::Network;
 use tender_core::outgoing::StuckSendAfter;
 use tender_core::splice_in::MaxSpliceInFeeShare;
@@ -700,6 +703,8 @@ pub struct Settings {
     pub max_splice_in_fee_rate: MaxSpliceInFeeRate,
     pub max_onchain_send_fee_rate: MaxOnchainSendFeeRate,
     pub max_splice_in_fee_share: MaxSpliceInFeeShare,
+    pub max_sweep_fee_rate: MaxSweepFeeRate,
+    pub max_sweep_fee_share: MaxSweepFeeShare,
     pub max_close_fee_rate: MaxCloseFeeRate,
     /// Whether a force-close and its preimage claims may pay over `max_close_fee_rate`
     /// (defaults to `true`; spec 00, Fee limits).
@@ -763,6 +768,12 @@ impl fmt::Display for Settings {
                 ", max splice-in fee share {}",
                 self.max_splice_in_fee_share
             )?;
+        }
+        if self.max_sweep_fee_rate != MaxSweepFeeRate::default() {
+            write!(f, ", max sweep fee rate {}", self.max_sweep_fee_rate)?;
+        }
+        if self.max_sweep_fee_share != MaxSweepFeeShare::default() {
+            write!(f, ", max sweep fee share {}", self.max_sweep_fee_share)?;
         }
         if self.max_close_fee_rate != MaxCloseFeeRate::default() {
             write!(f, ", max close fee rate {}", self.max_close_fee_rate)?;
@@ -956,9 +967,8 @@ mod tests {
         assert_eq!(tight.max_history_page_prevout_bytes(), floor.bytes());
     }
 
-    #[test]
-    fn settings_display_keeps_rgs_timeout_with_rgs_when_esplora_limits_are_set() {
-        let settings = Settings {
+    fn base_display_settings() -> Settings {
+        Settings {
             network: Network::Regtest,
             esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
             esplora_limits: EsploraLimits::new(
@@ -987,11 +997,18 @@ mod tests {
             max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
             max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            max_sweep_fee_rate: MaxSweepFeeRate::default(),
+            max_sweep_fee_share: MaxSweepFeeShare::default(),
             max_close_fee_rate: MaxCloseFeeRate::default(),
             allow_close_fee_above_limit: true,
             max_activity_entries: MaxActivityEntries::default(),
             stuck_send_after: StuckSendAfter::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn settings_display_keeps_rgs_timeout_with_rgs_when_esplora_limits_are_set() {
+        let settings = base_display_settings();
         let shown = settings.to_string();
         assert!(
             shown.contains(
@@ -999,18 +1016,24 @@ mod tests {
             ),
             "{shown}"
         );
-        assert!(!shown.contains("RGS limits"), "{shown}");
-        assert!(!shown.contains("network graph in memory only"), "{shown}");
-        assert!(!shown.contains("logs to"), "{shown}");
-        assert!(!shown.contains("Lightning sync"), "{shown}");
-        assert!(!shown.contains("on-chain sync"), "{shown}");
-        assert!(!shown.contains("to_self_delay"), "{shown}");
-        assert!(!shown.contains("max splice-in fee rate"), "{shown}");
-        assert!(!shown.contains("max on-chain send fee rate"), "{shown}");
-        assert!(!shown.contains("max splice-in fee share"), "{shown}");
-        assert!(!shown.contains("close fee"), "{shown}");
-        assert!(!shown.contains("max activity entries"), "{shown}");
-        assert!(!shown.contains("sends stuck"), "{shown}");
+        for omitted in [
+            "RGS limits",
+            "network graph in memory only",
+            "logs to",
+            "Lightning sync",
+            "on-chain sync",
+            "to_self_delay",
+            "max splice-in fee rate",
+            "max on-chain send fee rate",
+            "max splice-in fee share",
+            "max sweep fee rate",
+            "max sweep fee share",
+            "close fee",
+            "max activity entries",
+            "sends stuck",
+        ] {
+            assert!(!shown.contains(omitted), "{shown}");
+        }
         let with_facade = Settings {
             rgs_limits: RgsLimits {
                 max_channels: Some(28_671),
@@ -1027,6 +1050,8 @@ mod tests {
             max_splice_in_fee_rate: "10".parse().unwrap(),
             max_onchain_send_fee_rate: "8".parse().unwrap(),
             max_splice_in_fee_share: "20".parse().unwrap(),
+            max_sweep_fee_rate: "30".parse().unwrap(),
+            max_sweep_fee_share: "15".parse().unwrap(),
             max_close_fee_rate: "40".parse().unwrap(),
             allow_close_fee_above_limit: false,
             max_activity_entries: MaxActivityEntries::new(500).unwrap(),
@@ -1050,7 +1075,8 @@ mod tests {
         assert!(
             with_facade.to_string().ends_with(
                 ", max splice-in fee rate 10 sat/vB, max on-chain send fee rate 8 sat/vB, max \
-                 splice-in fee share 20%, max close fee rate 40 sat/vB, no close fee above the \
+                 splice-in fee share 20%, max sweep fee rate 30 sat/vB, max sweep fee share 15%, \
+                 max close fee rate 40 sat/vB, no close fee above the \
                  limit, max activity entries 500 entries, sends stuck \
                  after 90 s"
             ),

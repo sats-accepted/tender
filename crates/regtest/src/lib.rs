@@ -218,6 +218,21 @@ impl Project {
     ///
     /// images.env is missing, no slot comes free, or a service does not come up healthy.
     pub fn up_with(extra: &[(&str, &str)]) -> Result<Self, Error> {
+        Self::test(extra, &[])
+    }
+
+    /// Like [`Self::up`] with no payer, so nothing that asks the payer works on the network.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::up`].
+    pub fn up_without_payer() -> Result<Self, Error> {
+        let services = [Service::Bitcoind, Service::Esplora, Service::Lsp];
+        Self::test(&[], &services.map(Service::name))
+    }
+
+    /// A test's network running `services`, or every service if none is named.
+    fn test(extra: &[(&str, &str)], services: &[&str]) -> Result<Self, Error> {
         // Stamped once the slot is held, so time spent waiting for one does not age it.
         let slot = Slot::take(Kind::Test)?;
         let mut env = env(Kind::Test, now(), slot.name())?;
@@ -234,7 +249,7 @@ impl Project {
             bitcoind: OnceLock::new(),
             slot: Some(slot),
         };
-        project.start(&[], &[], 3)?;
+        project.start(&[], services, 3)?;
         Ok(project)
     }
 

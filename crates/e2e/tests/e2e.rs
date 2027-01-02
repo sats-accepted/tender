@@ -764,17 +764,16 @@ fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Er
 /// Nothing listens on port 1, so a wallet given this never has a snapshot.
 const NO_RGS: &str = "http://127.0.0.1:1";
 
-/// A network with no channel between its nodes, and the LSP's node ID.
-fn bootstrapped(extra: &[(&str, &str)]) -> Result<(Project, String), Box<dyn Error>> {
-    let project = Project::up_with(extra)?;
+/// `project` with its chain started and no channel between its nodes, and the LSP's node ID.
+fn bootstrapped(project: Project) -> Result<(Project, String), Box<dyn Error>> {
     project.bootstrap()?;
     let lsp_id = project.lsp_id()?;
     Ok((project, lsp_id))
 }
 
-/// A network with a wallet on it, for a scenario that never uses the payer.
+/// A network with no payer running and a wallet on it.
 fn no_payer() -> Result<(Project, Wallet), Box<dyn Error>> {
-    let (project, lsp_id) = bootstrapped(&[])?;
+    let (project, lsp_id) = bootstrapped(Project::up_without_payer()?)?;
     let wallet = Wallet::new(&project, &lsp_id, NO_RGS, &[])?;
     Ok((project, wallet))
 }
@@ -787,14 +786,14 @@ fn connected_direct() -> Result<(Project, String), Box<dyn Error>> {
 
 /// As [`connected_direct`], with `extra` in the compose environment.
 fn connected_direct_with(extra: &[(&str, &str)]) -> Result<(Project, String), Box<dyn Error>> {
-    let (project, lsp_id) = bootstrapped(extra)?;
+    let (project, lsp_id) = bootstrapped(Project::up_with(extra)?)?;
     project.connect_payer_direct(&lsp_id)?;
     Ok((project, lsp_id))
 }
 
 /// A network with the payer's channel to the LSP announced, and the LSP's node ID.
 fn connected_announced() -> Result<(Project, String), Box<dyn Error>> {
-    let (project, lsp_id) = bootstrapped(&[])?;
+    let (project, lsp_id) = bootstrapped(Project::up()?)?;
     project.connect_payer(&lsp_id)?;
     Ok((project, lsp_id))
 }
@@ -3137,7 +3136,7 @@ fn a_session_through_the_web_bridge_receives_and_sends_only_when_allowed()
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_session_through_the_web_bridge_sends_on_chain_only_when_allowed() -> Result<(), Box<dyn Error>>
 {
-    let (project, lsp_id) = bootstrapped(&[])?;
+    let (project, lsp_id) = bootstrapped(Project::up_without_payer()?)?;
     // Before the wallet's first start reads the estimate, which the Esplora server then caches.
     project.settle_fee_estimate(5)?;
     let wallet = Wallet::new(&project, &lsp_id, NO_RGS, &[])?;

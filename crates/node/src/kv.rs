@@ -19,12 +19,15 @@ use tender_ldk_engine::bitcoin::address::ParseError;
 use tender_ldk_engine::bitcoin::hashes::Hash as _;
 use tender_ldk_engine::io::{BatchKVStore, BatchOp};
 use tender_ldk_engine::lightning::io;
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::lightning::ln::msgs::DecodeError;
 use tender_ldk_engine::lightning::util::persist::{
     KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
 };
 use tender_ldk_engine::lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
 use tender_ldk_engine::lightning_types::payment::PaymentHash;
 
+use crate::kv_migration::{MigrationStart, migrate_v6_to_v7};
 use crate::onchain_sends::{NotOnchainSendFailure, OnchainSendTag, Sends};
 use crate::pay::{NotReason, Reason};
 use crate::splice_in::AmbiguousSpliceIns;
@@ -40,13 +43,16 @@ pub(crate) const ACTIVITY_CHECKPOINT_KEY: &str = "checkpoint";
 pub(crate) const INVOICES_SECONDARY: &str = "invoices";
 pub(crate) const ONCHAIN_PAYMENTS_SECONDARY: &str = "onchain_payments";
 pub(crate) const OPEN_INVOICES_SECONDARY: &str = "open_invoices";
+pub(crate) const PAYMENT_HASHES_SECONDARY: &str = "payment_hashes";
+pub(crate) const PAYMENTS_SECONDARY: &str = "payments";
+/// Retired by schema 7, and still checked for orphans: a store on an older schema holds it.
 pub(crate) const SENDS_SECONDARY: &str = "sends";
 pub(crate) const SPLICE_INS_SECONDARY: &str = "splice_ins";
 pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub(crate) const MIGRATION_KEY: &str = "migration";
 
 pub(crate) const RECORD_VERSION: u8 = 1;
-pub(crate) const SCHEMA_VERSION: u32 = 6;
+pub(crate) const SCHEMA_VERSION: u32 = 7;
 /// The version of an `open_invoices` record whose invoice the wallet bought capacity for.
 pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
 /// The version of a `splice_ins` record that this wallet writes; 1 is still read.
@@ -54,19 +60,21 @@ pub(crate) const SPLICE_IN_RECORD_VERSION: u8 = 2;
 
 /// Known secondary namespaces under `tender` checked for unexpected orphan keys when
 /// `schema_version` is absent.
-const KNOWN_SECONDARIES: [&str; 7] = [
+const KNOWN_SECONDARIES: [&str; 9] = [
     ACTIVITY_SECONDARY,
     ACTIVITY_META_SECONDARY,
     INVOICES_SECONDARY,
     ONCHAIN_PAYMENTS_SECONDARY,
     OPEN_INVOICES_SECONDARY,
+    PAYMENT_HASHES_SECONDARY,
+    PAYMENTS_SECONDARY,
     SENDS_SECONDARY,
     SPLICE_INS_SECONDARY,
 ];
 
 /// LDK Node, `rust-lightning`, and `lightning-liquidity` `(primary, secondary)` namespaces
 /// checked by the `tender`-wipe guard (spec 04, External evidence).
-const LDK_NAMESPACES: [(&str, &str); 27] = [
+const LDK_NAMESPACES: [(&str, &str); 28] = [
     ("", ""),
     ("archived_monitors", ""),
     ("bdk_wallet", ""),
@@ -85,6 +93,7 @@ const LDK_NAMESPACES: [(&str, &str); 27] = [
     ("lsps2_cache_targets", ""),
     ("lsps2_leases", ""),
     ("monitors", ""),
+    ("onchain_tx_records", ""),
     ("outbound_reservations", ""),
     ("outbound_tombstones", ""),
     ("payments", ""),
@@ -332,6 +341,16 @@ impl KvStore {
             .await
     }
 
+    /// Queues a removal that may be lost: a failed one is logged and its key stays.
+    pub(crate) async fn remove_lazily(
+        &self,
+        primary: &str,
+        secondary: &str,
+        key: &str,
+    ) -> Result<(), io::Error> {
+        self.store.remove_async(primary, secondary, key, true).await
+    }
+
     pub(crate) async fn list(
         &self,
         primary: &str,
@@ -348,72 +367,6 @@ impl KvStore {
         page: Option<PageToken>,
     ) -> Result<PaginatedListResponse, io::Error> {
         self.store.list_page_async(primary, secondary, page).await
-    }
-
-    /// Records `reason` under `tender / sends / <payment_hash_hex>`.
-    /// Refuses to overwrite an existing record that cannot be decoded (spec 04).
-    pub(crate) async fn set_send_failure(
-        &self,
-        payment_hash: PaymentHash,
-        reason: Reason,
-    ) -> Result<(), KvError> {
-        if self.send_failure(payment_hash).await? == Some(reason) {
-            return Ok(());
-        }
-        let key = payment_hash_key(payment_hash);
-        self.write(PRIMARY, SENDS_SECONDARY, &key, encode_send_failure(reason))
-            .await
-            .map_err(|source| {
-                kv_io(
-                    KvOperation::Write {
-                        primary: PRIMARY.to_string(),
-                        secondary: SENDS_SECONDARY.to_string(),
-                        key,
-                    },
-                    source,
-                )
-            })
-    }
-
-    /// Reads and decodes `tender / sends / <payment_hash_hex>`.
-    pub(crate) async fn send_failure(
-        &self,
-        payment_hash: PaymentHash,
-    ) -> Result<Option<Reason>, KvError> {
-        let key = payment_hash_key(payment_hash);
-        let bytes = self
-            .read_optional(PRIMARY, SENDS_SECONDARY, &key)
-            .await
-            .map_err(|source| read_error(SENDS_SECONDARY, &key, source))?;
-        bytes
-            .as_deref()
-            .map(decode_send_failure)
-            .transpose()
-            .map_err(|source| KvError::CorruptRecord {
-                secondary: SENDS_SECONDARY.to_string(),
-                key,
-                source,
-            })
-    }
-
-    /// Durably removes `tender / sends / <payment_hash_hex>`.
-    pub(crate) async fn forget_send_failure(
-        &self,
-        payment_hash: PaymentHash,
-    ) -> Result<(), KvError> {
-        let key = payment_hash_key(payment_hash);
-        self.remove(PRIMARY, SENDS_SECONDARY, &key)
-            .await
-            .map_err(|source| {
-                kv_io(
-                    KvOperation::Remove {
-                        primary: PRIMARY.to_string(),
-                        secondary: SENDS_SECONDARY.to_string(),
-                        key,
-                    },
-                    source,
-                )
-            })
     }
 
     /// Writes `tender / invoices / <payment_hash_hex>`.
@@ -459,8 +412,9 @@ impl KvStore {
             .map(|raw| decode_invoice_record(payment_hash, raw))
             .transpose()
             .map_err(|source| KvError::CorruptRecord {
-                secondary: INVOICES_SECONDARY.to_string(),
-                key,
+                primary: PRIMARY,
+                secondary: INVOICES_SECONDARY,
+                key: key.into(),
                 source,
             })
     }
@@ -508,8 +462,9 @@ impl KvStore {
             .map(decode_open_invoice)
             .transpose()
             .map_err(|source| KvError::CorruptRecord {
-                secondary: OPEN_INVOICES_SECONDARY.to_string(),
-                key,
+                primary: PRIMARY,
+                secondary: OPEN_INVOICES_SECONDARY,
+                key: key.into(),
                 source,
             })
     }
@@ -565,8 +520,9 @@ impl KvStore {
             .map(|raw| decode_splice_in_record(id, raw))
             .transpose()
             .map_err(|source| KvError::CorruptRecord {
-                secondary: SPLICE_INS_SECONDARY.to_string(),
-                key,
+                primary: PRIMARY,
+                secondary: SPLICE_INS_SECONDARY,
+                key: key.into(),
                 source,
             })
     }
@@ -1112,6 +1068,7 @@ pub(crate) fn decode_open_invoice(bytes: &[u8]) -> Result<OpenInvoice, RecordDec
     })
 }
 
+#[cfg(test)]
 pub(crate) fn encode_send_failure(reason: Reason) -> Vec<u8> {
     let code = reason.code().as_bytes();
     let mut out = Vec::with_capacity(1 + code.len());
@@ -1183,6 +1140,8 @@ pub enum RecordDecodeError {
         next: u32,
         version_count: usize,
     },
+    #[error("record key is not 64 lowercase hex characters")]
+    InvalidKey,
     #[error("record is {found} bytes; expected {expected}")]
     InvalidLength { expected: usize, found: usize },
     #[error("record's {field} flag {tag} is unknown")]
@@ -1196,12 +1155,19 @@ pub enum RecordDecodeError {
         next: u32,
         pending: u32,
     },
+    #[error("record holds no valid payment: {0}")]
+    InvalidPayment(DecodeError),
     #[error("record splice state flag {tag} is invalid (expected 0 or 1)")]
     InvalidSpliceStateTag { tag: u8 },
     #[error("record of invoice {expected} holds invoice {recorded}")]
     MismatchedInvoiceHash {
         expected: Box<PaymentHash>,
         recorded: Box<PaymentHash>,
+    },
+    #[error("record of payment {expected} holds payment {recorded}")]
+    MismatchedPaymentId {
+        expected: Box<PaymentId>,
+        recorded: Box<PaymentId>,
     },
     #[error("record of a signed send holds no signed version")]
     NoSignedVersion,
@@ -1279,7 +1245,6 @@ pub(crate) struct MigrationMarker {
 }
 
 impl MigrationMarker {
-    #[cfg(test)]
     pub(crate) fn encode(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(9);
         out.push(RECORD_VERSION);
@@ -1456,10 +1421,11 @@ impl fmt::Display for WipeEvidence {
 
 #[derive(Debug, thiserror::Error)]
 pub enum KvError {
-    #[error("record {PRIMARY}/{secondary}/{key} is corrupt")]
+    #[error("record {primary}/{secondary}/{key} is corrupt")]
     CorruptRecord {
-        key: String,
-        secondary: String,
+        key: Box<str>,
+        primary: &'static str,
+        secondary: &'static str,
         #[source]
         source: RecordDecodeError,
     },
@@ -1495,19 +1461,30 @@ pub enum KvError {
     WrongNetwork { expected: Network, found: Network },
 }
 
-/// A failed read of `tender / secondary / key`: a value the backend cannot decrypt or decode
+/// As [`read_error_in`], for a record under `tender`.
+pub(crate) fn read_error(secondary: &'static str, key: &str, source: io::Error) -> KvError {
+    read_error_in(PRIMARY, secondary, key, source)
+}
+
+/// A failed read of `primary / secondary / key`: a value the backend cannot decrypt or decode
 /// (`InvalidData`) is a corrupt record, not a store outage.
-pub(crate) fn read_error(secondary: &str, key: &str, source: io::Error) -> KvError {
+pub(crate) fn read_error_in(
+    primary: &'static str,
+    secondary: &'static str,
+    key: &str,
+    source: io::Error,
+) -> KvError {
     if source.kind() == io::ErrorKind::InvalidData {
         KvError::CorruptRecord {
-            key: key.to_string(),
-            secondary: secondary.to_string(),
+            key: key.into(),
+            primary,
+            secondary,
             source: RecordDecodeError::UnreadableValue(source.to_string()),
         }
     } else {
         kv_io(
             KvOperation::Read {
-                primary: PRIMARY.to_string(),
+                primary: primary.to_string(),
                 secondary: secondary.to_string(),
                 key: key.to_string(),
             },
@@ -1532,8 +1509,9 @@ async fn read_migration(store: &KvStore) -> Result<Option<MigrationMarker>, KvEr
         return Ok(None);
     };
     let marker = MigrationMarker::decode(&bytes).map_err(|source| KvError::CorruptRecord {
-        secondary: META_SECONDARY.to_string(),
-        key: MIGRATION_KEY.to_string(),
+        primary: PRIMARY,
+        secondary: META_SECONDARY,
+        key: MIGRATION_KEY.into(),
         source,
     })?;
     if marker.to_version > SCHEMA_VERSION {
@@ -1595,14 +1573,22 @@ async fn ensure_fresh_store(store: &KvStore, store_mode_ready: bool) -> Result<(
     Ok(())
 }
 
+/// What a store that has a `schema_version` needs before this build can use it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SchemaState {
+    Current,
+    Migrate(MigrationStart),
+}
+
 fn verify_existing_schema(
     bytes: &[u8],
     expected_network: Network,
     migration: Option<MigrationMarker>,
-) -> Result<SchemaVersion, KvError> {
+) -> Result<SchemaState, KvError> {
     let found = SchemaVersion::decode(bytes).map_err(|source| KvError::CorruptRecord {
-        secondary: META_SECONDARY.to_string(),
-        key: SCHEMA_VERSION_KEY.to_string(),
+        primary: PRIMARY,
+        secondary: META_SECONDARY,
+        key: SCHEMA_VERSION_KEY.into(),
         source,
     })?;
     if found.network != expected_network {
@@ -1617,30 +1603,28 @@ fn verify_existing_schema(
             known: SCHEMA_VERSION,
         });
     }
-    if let Some(marker) = migration {
-        // No build writes one: steps 1 to 4 rewrite no record (spec 04).
-        return Err(KvError::UnexpectedMigration {
-            current: found.version,
+    match (found.version, migration) {
+        (
+            6,
+            Some(MigrationMarker {
+                from_version: 6,
+                to_version: 7,
+            }),
+        ) => Ok(SchemaState::Migrate(MigrationStart::Resuming)),
+        (current, Some(marker)) => Err(KvError::UnexpectedMigration {
+            current,
             from: marker.from_version,
             to: marker.to_version,
-        });
+        }),
+        (SCHEMA_VERSION, None) => Ok(SchemaState::Current),
+        (6, None) => Ok(SchemaState::Migrate(MigrationStart::FromV6)),
+        (_, None) => Ok(SchemaState::Migrate(MigrationStart::FromBelowV6)),
     }
-    Ok(found)
 }
 
-/// Writes the current schema version for `network`.
-async fn write_schema(store: &KvStore, network: Network) -> Result<(), KvError> {
-    let current = SchemaVersion {
-        version: SCHEMA_VERSION,
-        network,
-    };
+pub(crate) async fn write_schema(store: &KvStore, schema: SchemaVersion) -> Result<(), KvError> {
     store
-        .write(
-            PRIMARY,
-            META_SECONDARY,
-            SCHEMA_VERSION_KEY,
-            current.encode(),
-        )
+        .write(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY, schema.encode())
         .await
         .map_err(|source| {
             kv_io(
@@ -1676,15 +1660,20 @@ pub(crate) async fn init_schema(
                 });
             }
             ensure_fresh_store(store, store_mode_ready).await?;
-            write_schema(store, expected_network).await
+            let current = SchemaVersion {
+                network: expected_network,
+                version: SCHEMA_VERSION,
+            };
+            write_schema(store, current).await
         }
         Some(bytes) => {
-            let found = verify_existing_schema(&bytes, expected_network, migration)?;
-            // A step that rewrites records first needs the `migration` marker (spec 04).
-            if found.version < SCHEMA_VERSION {
-                write_schema(store, expected_network).await?;
+            match verify_existing_schema(&bytes, expected_network, migration)? {
+                SchemaState::Current => Ok(()),
+                // Boxed: its locals would otherwise sit in this frame on a device's small stack.
+                SchemaState::Migrate(start) => {
+                    Box::pin(migrate_v6_to_v7(store, expected_network, start)).await
+                }
             }
-            Ok(())
         }
     }
 }
@@ -2052,8 +2041,8 @@ mod tests {
     }
 
     #[test]
-    fn a_store_on_an_older_schema_advances_to_6_keeping_its_records() {
-        for initial in [1_u32, 2, 3, 4, 5] {
+    fn a_store_on_an_older_schema_advances_to_7_keeping_its_records() {
+        for initial in [1_u32, 2, 3, 4, 5, 6] {
             let memory = Arc::new(Memory::default());
             let kv = kv_with(Arc::clone(&memory));
             let hash = PaymentHash([7; 32]);
@@ -2069,7 +2058,7 @@ mod tests {
                     memory
                         .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                         .unwrap(),
-                    schema(6)
+                    schema(7)
                 );
                 assert_eq!(
                     memory.list(PRIMARY, META_SECONDARY).unwrap(),
@@ -2095,7 +2084,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_store_names_schema_6_in_the_form_a_build_on_5_reads_and_refuses() {
+    fn a_fresh_store_names_schema_7_in_the_form_a_build_on_6_reads_and_refuses() {
         let memory = Arc::new(Memory::default());
         let kv = kv_with(Arc::clone(&memory));
         block_on(init_schema(&kv, Network::Regtest, false)).unwrap();
@@ -2103,7 +2092,7 @@ mod tests {
             memory
                 .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                 .unwrap(),
-            [&[1, 0, 0, 0, 6], b"regtest".as_slice()].concat()
+            [&[1, 0, 0, 0, 7], b"regtest".as_slice()].concat()
         );
     }
 
@@ -2267,7 +2256,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
-            Err(KvError::NewerSchema { found: 7, known: 6 })
+            Err(KvError::NewerSchema { found: 8, known: 7 })
         ));
     }
 
@@ -2291,8 +2280,8 @@ mod tests {
             block_on(init_schema(&kv, Network::Regtest, false)),
             Err(KvError::NewerMigration {
                 from: 1,
-                to: 7,
-                known: 6
+                to: 8,
+                known: 7
             })
         ));
 
@@ -2302,49 +2291,43 @@ mod tests {
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, false)),
             Err(KvError::CorruptRecord {
-                secondary,
                 key,
+                primary: PRIMARY,
+                secondary: META_SECONDARY,
                 source: RecordDecodeError::UnsupportedVersion { found: 0, known: 1 },
-            }) if secondary == META_SECONDARY && key == MIGRATION_KEY
+            }) if &*key == MIGRATION_KEY
         ));
     }
 
     #[test]
-    fn unexpected_migration_marker_with_current_schema_is_refused() {
-        let memory = Arc::new(Memory::default());
-        memory
-            .write(
-                PRIMARY,
-                META_SECONDARY,
-                SCHEMA_VERSION_KEY,
-                SchemaVersion {
-                    version: SCHEMA_VERSION,
-                    network: Network::Regtest,
-                }
-                .encode(),
-            )
-            .unwrap();
-        memory
-            .write(
-                PRIMARY,
-                META_SECONDARY,
-                MIGRATION_KEY,
-                MigrationMarker {
-                    from_version: 5,
-                    to_version: 6,
-                }
-                .encode(),
-            )
-            .unwrap();
-        let kv = kv_with(Arc::clone(&memory));
-        assert!(matches!(
-            block_on(init_schema(&kv, Network::Regtest, true)),
-            Err(KvError::UnexpectedMigration {
-                current: 6,
-                from: 5,
-                to: 6
-            })
-        ));
+    fn a_migration_marker_no_build_leaves_with_its_schema_is_refused() {
+        for (current, from_version, to_version) in
+            [(7, 6, 7), (7, 5, 6), (6, 5, 6), (6, 5, 7), (5, 6, 7)]
+        {
+            let memory = Arc::new(Memory::default());
+            let marker = MigrationMarker {
+                from_version,
+                to_version,
+            };
+            for (key, buf) in [
+                (SCHEMA_VERSION_KEY, schema(current)),
+                (MIGRATION_KEY, marker.encode()),
+            ] {
+                memory.write(PRIMARY, META_SECONDARY, key, buf).unwrap();
+            }
+            let before = memory.mutations();
+            let kv = kv_with(Arc::clone(&memory));
+            let refused = block_on(init_schema(&kv, Network::Regtest, true));
+            assert!(
+                matches!(
+                    refused,
+                    Err(KvError::UnexpectedMigration { current: c, from, to })
+                        if (c, from, to) == (current, from_version, to_version)
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(memory.mutations(), before);
+        }
     }
 
     #[test]
@@ -2384,106 +2367,14 @@ mod tests {
     }
 
     #[test]
-    fn a_send_failure_is_versioned_replaced_and_forgotten_in_tender_sends() {
+    fn a_legacy_send_failure_decodes_strictly() {
         use tender_ldk_engine::lightning::events::PaymentFailureReason;
 
-        let hash = PaymentHash([7; 32]);
-        let key = payment_hash_key(hash);
-        let memory = Arc::new(Memory::default());
-        let kv = kv_with(Arc::clone(&memory));
-        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), None);
-
-        let first = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
-        block_on(kv.set_send_failure(hash, first)).unwrap();
-        assert_eq!(
-            memory.read(PRIMARY, SENDS_SECONDARY, &key).unwrap(),
-            [&[RECORD_VERSION], b"route_not_found".as_slice()].concat()
-        );
-        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), Some(first));
-        block_on(kv.set_send_failure(hash, first)).unwrap();
-        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), Some(first));
-
-        let second = Reason::from_ldk(Some(PaymentFailureReason::RecipientRejected));
-        block_on(kv.set_send_failure(hash, second)).unwrap();
-        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), Some(second));
-
-        block_on(kv.forget_send_failure(hash)).unwrap();
-        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), None);
-        block_on(kv.forget_send_failure(hash)).unwrap();
-        assert_eq!(memory.remove_lazy_flags(), [false, false]);
-    }
-
-    #[test]
-    fn corrupt_or_unsupported_send_failure_records_are_refused_naming_record_and_version() {
-        let hash = PaymentHash([1; 32]);
-        let key = payment_hash_key(hash);
-        let memory = Arc::new(Memory::default());
-        let kv = kv_with(Arc::clone(&memory));
-
-        memory
-            .write(PRIMARY, SENDS_SECONDARY, &key, vec![])
-            .unwrap();
-        assert!(matches!(
-            block_on(kv.send_failure(hash)),
-            Err(KvError::CorruptRecord {
-                secondary,
-                key: found_key,
-                source: RecordDecodeError::Empty,
-            }) if secondary == SENDS_SECONDARY && found_key == key
-        ));
-
-        for bad_version in [0_u8, 2_u8] {
-            let mut bytes = vec![bad_version];
-            bytes.extend_from_slice(b"route_not_found");
-            memory.write(PRIMARY, SENDS_SECONDARY, &key, bytes).unwrap();
-            assert!(matches!(
-                block_on(kv.send_failure(hash)),
-                Err(KvError::CorruptRecord {
-                    secondary,
-                    key: found_key,
-                    source: RecordDecodeError::UnsupportedVersion { found, known: 1 },
-                }) if secondary == SENDS_SECONDARY && found_key == key && found == bad_version
-            ));
-        }
-
-        memory
-            .write(PRIMARY, SENDS_SECONDARY, &key, vec![RECORD_VERSION, 0xff])
-            .unwrap();
-        assert!(matches!(
-            block_on(kv.send_failure(hash)),
-            Err(KvError::CorruptRecord {
-                secondary,
-                key: found_key,
-                source: RecordDecodeError::NotUtf8,
-            }) if secondary == SENDS_SECONDARY && found_key == key
-        ));
-
-        let mut unknown = vec![RECORD_VERSION];
-        unknown.extend_from_slice(b"no_such_reason");
-        memory
-            .write(PRIMARY, SENDS_SECONDARY, &key, unknown)
-            .unwrap();
-        assert!(matches!(
-            block_on(kv.send_failure(hash)),
-            Err(KvError::CorruptRecord {
-                secondary,
-                key: found_key,
-                source: RecordDecodeError::UnknownSendReason(NotReason(code)),
-            }) if secondary == SENDS_SECONDARY && found_key == key && code == "no_such_reason"
-        ));
-    }
-
-    #[test]
-    fn set_send_failure_refuses_to_overwrite_corrupt_or_unsupported_records() {
-        use tender_ldk_engine::lightning::events::PaymentFailureReason;
-
-        let hash = PaymentHash([2; 32]);
-        let key = payment_hash_key(hash);
         let reason = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
-        let memory = Arc::new(Memory::default());
-        let kv = kv_with(Arc::clone(&memory));
-
-        let cases = [
+        let raw = encode_send_failure(reason);
+        assert_eq!(raw, [&[1], b"route_not_found".as_slice()].concat());
+        assert_eq!(decode_send_failure(&raw), Ok(reason));
+        for (raw, expected) in [
             (vec![], RecordDecodeError::Empty),
             (
                 [&[0_u8], b"route_not_found".as_slice()].concat(),
@@ -2498,21 +2389,8 @@ mod tests {
                 [&[RECORD_VERSION], b"no_such_reason".as_slice()].concat(),
                 RecordDecodeError::UnknownSendReason(NotReason("no_such_reason".into())),
             ),
-        ];
-
-        for (raw, expected) in cases {
-            memory
-                .write(PRIMARY, SENDS_SECONDARY, &key, raw.clone())
-                .unwrap();
-            assert!(matches!(
-                block_on(kv.set_send_failure(hash, reason)),
-                Err(KvError::CorruptRecord {
-                    secondary,
-                    key: found_key,
-                    source,
-                }) if secondary == SENDS_SECONDARY && found_key == key && source == expected
-            ));
-            assert_eq!(memory.read(PRIMARY, SENDS_SECONDARY, &key).unwrap(), raw);
+        ] {
+            assert_eq!(decode_send_failure(&raw), Err(expected));
         }
     }
 

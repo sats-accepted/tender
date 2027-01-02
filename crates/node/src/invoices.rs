@@ -316,13 +316,13 @@ pub(crate) async fn bought_open(kv: &KvStore, now: Duration) -> Result<bool, KvE
         };
         match kv.read_open_invoice(payment_hash).await {
             Err(KvError::CorruptRecord {
+                primary,
                 secondary,
                 key,
                 source,
-            }) => log::warn!(
-                "passing over undecodable record {}/{secondary}/{key}: {source}",
-                kv::PRIMARY
-            ),
+            }) => {
+                log::warn!("passing over undecodable record {primary}/{secondary}/{key}: {source}");
+            }
             Err(error) => return Err(error),
             Ok(Some(OpenInvoice {
                 deadline,
@@ -452,10 +452,6 @@ pub enum RecordError {
     Kv(KvError),
     #[error("reading the node's payments to check invoice state")]
     Payments(#[source] NodeError),
-    #[error("reading the node's record of the failed send")]
-    Send(#[source] NodeError),
-    #[error("reading the node's record of the failed send: its task did not finish")]
-    SendUnfinished(#[source] JoinError),
 }
 
 /// Exclusive startup repair failed before the wallet could begin serving (spec 04).
@@ -479,12 +475,6 @@ pub enum RepairError {
         #[source]
         source: NodeError,
     },
-    #[error("reading the node's record of failed send {payment_hash} during startup repair")]
-    Send {
-        payment_hash: PaymentHash,
-        #[source]
-        source: NodeError,
-    },
 }
 
 /// Records `change` in `tender/invoices/<h>` and, for `Received`, removes `tender/open_invoices/<h>`
@@ -496,14 +486,12 @@ pub(crate) async fn change(
 ) -> Result<(), KvError> {
     let record = match kv.invoice(payment_hash).await {
         Err(KvError::CorruptRecord {
+            primary,
             secondary,
             key,
             source,
         }) => {
-            log::warn!(
-                "passing over undecodable record {}/{secondary}/{key}: {source}",
-                kv::PRIMARY
-            );
+            log::warn!("passing over undecodable record {primary}/{secondary}/{key}: {source}");
             return Ok(());
         }
         Err(error) => return Err(error),
@@ -542,14 +530,12 @@ pub(crate) async fn repair_open_invoices_with(
         // Undecodable open_invoices entries are left untouched (spec 04).
         match kv.read_open_invoice(payment_hash).await {
             Err(KvError::CorruptRecord {
+                primary,
                 secondary,
                 key,
                 source,
             }) => {
-                log::warn!(
-                    "passing over undecodable record {}/{secondary}/{key}: {source}",
-                    kv::PRIMARY
-                );
+                log::warn!("passing over undecodable record {primary}/{secondary}/{key}: {source}");
                 continue;
             }
             Err(error) => return Err(RepairError::Kv(error)),
@@ -558,14 +544,12 @@ pub(crate) async fn repair_open_invoices_with(
         }
         let invoice = match kv.invoice(payment_hash).await {
             Err(KvError::CorruptRecord {
+                primary,
                 secondary,
                 key,
                 source,
             }) => {
-                log::warn!(
-                    "passing over undecodable record {}/{secondary}/{key}: {source}",
-                    kv::PRIMARY
-                );
+                log::warn!("passing over undecodable record {primary}/{secondary}/{key}: {source}");
                 continue;
             }
             Err(error) => return Err(RepairError::Kv(error)),
@@ -701,14 +685,12 @@ where
     for &payment_hash in due {
         match kv.invoice(payment_hash).await {
             Err(KvError::CorruptRecord {
+                primary,
                 secondary,
                 key,
                 source,
             }) => {
-                log::warn!(
-                    "passing over undecodable record {}/{secondary}/{key}: {source}",
-                    kv::PRIMARY
-                );
+                log::warn!("passing over undecodable record {primary}/{secondary}/{key}: {source}");
             }
             Err(error) => {
                 return Err(ExpireBatchError::Failed {
@@ -1564,8 +1546,9 @@ mod tests {
             ),
             (
                 InvoiceError::Kv(KvError::CorruptRecord {
-                    secondary: INVOICES_SECONDARY.to_string(),
-                    key: payment_hash_key(hash),
+                    primary: PRIMARY,
+                    secondary: INVOICES_SECONDARY,
+                    key: payment_hash_key(hash).into(),
                     source: RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
                 }),
                 ErrorKind::Internal,

@@ -418,9 +418,6 @@ where
     kv_store: Arc<DynStore>,
     logger: L,
     cache_policy: PhantomData<P>,
-    /// Counts the reads and guarded mutations that asked for the mutation lock.
-    #[cfg(test)]
-    lock_requests: std::sync::atomic::AtomicUsize,
 }
 
 impl<SO: StorableObject, L: Deref, P: CachePolicy> DataStore<SO, L, P>
@@ -453,14 +450,7 @@ where
             kv_store,
             logger,
             cache_policy: PhantomData,
-            #[cfg(test)]
-            lock_requests: std::sync::atomic::AtomicUsize::new(0),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lock_requests(&self) -> usize {
-        self.lock_requests.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Stores `object`, overwriting any object previously stored under the same id.
@@ -565,9 +555,6 @@ where
         &self,
         id: &SO::Id,
     ) -> Result<Option<SO>, DataStoreReadError> {
-        #[cfg(test)]
-        self.lock_requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _guard = self.mutation_lock.read().await;
         self.lookup(id).await
     }
@@ -590,9 +577,6 @@ where
         let mut slots: Vec<PeekRead<SO>> = Vec::with_capacity(unique_ids.len());
         let mut missing = Vec::new();
         {
-            #[cfg(test)]
-            self.lock_requests
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _guard = self.mutation_lock.read().await;
             let locked_cache = self.cache.lock().expect("lock");
             for (idx, id) in unique_ids.iter().enumerate() {
@@ -665,9 +649,6 @@ where
         id: &SO::Id,
         fail_stop: &FailStopCell,
     ) -> Result<Option<SO>, Error> {
-        #[cfg(test)]
-        self.lock_requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _guard = self.mutation_lock.read().await;
         fail_stop.admit()?;
         self.lookup(id)
@@ -737,14 +718,6 @@ where
         }
     }
 
-    /// Like [`Self::write_lock`], recording the lock request for payment-path lock tests.
-    pub(crate) async fn write_lock_counted(&self) -> DataStoreWriteGuard<'_, SO, L, P> {
-        #[cfg(test)]
-        self.lock_requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.write_lock().await
-    }
-
     /// Like [`Self::mutate`], for a payment-path write (J11): refused with
     /// [`Error::FailStopped`] once `fail_stop` is set, checked under the mutation lock, and its
     /// write is guarded for `operation` on `payment_id`.
@@ -776,9 +749,6 @@ where
         F: FnOnce(Option<SO>) -> Fut,
         Fut: Future<Output = Result<Option<(SO, FailStopOperation)>, Error>>,
     {
-        #[cfg(test)]
-        self.lock_requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _guard = self.mutation_lock.write().await;
         if fail_stop.is_set() {
             return Err(Error::FailStopped);
@@ -1366,14 +1336,6 @@ where
 
     pub(crate) fn logger(&self) -> &L {
         &self.store.logger
-    }
-
-    pub(crate) fn primary_namespace(&self) -> &str {
-        &self.store.primary_namespace
-    }
-
-    pub(crate) fn secondary_namespace(&self) -> &str {
-        &self.store.secondary_namespace
     }
 }
 

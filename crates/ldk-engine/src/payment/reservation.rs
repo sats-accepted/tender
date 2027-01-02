@@ -30,6 +30,7 @@ use crate::payment::attempt::{
     attempt_id, hand_off_id, is_outbound_lightning, next_attempt, SendRefusal,
     FIRST_NUMBERED_ATTEMPT,
 };
+use crate::payment::hash_index::PaymentHashIndex;
 use crate::payment::store::{
     PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, StoredPaymentDetails,
 };
@@ -115,6 +116,11 @@ pub(crate) enum ReserveRefusal {
     /// The key holds a record that is not an outbound Lightning payment, which a send never
     /// overwrites.
     OtherPayment { direction: PaymentDirection },
+    /// The send of another ID that the index names for the hash is in flight or succeeded.
+    SentUnderOtherId {
+        payment_id: PaymentId,
+        status: PaymentStatus,
+    },
     /// LDK lists an attempt for the hash that is in flight or not yet resolved (J9).
     Unresolved { payment_id: PaymentId },
 }
@@ -126,6 +132,7 @@ impl From<ReserveRefusal> for Error {
             ReserveRefusal::FulfilledUnderUnknownId { .. }
             | ReserveRefusal::ListedAfterRemoval { .. }
             | ReserveRefusal::OtherPayment { .. }
+            | ReserveRefusal::SentUnderOtherId { .. }
             | ReserveRefusal::Unresolved { .. } => Error::DuplicatePayment,
         }
     }
@@ -457,6 +464,7 @@ where
 /// The reservation steps of a send, shared by every send entry point and the event handler.
 pub(crate) struct Reservations {
     payment_store: Arc<PaymentStore>,
+    payment_hash_index: Arc<PaymentHashIndex>,
     tombstones: Arc<TombstoneStore>,
     index: Arc<ReservationIndex<Arc<Logger>>>,
     event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
@@ -468,6 +476,7 @@ pub(crate) struct Reservations {
 impl Reservations {
     pub(crate) fn new(
         payment_store: Arc<PaymentStore>,
+        payment_hash_index: Arc<PaymentHashIndex>,
         tombstones: Arc<TombstoneStore>,
         index: Arc<ReservationIndex<Arc<Logger>>>,
         event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
@@ -477,6 +486,7 @@ impl Reservations {
     ) -> Self {
         Self {
             payment_store,
+            payment_hash_index,
             tombstones,
             index,
             event_sink,
@@ -525,6 +535,7 @@ impl Reservations {
             .reserve(
                 &template,
                 hash,
+                &self.payment_hash_index,
                 &self.tombstones,
                 &self.index,
                 &self.fail_stop,

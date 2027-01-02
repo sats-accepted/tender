@@ -4332,7 +4332,7 @@ mod tests {
         }
 
         #[test]
-        fn sqlite_schema_4_upgrades_to_6_and_refuses_schema_7() {
+        fn sqlite_schema_4_upgrades_to_7_and_refuses_schema_8() {
             let dir = TempDataDir::new("activity-schema-v5");
             block_on(async {
                 let (kv, _, _, _) = open_kv(&dir);
@@ -4366,7 +4366,7 @@ mod tests {
                     SchemaVersion::decode(&raw_schema),
                     Ok(SchemaVersion {
                         network: Network::Regtest,
-                        version: 6,
+                        version: 7,
                     })
                 );
                 assert_eq!(
@@ -4389,7 +4389,7 @@ mod tests {
                     SCHEMA_VERSION_KEY,
                     SchemaVersion {
                         network: Network::Regtest,
-                        version: 7,
+                        version: 8,
                     }
                     .encode(),
                 )
@@ -4397,7 +4397,7 @@ mod tests {
                 .unwrap();
                 assert!(matches!(
                     init_schema(&kv, Network::Regtest, true).await,
-                    Err(KvError::NewerSchema { found: 7, known: 6 })
+                    Err(KvError::NewerSchema { found: 8, known: 7 })
                 ));
             });
         }

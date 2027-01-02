@@ -16,7 +16,7 @@ use tender_ldk_engine::vss_client::types::{
 };
 
 use super::*;
-use crate::tests::{StubEsplora, settings, unexpected_fail_stop, vector};
+use crate::tests::{StubEsplora, settings, signed_test_invoice, unexpected_fail_stop, vector};
 
 #[derive(Default)]
 struct Server {
@@ -27,6 +27,10 @@ struct Server {
     lose_at_renewal: bool,
     /// Every write from now on conflicts.
     fail_writes: bool,
+    /// Every removal under this prefix conflicts.
+    kept_prefix: Option<String>,
+    /// Removals refused for `kept_prefix`.
+    refused_removals: usize,
     /// If `Some((prefix, 0))`, fail the next `/putObjects` touching `prefix` once and clear;
     /// if `Some((prefix, n))`, decrement when a `/putObjects` touches `prefix`.
     fail_prefix_countdown: Option<(String, usize)>,
@@ -60,6 +64,16 @@ fn refusal(code: ErrorCode) -> (&'static str, Vec<u8>) {
 }
 
 impl Server {
+    /// Refuses a request that removes a key under `kept_prefix`.
+    fn keeps(&mut self, removed: &[KeyValue]) -> bool {
+        let kept = self
+            .kept_prefix
+            .as_ref()
+            .is_some_and(|prefix| removed.iter().any(|item| item.key.starts_with(prefix)));
+        self.refused_removals += usize::from(kept);
+        kept
+    }
+
     fn answer(&mut self, path: &str, body: &[u8]) -> (&'static str, Vec<u8>) {
         let reply = match path {
             "/acquireLease" => {
@@ -77,6 +91,9 @@ impl Server {
             }
             "/deleteObject" => {
                 let request = DeleteObjectRequest::decode(body).unwrap();
+                if self.keeps(request.key_value.as_slice()) {
+                    return refusal(ErrorCode::ConflictException);
+                }
                 self.objects.remove(&request.key_value.unwrap().key);
                 DeleteObjectResponse::default().encode_to_vec()
             }
@@ -97,6 +114,9 @@ impl Server {
                     return refusal(ErrorCode::ConflictException);
                 }
                 let request = PutObjectRequest::decode(body).unwrap();
+                if self.keeps(&request.delete_items) {
+                    return refusal(ErrorCode::ConflictException);
+                }
                 if let Some((ref prefix, remaining)) = self.fail_prefix_countdown
                     && request
                         .transaction_items
@@ -216,6 +236,7 @@ fn serve(stream: TcpStream, server: &Mutex<Server>) {
                     request
                         .transaction_items
                         .iter()
+                        .chain(&request.delete_items)
                         .any(|item| item.key.starts_with(&stall.prefix))
                 })
             })
@@ -449,6 +470,154 @@ fn a_store_the_cell_has_not_seen_refuses_force_close_until_the_next_verified_sta
         }
         assert_eq!(host.vss.released(), [1, 2, 3, 4, 5, 6]);
     });
+}
+
+#[test]
+fn a_migration_reads_its_own_writes_and_leaves_a_store_its_cell_accepts() {
+    use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+    use tender_ldk_engine::lightning::util::ser::Writeable;
+    use tender_ldk_engine::payment::{
+        PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+    };
+
+    let host = Host::new();
+    let cell = Arc::new(Cell::default());
+    let with_cell = |start_mode| VssConfig {
+        freshness: Some((
+            Arc::clone(&cell) as Arc<dyn FreshnessCell>,
+            FreshnessStartMode::Normal,
+        )),
+        ..host.config(start_mode)
+    };
+    let hash = PaymentHash([0x31; 32]);
+    let key = kv::payment_hash_key(hash);
+    let received = PaymentDetails {
+        id: PaymentId(hash.0),
+        kind: PaymentKind::Bolt11 {
+            hash,
+            preimage: None,
+            secret: None,
+            counterparty_skimmed_fee_msat: None,
+        },
+        amount_msat: Some(1_000),
+        fee_paid_msat: None,
+        direction: PaymentDirection::Inbound,
+        status: PaymentStatus::Succeeded,
+        latest_update_timestamp: 1,
+    }
+    .encode();
+    let schema = |version| {
+        kv::SchemaVersion {
+            network: Network::Regtest,
+            version,
+        }
+        .encode()
+    };
+    host.runtime.block_on(async {
+        let wallet = host.started(with_cell(VssStartMode::InitializeEmpty)).await;
+        for (primary, secondary, key, buf) in [
+            ("payments", "", &*key, received.clone()),
+            (
+                kv::PRIMARY,
+                kv::META_SECONDARY,
+                kv::SCHEMA_VERSION_KEY,
+                schema(6),
+            ),
+        ] {
+            wallet.kv.write(primary, secondary, key, buf).await.unwrap();
+        }
+        wallet.stop().await.unwrap();
+
+        // The first start migrates and reads on in the same session; the second verifies it.
+        for _ in 0..2 {
+            let wallet = host.started(with_cell(VssStartMode::Normal)).await;
+            assert_eq!(wallet.store_freshness, StoreFreshness::VssFreshnessProven);
+            for (primary, secondary, key, expected) in [
+                (
+                    kv::PRIMARY,
+                    kv::META_SECONDARY,
+                    kv::SCHEMA_VERSION_KEY,
+                    Some(schema(7)),
+                ),
+                (kv::PRIMARY, kv::META_SECONDARY, kv::MIGRATION_KEY, None),
+                (
+                    kv::PRIMARY,
+                    kv::PAYMENTS_SECONDARY,
+                    &*key,
+                    Some(received.clone()),
+                ),
+                ("payments", "", &*key, None),
+            ] {
+                let read = wallet.kv.read_optional(primary, secondary, key).await;
+                assert_eq!(read.unwrap(), expected, "{primary}/{secondary}/{key}");
+            }
+            wallet.stop().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_migration_that_cannot_remove_old_sends_leaves_the_money_state_gate_open() {
+    let schema_6 = kv::SchemaVersion {
+        network: Network::Regtest,
+        version: 6,
+    }
+    .encode();
+    // One key goes out as a removal, several as a batch.
+    for count in [1, 2] {
+        let host = Host::new();
+        let sends = (kv::PRIMARY, kv::SENDS_SECONDARY);
+        let keys: Vec<String> = (1..=count)
+            .map(|n| kv::payment_hash_key(PaymentHash([n; 32])))
+            .collect();
+        host.runtime.block_on(async {
+            let wallet = host
+                .started(host.config(VssStartMode::InitializeEmpty))
+                .await;
+            // The server sees obfuscated keys, so a probe shows which namespace holds the sends.
+            let probe = vec![0; 2 * PROBE_BYTES];
+            let old = &wallet.kv;
+            old.write(sends.0, sends.1, "probe", probe).await.unwrap();
+            old.remove(sends.0, sends.1, "probe").await.unwrap();
+            for key in &keys {
+                old.write(sends.0, sends.1, key, vec![1, 0]).await.unwrap();
+            }
+            let version = (kv::PRIMARY, kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY);
+            old.write(version.0, version.1, version.2, schema_6.clone())
+                .await
+                .unwrap();
+            wallet.stop().await.unwrap();
+            {
+                let mut server = host.vss.server.lock().unwrap();
+                let probed = server.probed.take().unwrap();
+                let (prefix, _) = probed.split_once('#').unwrap();
+                server.kept_prefix = Some(format!("{prefix}#"));
+            }
+
+            let wallet = host.started(host.config(VssStartMode::Normal)).await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while host.vss.server.lock().unwrap().refused_removals == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the migration removes the old sends");
+
+            // A frozen gate would refuse this write.
+            let manager = wallet
+                .kv
+                .read_optional("", "", "manager")
+                .await
+                .unwrap()
+                .expect("a started node has written its manager");
+            wallet.kv.write("", "", "manager", manager).await.unwrap();
+            let mut left = wallet.kv.list(sends.0, sends.1).await.unwrap();
+            left.sort();
+            assert_eq!(left, keys);
+            wallet.stop().await.unwrap();
+            assert_eq!(host.vss.released(), [1, 2]);
+        });
+    }
 }
 
 #[test]
@@ -735,6 +904,79 @@ fn a_send_dropped_during_its_activity_write_leaves_the_money_state_gate_open() {
     });
 }
 
+#[test]
+fn an_invoice_read_dropped_while_it_clears_a_barrier_leaves_the_money_state_gate_open() {
+    use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+    use tender_ldk_engine::payment::migration::PaymentHashEntry;
+
+    let host = Host::new();
+    host.runtime.block_on(async {
+        let wallet = Arc::new(
+            host.started(host.config(VssStartMode::InitializeEmpty))
+                .await,
+        );
+        let hash = PaymentHash([0x5b; 32]);
+        let key = kv::payment_hash_key(hash);
+        wallet
+            .kv
+            .write_invoice(hash, &signed_test_invoice(hash), None)
+            .await
+            .unwrap();
+        let at = (kv::PRIMARY, kv::PAYMENT_HASHES_SECONDARY);
+        // The server sees obfuscated keys, so a probe shows which namespace is the index's.
+        let probe = vec![0; 2 * PROBE_BYTES];
+        wallet.kv.write(at.0, at.1, "probe", probe).await.unwrap();
+        wallet.kv.remove(at.0, at.1, "probe").await.unwrap();
+        let barrier = PaymentHashEntry {
+            inbound: Some(PaymentId([0x5c; 32])),
+            outbound: None,
+        };
+        wallet
+            .kv
+            .write(at.0, at.1, &key, barrier.encode().unwrap())
+            .await
+            .unwrap();
+        let (arrived, arrival) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        {
+            let mut server = host.vss.server.lock().unwrap();
+            let probed = server.probed.take().unwrap();
+            let (prefix, _) = probed.split_once('#').unwrap();
+            server.stall = Some(Stall {
+                prefix: format!("{prefix}#"),
+                arrived,
+                resume: resumed,
+            });
+        }
+
+        let reading = tokio::spawn({
+            let wallet = Arc::clone(&wallet);
+            async move { wallet.invoice(hash).await }
+        });
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        reading.abort();
+        assert!(reading.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+
+        // A frozen gate would refuse this write, which waits for the one before it.
+        let manager = wallet
+            .kv
+            .read_optional("", "", "manager")
+            .await
+            .unwrap()
+            .expect("a started node has written its manager");
+        wallet.kv.write("", "", "manager", manager).await.unwrap();
+        assert_eq!(
+            wallet.kv.read_optional(at.0, at.1, &key).await.unwrap(),
+            None
+        );
+        let invoice = wallet.invoice(hash).await.unwrap().unwrap();
+        assert_eq!(invoice.state(), crate::InvoiceState::Open { failure: None });
+        Arc::into_inner(wallet).unwrap().stop().await.unwrap();
+        assert_eq!(host.vss.released(), [1]);
+    });
+}
+
 async fn recorded_sends(wallet: &Wallet) -> usize {
     wallet.activity(None).await.unwrap().entries.len()
 }
@@ -818,9 +1060,9 @@ fn a_failed_start_that_fail_stops_quiescently_withholds_the_vss_lease() {
         .unwrap();
 
     host.runtime.block_on(async {
-        // Run 1: learn the obfuscated prefix of LDK's `payments` namespace, then plant an open
+        // Run 1: learn the obfuscated prefix of the `tender / payments` namespace, then plant an open
         // reservation + Pending payment by letting the Pending write succeed and failing the
-        // rollback write to `payments`.
+        // rollback write to `tender / payments`.
         let wallet = host
             .start(
                 &host.settings,
@@ -832,10 +1074,19 @@ fn a_failed_start_that_fail_stops_quiescently_withholds_the_vss_lease() {
         let probe = vec![0; 2 * PROBE_BYTES];
         wallet
             .kv
-            .write("payments", "", "probe", probe)
+            .write(
+                crate::kv::PRIMARY,
+                crate::kv::PAYMENTS_SECONDARY,
+                "probe",
+                probe,
+            )
             .await
             .unwrap();
-        wallet.kv.remove("payments", "", "probe").await.unwrap();
+        wallet
+            .kv
+            .remove(crate::kv::PRIMARY, crate::kv::PAYMENTS_SECONDARY, "probe")
+            .await
+            .unwrap();
         let payments_prefix = {
             let mut server = host.vss.server.lock().unwrap();
             let probed = server.probed.take().unwrap();
@@ -856,7 +1107,7 @@ fn a_failed_start_that_fail_stops_quiescently_withholds_the_vss_lease() {
         assert_eq!(host.vss.released(), Vec::<u64>::new());
 
         // Run 2: reclaim the held lease via TakeoverOnStart and fail ONLY the first write to
-        // `payments` during Node::start() (ReconcileWrite). Subsequent StopSequence writes
+        // `tender / payments` during Node::start() (ReconcileWrite). Subsequent StopSequence writes
         // succeed, so the fail-stop finishes quiescently, yet build_and_start must await
         // wait_fail_stop_done() and still withhold VSS lease release.
         let observed = Arc::new(Mutex::new(Vec::new()));

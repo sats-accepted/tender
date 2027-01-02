@@ -188,11 +188,11 @@ use lightning_types::features::{
 use lightning_types::payment::PaymentHash;
 use liquidity::LiquiditySource;
 use logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
-use payment::inbound_hash_index::InboundPaymentHashIndex;
+use payment::hash_index::PaymentHashIndex;
 use payment::reservation::Reservations;
 use payment::{
     Bolt11Payment, InboundPaymentBatchItem, InboundPaymentLookup, OnchainPayment, PaymentDetails,
-    PaymentDetailsPage, PaymentDirection, PaymentKind, PaymentRecord,
+    PaymentDetailsPage, PaymentDirection, PaymentHashLookup, PaymentRecord,
 };
 pub use payment::{
     DirectBumpOutcome, OnchainOperationId, OnchainSendEstimate, PreparedBroadcastOutcome,
@@ -206,7 +206,8 @@ pub use splice_watch::{SpliceOutRound, SpliceOutRoundState, SpliceTxStatus};
 pub use tokio;
 use types::{
     Broadcaster, ChainMonitor, ChannelManager, DynStore, DynStoreTrait, Graph, KeysManager,
-    OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, TombstoneStore, Wallet,
+    OnchainTxStore, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper,
+    TombstoneStore, Wallet,
 };
 pub use types::{
     ChannelCounterparty, ChannelDetails, CustomTlvRecord, ExpectedSpliceInContribution,
@@ -419,10 +420,11 @@ pub struct Node {
     scorer: Arc<Mutex<Scorer>>,
     peer_store: Arc<PeerStore<Arc<Logger>>>,
     payment_store: Arc<PaymentStore>,
+    onchain_tx_store: Arc<OnchainTxStore>,
     tombstones: Arc<TombstoneStore>,
     reservations: Arc<Reservations>,
     reservations_reconciled: std::sync::atomic::AtomicBool,
-    inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+    payment_hash_index: Arc<PaymentHashIndex>,
     is_running: Arc<RwLock<bool>>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     fail_stop: Arc<FailStopCell>,
@@ -1005,7 +1007,7 @@ impl Node {
             Arc::clone(&self.payment_store),
             Arc::clone(&self.tombstones),
             Arc::clone(&self.reservations),
-            Arc::clone(&self.inbound_payment_hash_index),
+            Arc::clone(&self.payment_hash_index),
             Arc::clone(&self.peer_store),
             Arc::clone(&self.keys_manager),
             Arc::clone(&self.onion_messenger),
@@ -1444,7 +1446,7 @@ impl Node {
             Arc::clone(&self.liquidity_source),
             Arc::clone(&self.payment_store),
             Arc::clone(&self.reservations),
-            Arc::clone(&self.inbound_payment_hash_index),
+            Arc::clone(&self.payment_hash_index),
             Arc::clone(&self.router),
             Arc::clone(&self.peer_store),
             Arc::clone(&self.config),
@@ -3841,6 +3843,7 @@ impl Node {
                         .get_stored_classified(&legacy_id)
                         .await
                         .map_err(DataStoreReadError::into_payment_error)?
+                        .filter(|stored| stored.details.direction == PaymentDirection::Inbound)
                 }
             }
         };
@@ -3883,20 +3886,47 @@ impl Node {
         &self,
         payment_hash: &PaymentHash,
     ) -> Result<InboundPaymentLookup, Error> {
-        self.runtime
-            .block_on(self.inbound_payment_by_hash_async(payment_hash))
+        self.runtime.block_on(self.payment_hash_index.lookup(
+            &self.payment_store,
+            &self.channel_manager,
+            payment_hash,
+        ))
     }
 
-    /// Async counterpart to [`Self::inbound_payment_by_hash`] that awaits the inbound payment
-    /// hash index and payment store directly without blocking a Tokio worker or blocking-pool
-    /// thread.
+    /// Async counterpart to [`Self::inbound_payment_by_hash`] that awaits the payment hash
+    /// index and payment store directly without blocking a Tokio worker or blocking-pool thread.
+    ///
+    /// Dropping the future cancels its reads, but not the clearing of a stale barrier, which
+    /// [`Self::stop`] waits for.
     pub async fn inbound_payment_by_hash_async(
         &self,
         payment_hash: &PaymentHash,
     ) -> Result<InboundPaymentLookup, Error> {
-        self.inbound_payment_hash_index
-            .lookup(&self.payment_store, &self.channel_manager, payment_hash)
-            .await
+        let read = self
+            .payment_hash_index
+            .lookup_read_only(&self.payment_store, &self.channel_manager, payment_hash)
+            .await?;
+        if let Some(lookup) = read {
+            return Ok(lookup);
+        }
+
+        let (done, cleared) = tokio::sync::oneshot::channel();
+        let index = Arc::clone(&self.payment_hash_index);
+        let payment_store = Arc::clone(&self.payment_store);
+        let channel_manager = Arc::clone(&self.channel_manager);
+        let hash = *payment_hash;
+        self.runtime.spawn_persister_task(async move {
+            let _ = done.send(index.lookup(&payment_store, &channel_manager, &hash).await);
+        });
+        cleared.await.map_err(|e| {
+            log_error!(
+                self.logger,
+                "Clearing the stale barrier of payment hash {} did not finish: {}",
+                payment_hash,
+                e
+            );
+            Error::PersistenceFailed
+        })?
     }
 
     /// Looks up many inbound BOLT11 payments at once, returning one item per element of
@@ -3912,15 +3942,71 @@ impl Node {
         &self,
         payment_hashes: &[PaymentHash],
     ) -> Result<Vec<InboundPaymentBatchItem>, Error> {
-        self.runtime
-            .block_on(self.inbound_payment_hash_index.lookup_many(
-                &self.payment_store,
-                &self.channel_manager,
-                payment_hashes,
-            ))
+        self.runtime.block_on(self.payment_hash_index.lookup_many(
+            &self.payment_store,
+            &self.channel_manager,
+            payment_hashes,
+        ))
     }
 
-    /// Remove the payment with the given id from the store.
+    /// Looks up Lightning inbound presence and any outbound payment record for `payment_hash`.
+    ///
+    /// Serialized under the claim lock. Returns [`Error::CorruptPaymentRecord`] if the index entry
+    /// or a referenced payment record cannot be decrypted or decoded, and
+    /// [`Error::PersistenceFailed`] on a store error.
+    pub fn payment_by_hash(&self, payment_hash: &PaymentHash) -> Result<PaymentHashLookup, Error> {
+        self.runtime
+            .block_on(self.payment_by_hash_async(payment_hash))
+    }
+
+    /// Async counterpart to [`Self::payment_by_hash`].
+    pub async fn payment_by_hash_async(
+        &self,
+        payment_hash: &PaymentHash,
+    ) -> Result<PaymentHashLookup, Error> {
+        self.payment_hash_index
+            .lookup_payment_by_hash(&self.payment_store, &self.channel_manager, payment_hash)
+            .await
+    }
+
+    /// Retrieve an engine-internal BDK on-chain transaction record by `payment_id`.
+    ///
+    /// Returns [`Error::CorruptPaymentRecord`] if the stored record cannot be decrypted or
+    /// decoded, and [`Error::PersistenceFailed`] if reading from the store fails.
+    pub fn onchain_tx_record(
+        &self,
+        payment_id: &PaymentId,
+    ) -> Result<Option<PaymentDetails>, Error> {
+        self.runtime
+            .block_on(self.onchain_tx_record_async(payment_id))
+    }
+
+    /// Async counterpart to [`Self::onchain_tx_record`].
+    pub async fn onchain_tx_record_async(
+        &self,
+        payment_id: &PaymentId,
+    ) -> Result<Option<PaymentDetails>, Error> {
+        self.onchain_tx_store
+            .get_classified(payment_id)
+            .await
+            .map_err(DataStoreReadError::into_payment_error)
+    }
+
+    /// Retrieves a page of engine-internal BDK on-chain transaction records, ordered newest-first.
+    pub fn list_onchain_tx_records(
+        &self,
+        page_token: Option<payment::PageToken>,
+    ) -> Result<PaymentDetailsPage, Error> {
+        let page = self
+            .runtime
+            .block_on(self.onchain_tx_store.list_page(page_token))?;
+        Ok(PaymentDetailsPage {
+            payments: page.objects,
+            next_page_token: page.next_page_token,
+        })
+    }
+
+    /// Remove the Lightning payment with the given id from the store.
     ///
     /// An outbound Lightning payment still in flight is refused with
     /// [`Error::PaymentInFlight`]. Removing a send forgets it: a later send to the same invoice is
@@ -3929,30 +4015,16 @@ impl Node {
     pub fn remove_payment(&self, payment_id: &PaymentId) -> Result<(), Error> {
         self.fail_stop.admit()?;
         self.runtime.block_on(async {
-            let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
-            let stored = self
-                .payment_store
-                .get_stored_admitted(payment_id, &self.fail_stop)
-                .await?;
-            let inbound_bolt11_hash = match stored.map(|stored| stored.details) {
-                Some(PaymentDetails {
-                    direction: PaymentDirection::Inbound,
-                    kind: PaymentKind::Bolt11 { hash, .. },
-                    ..
-                }) => Some(hash),
-                _ => None,
-            };
-            // Delete the payment record before the hash index: a failure in between leaves a
-            // dangling index entry that reconciles on lookup rather than hiding a paid record.
-            self.wallet
-                .remove_payment_leaving_tombstone(payment_id, &self.tombstones, &self.fail_stop)
-                .await?;
-            if let Some(hash) = inbound_bolt11_hash {
-                self.inbound_payment_hash_index
-                    .remove_if_pointing_to_locked(&claim_guard, &hash, *payment_id)
-                    .await?;
-            }
-            Ok(())
+            let claim_guard = self.payment_hash_index.lock_claim().await;
+            self.payment_store
+                .remove_leaving_tombstone(
+                    &claim_guard,
+                    payment_id,
+                    &self.payment_hash_index,
+                    &self.tombstones,
+                    &self.fail_stop,
+                )
+                .await
         })
     }
 
@@ -4940,6 +5012,7 @@ pub(crate) mod fail_stop_tests {
     use crate::entropy::NodeEntropy;
     use crate::io::test_utils::InMemoryStore;
     use crate::logger::{LogRecord, LogWriter};
+    use crate::payment::PaymentKind;
     use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription};
     use lightning_types::payment::PaymentPreimage;
 
@@ -6232,10 +6305,20 @@ pub(crate) mod fail_stop_tests {
 
         use crate::event::tests::SharedBarrierTestStore;
         use crate::io::{
-            INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE as INDEX_NS,
-            INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE as INDEX_SUB,
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS_NS,
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE as PAYMENTS_SUB,
+            LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS_NS,
+            LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE as PAYMENTS_SUB,
+            PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE as INDEX_NS,
+            PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE as INDEX_SUB,
+        };
+        const PAYMENTS_TEST_NS: &str = "tender/payments";
+        const INDEX_TEST_NS: &str = "tender/payment_hashes";
+        let encode_inbound = |id: PaymentId| {
+            crate::payment::hash_index::PaymentHashEntry {
+                inbound: Some(id),
+                outbound: None,
+            }
+            .encode()
+            .unwrap()
         };
 
         let (payee, _) = Setup::new(40).build();
@@ -6262,7 +6345,7 @@ pub(crate) mod fail_stop_tests {
         let invalid_id = PaymentId([0x12; 32]);
         let invalid_key = hex_utils::to_string(&invalid_id.0);
         write_raw(PAYMENTS_NS, PAYMENTS_SUB, &invalid_key, vec![0x01]);
-        store.fail_read(PAYMENTS_NS, &invalid_key, io::ErrorKind::InvalidData);
+        store.fail_read(PAYMENTS_TEST_NS, &invalid_key, io::ErrorKind::InvalidData);
         assert_eq!(
             node.payment_record(&invalid_id),
             Err(Error::CorruptPaymentRecord)
@@ -6329,7 +6412,7 @@ pub(crate) mod fail_stop_tests {
         let invalid_invoice = invoice_from(&payee);
         let invalid_invoice_key = hex_utils::to_string(&invalid_invoice.payment_hash().0);
         store.fail_read(
-            PAYMENTS_NS,
+            PAYMENTS_TEST_NS,
             &invalid_invoice_key,
             io::ErrorKind::InvalidData,
         );
@@ -6341,7 +6424,7 @@ pub(crate) mod fail_stop_tests {
 
         let other_id = PaymentId([0x13; 32]);
         let other_key = hex_utils::to_string(&other_id.0);
-        store.fail_read(PAYMENTS_NS, &other_key, io::ErrorKind::Other);
+        store.fail_read(PAYMENTS_TEST_NS, &other_key, io::ErrorKind::Other);
         assert_eq!(
             node.payment_record(&other_id),
             Err(Error::PersistenceFailed)
@@ -6358,7 +6441,11 @@ pub(crate) mod fail_stop_tests {
 
         let invalid_index_hash = PaymentHash([0x22; 32]);
         let invalid_index_key = hex_utils::to_string(&invalid_index_hash.0);
-        store.fail_read(INDEX_NS, &invalid_index_key, io::ErrorKind::InvalidData);
+        store.fail_read(
+            INDEX_TEST_NS,
+            &invalid_index_key,
+            io::ErrorKind::InvalidData,
+        );
         assert_eq!(
             node.inbound_payment_by_hash(&invalid_index_hash),
             Err(Error::CorruptPaymentRecord)
@@ -6371,7 +6458,7 @@ pub(crate) mod fail_stop_tests {
             INDEX_NS,
             INDEX_SUB,
             &hex_utils::to_string(&bad_indexed_hash.0),
-            bad_indexed_id.0.to_vec(),
+            encode_inbound(bad_indexed_id),
         );
         write_raw(
             PAYMENTS_NS,
@@ -6390,10 +6477,10 @@ pub(crate) mod fail_stop_tests {
             INDEX_NS,
             INDEX_SUB,
             &hex_utils::to_string(&invalid_indexed_hash.0),
-            invalid_indexed_id.0.to_vec(),
+            encode_inbound(invalid_indexed_id),
         );
         store.fail_read(
-            PAYMENTS_NS,
+            PAYMENTS_TEST_NS,
             &hex_utils::to_string(&invalid_indexed_id.0),
             io::ErrorKind::InvalidData,
         );
@@ -6417,7 +6504,7 @@ pub(crate) mod fail_stop_tests {
 
         let invalid_legacy_hash = PaymentHash([0x28; 32]);
         store.fail_read(
-            PAYMENTS_NS,
+            PAYMENTS_TEST_NS,
             &hex_utils::to_string(&invalid_legacy_hash.0),
             io::ErrorKind::InvalidData,
         );
@@ -6429,7 +6516,7 @@ pub(crate) mod fail_stop_tests {
 
         let other_index_hash = PaymentHash([0x29; 32]);
         store.fail_read(
-            INDEX_NS,
+            INDEX_TEST_NS,
             &hex_utils::to_string(&other_index_hash.0),
             io::ErrorKind::Other,
         );
@@ -6445,10 +6532,10 @@ pub(crate) mod fail_stop_tests {
             INDEX_NS,
             INDEX_SUB,
             &hex_utils::to_string(&other_indexed_hash.0),
-            other_indexed_id.0.to_vec(),
+            encode_inbound(other_indexed_id),
         );
         store.fail_read(
-            PAYMENTS_NS,
+            PAYMENTS_TEST_NS,
             &hex_utils::to_string(&other_indexed_id.0),
             io::ErrorKind::Other,
         );
@@ -6460,7 +6547,7 @@ pub(crate) mod fail_stop_tests {
 
         let other_legacy_hash = PaymentHash([0x2c; 32]);
         store.fail_read(
-            PAYMENTS_NS,
+            PAYMENTS_TEST_NS,
             &hex_utils::to_string(&other_legacy_hash.0),
             io::ErrorKind::Other,
         );
@@ -6481,7 +6568,7 @@ pub(crate) mod fail_stop_tests {
             ])
         );
         store.fail_read(
-            PAYMENTS_NS,
+            PAYMENTS_TEST_NS,
             &hex_utils::to_string(&unknown_hash.0),
             io::ErrorKind::Other,
         );
@@ -6502,13 +6589,13 @@ pub(crate) mod fail_stop_tests {
         use lightning::events::PaymentFailureReason;
 
         use lightning::util::persist::KVStore;
-        use lightning::util::ser::Readable;
+        use lightning::util::ser::{Readable, Writeable};
 
         use super::*;
         use crate::data_store::StorableObjectId;
         use crate::event::tests::{Fault, KvCall, RecordingEventSink, SharedBarrierTestStore};
         use crate::fail_stop::FailStopCause;
-        use crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS;
+        const PAYMENTS: &str = "tender/payments";
         use crate::payment::reservation::{
             ReservationEntry, OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE as RESERVATIONS,
         };
@@ -6563,19 +6650,23 @@ pub(crate) mod fail_stop_tests {
             id: PaymentId,
         ) -> (Option<(Option<u32>, PaymentStatus)>, Option<u32>) {
             let runtime = runtime();
-            let read = |namespace: &str| {
+            let read = |primary: &str, secondary: &str| {
                 let key = id.encode_to_hex_str();
-                match runtime.block_on(store.inner.read(namespace, "", &key)) {
+                match runtime.block_on(store.inner.read(primary, secondary, &key)) {
                     Ok(bytes) => Some(bytes),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(e) => panic!("reading {}/{}: {}", namespace, key, e),
+                    Err(e) => panic!("reading {}/{}/{}: {}", primary, secondary, key, e),
                 }
             };
-            let record = read(PAYMENTS).map(|bytes| {
+            let record = read(
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+            )
+            .map(|bytes| {
                 let record = StoredPaymentDetails::read(&mut &bytes[..]).unwrap();
                 (record.attempt, record.details.status)
             });
-            let entry = read(RESERVATIONS)
+            let entry = read(RESERVATIONS, "")
                 .map(|bytes| ReservationEntry::read(&mut &bytes[..]).unwrap().attempt);
             (record, entry)
         }
@@ -7081,13 +7172,17 @@ pub(crate) mod fail_stop_tests {
             let paused = store.gate(PAYMENTS, KvCall::Write);
             let first = send_in_thread(&node, &invoice);
             arrive(&node, &paused);
-            let requested = node.payment_store.lock_requests();
+            let requested = node.payment_hash_index.lock_requests();
             let second = send_in_thread(&node, &invoice);
-            wait_until("the second send waits on the payment lock", || {
-                node.payment_store.lock_requests() > requested
+            wait_until("the second send waits on the payment hash lock", || {
+                node.payment_hash_index.lock_requests() > requested
             });
+            // Held until the second is refused: a rolled-back first lets a retry through.
+            let reserved = gate(&node.fail_stop.hooks.after_reserve);
             paused.1.notify_one();
             assert_eq!(second.join().unwrap(), Err(Error::DuplicatePayment));
+            arrive(&node, &reserved);
+            reserved.1.notify_one();
             assert_eq!(first.join().unwrap(), Err(Error::RouteNotFound));
             assert_eq!(hand_offs(&node), 1);
         }
@@ -7107,13 +7202,13 @@ pub(crate) mod fail_stop_tests {
             let paused = store.gate(PAYMENTS, KvCall::Write);
             let sending = send_in_thread(&node, &invoice);
             arrive(&node, &paused);
-            let requested = node.payment_store.lock_requests();
+            let requested = node.payment_hash_index.lock_requests();
             let removing = {
                 let node = Arc::clone(&node);
                 std::thread::spawn(move || node.remove_payment(&id))
             };
-            wait_until("the removal waits on the payment lock", || {
-                node.payment_store.lock_requests() > requested
+            wait_until("the removal waits on the payment hash lock", || {
+                node.payment_hash_index.lock_requests() > requested
             });
             let reserved = gate(&node.fail_stop.hooks.after_reserve);
             paused.1.notify_one();
@@ -7170,7 +7265,12 @@ pub(crate) mod fail_stop_tests {
                 &StoredPaymentDetails::new_unemitted(details),
             );
             runtime()
-                .block_on(store.inner.write(PAYMENTS, "", &key, bytes))
+                .block_on(store.inner.write(
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                    &key,
+                    bytes,
+                ))
                 .unwrap();
             assert!(!node.payment_store.is_cached(&cold));
 
@@ -7178,13 +7278,13 @@ pub(crate) mod fail_stop_tests {
             store.fail(PAYMENTS, KvCall::Write, Fault::BeforeCommit);
             let sending = send_in_thread(&node, &invoice);
             arrive(&node, &paused);
-            let requested = node.payment_store.lock_requests();
+            let requested = node.payment_hash_index.lock_requests();
             let removing = {
                 let node = Arc::clone(&node);
                 std::thread::spawn(move || node.remove_payment(&cold))
             };
-            wait_until("the removal waits on the payment lock", || {
-                node.payment_store.lock_requests() > requested
+            wait_until("the removal waits on the payment hash lock", || {
+                node.payment_hash_index.lock_requests() > requested
             });
             let reads = store.reads.lock().unwrap().len();
             paused.1.notify_one();
@@ -7201,16 +7301,18 @@ pub(crate) mod fail_stop_tests {
 
             let reads = store.reads.lock().unwrap().len();
             let cell = &node.fail_stop;
-            let wallet_removal =
-                node.wallet
-                    .remove_payment_leaving_tombstone(&cold, &node.tombstones, cell);
-            assert_eq!(
-                node.runtime.block_on(wallet_removal),
-                Err(Error::FailStopped)
-            );
-            let removal =
+            let removal = async {
+                let claim_guard = node.payment_hash_index.lock_claim().await;
                 node.payment_store
-                    .remove_leaving_tombstone(&cold, &node.tombstones, cell);
+                    .remove_leaving_tombstone(
+                        &claim_guard,
+                        &cold,
+                        &node.payment_hash_index,
+                        &node.tombstones,
+                        cell,
+                    )
+                    .await
+            };
             assert_eq!(node.runtime.block_on(removal), Err(Error::FailStopped));
             let index = node.reservations.index();
             let ended = crate::payment::reservation::Ended::Released;
@@ -7366,6 +7468,60 @@ pub(crate) mod fail_stop_tests {
         }
 
         #[test]
+        fn a_reservation_write_that_lands_after_its_caller_left_is_read_back() {
+            let Pair {
+                payee, node, store, ..
+            } = pair(98);
+            let invoice = invoice_from(&payee);
+            let hash = invoice.payment_hash();
+            let id = record_id(&invoice);
+            let details = |status| {
+                let kind = PaymentKind::Bolt11 {
+                    hash,
+                    preimage: None,
+                    secret: None,
+                    counterparty_skimmed_fee_msat: None,
+                };
+                let direction = PaymentDirection::Outbound;
+                PaymentDetails::new(id, kind, Some(10_000), None, direction, status)
+            };
+            let failed = StoredPaymentDetails::new_attempt(details(PaymentStatus::Failed), 1);
+            let index = node.reservations.index();
+            node.runtime.block_on(async {
+                node.payment_store.insert_stored(failed).await.unwrap();
+                index.insert_for_test(id, 1).await.unwrap();
+            });
+            let paused = store.gate(PAYMENTS, KvCall::Write);
+            node.runtime.block_on(async {
+                let pending = details(PaymentStatus::Pending);
+                tokio::select! {
+                    _ = node.reservations.reserve(pending, Some(hash), None) => {
+                        panic!("the store call was held")
+                    },
+                    _ = paused.0.notified() => {},
+                }
+            });
+
+            // The store may still commit a write its caller has left.
+            let landed = StoredPaymentDetails::new_attempt(details(PaymentStatus::Pending), 2);
+            let entry = ReservationEntry { id, attempt: 2 };
+            let key = hex_utils::to_string(&id.0);
+            node.runtime.block_on(async {
+                for (primary, secondary, value) in [
+                    ("tender", "payments", landed.encode()),
+                    (RESERVATIONS, "", entry.encode()),
+                ] {
+                    KVStore::write(&*store.inner, primary, secondary, &key, value)
+                        .await
+                        .unwrap();
+                }
+                let read = node.payment_store.get_stored(&id).await.unwrap();
+                assert_eq!(read, Some(landed));
+                assert_eq!(index.entries().await, [entry]);
+            });
+        }
+
+        #[test]
         fn a_rollback_dropped_during_its_publish_leaves_nothing_in_flight() {
             let Pair {
                 payee,
@@ -7479,13 +7635,14 @@ pub(crate) mod fail_stop_tests {
 
             fn write(
                 store: &SharedBarrierTestStore,
-                namespace: &str,
+                primary: &str,
+                secondary: &str,
                 id: PaymentId,
                 bytes: Vec<u8>,
             ) {
                 let key = id.encode_to_hex_str();
                 runtime()
-                    .block_on(store.inner.write(namespace, "", &key, bytes))
+                    .block_on(store.inner.write(primary, secondary, &key, bytes))
                     .unwrap();
             }
 
@@ -7497,14 +7654,20 @@ pub(crate) mod fail_stop_tests {
                 entry: Option<u32>,
             ) {
                 if let Some(record) = record {
-                    write(store, PAYMENTS, record.details.id, record.encode());
+                    write(
+                        store,
+                        crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                        crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                        record.details.id,
+                        record.encode(),
+                    );
                 }
                 if let Some(attempt) = entry {
                     let entry = ReservationEntry {
                         id: record_id(),
                         attempt,
                     };
-                    write(store, RESERVATIONS, record_id(), entry.encode());
+                    write(store, RESERVATIONS, "", record_id(), entry.encode());
                 }
             }
 
@@ -7593,7 +7756,13 @@ pub(crate) mod fail_stop_tests {
                     failed,
                 );
                 let other = StoredPaymentDetails::new_attempt(details, 1);
-                write(&store, PAYMENTS, other_id, other.encode());
+                write(
+                    &store,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                    other_id,
+                    other.encode(),
+                );
                 plant(&store, Some(&outbound(failed, Some(1))), None);
 
                 let (node, sink) = rebuild(&store);
@@ -7880,7 +8049,8 @@ pub(crate) mod fail_stop_tests {
                     );
                     write(
                         &store,
-                        PAYMENTS,
+                        crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                        crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
                         PaymentId(id),
                         StoredPaymentDetails::new_unemitted(details).encode(),
                     );
@@ -7964,19 +8134,23 @@ pub(crate) mod fail_stop_tests {
                 copy
             }
 
-            /// Copies `namespace` from `from` over `to`.
+            /// Copies `(primary, secondary)` from `from` over `to`.
             fn copy_namespace(
                 from: &SharedBarrierTestStore,
                 to: &SharedBarrierTestStore,
-                namespace: &str,
+                primary: &str,
+                secondary: &str,
             ) {
                 let runtime = runtime();
-                for key in runtime.block_on(from.inner.list(namespace, "")).unwrap() {
+                for key in runtime
+                    .block_on(from.inner.list(primary, secondary))
+                    .unwrap()
+                {
                     let bytes = runtime
-                        .block_on(from.inner.read(namespace, "", &key))
+                        .block_on(from.inner.read(primary, secondary, &key))
                         .unwrap();
                     runtime
-                        .block_on(to.inner.write(namespace, "", &key, bytes))
+                        .block_on(to.inner.write(primary, secondary, &key, bytes))
                         .unwrap();
                 }
             }
@@ -8043,8 +8217,13 @@ pub(crate) mod fail_stop_tests {
                 drop(rebuilt);
 
                 // A manager from before the refund does not, so the reservation is released.
-                copy_namespace(&store, &before, PAYMENTS);
-                copy_namespace(&store, &before, RESERVATIONS);
+                copy_namespace(
+                    &store,
+                    &before,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                );
+                copy_namespace(&store, &before, RESERVATIONS, "");
                 let (_stale, stale_sink) = rebuild_on(127, &before, None)
                     .ok()
                     .expect("reconcile succeeded");

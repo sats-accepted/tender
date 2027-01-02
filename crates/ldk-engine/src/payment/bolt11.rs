@@ -29,13 +29,14 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
 use crate::config::{apply_route_parameters_config, Config};
 use crate::connection::ConnectionManager;
+use crate::data_store::DataStoreReadError;
 use crate::data_store::UpdatableObject;
 use crate::error::Error;
 use crate::fail_stop::FailStopCell;
 use crate::liquidity::{LSPS2Offer, LiquiditySource};
 use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
 use crate::payment::attempt::attempt_id;
-use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
+use crate::payment::hash_index::PaymentHashIndex;
 use crate::payment::reservation::{refused_hand_off, Reservations};
 use crate::payment::store::{
     PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
@@ -62,7 +63,7 @@ pub struct Bolt11Payment {
     liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
     payment_store: Arc<PaymentStore>,
     reservations: Arc<Reservations>,
-    inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+    payment_hash_index: Arc<PaymentHashIndex>,
     router: Arc<Router>,
     peer_store: Arc<PeerStore<Arc<Logger>>>,
     config: Arc<Config>,
@@ -86,7 +87,7 @@ impl Bolt11Payment {
         liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
         payment_store: Arc<PaymentStore>,
         reservations: Arc<Reservations>,
-        inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+        payment_hash_index: Arc<PaymentHashIndex>,
         router: Arc<Router>,
         peer_store: Arc<PeerStore<Arc<Logger>>>,
         config: Arc<Config>,
@@ -101,7 +102,7 @@ impl Bolt11Payment {
             liquidity_source,
             payment_store,
             reservations,
-            inbound_payment_hash_index,
+            payment_hash_index,
             router,
             peer_store,
             config,
@@ -556,8 +557,34 @@ impl Bolt11Payment {
         }
 
         self.runtime.block_on(async {
-            let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
-            self.inbound_payment_hash_index
+            let claim_guard = self.payment_hash_index.lock_claim().await;
+            if let Some(outbound_id) = self
+                .payment_hash_index
+                .get_locked(&claim_guard, &payment_hash)
+                .await
+                .map_err(DataStoreReadError::into_persistence_error)?
+                .and_then(|entry| entry.outbound)
+            {
+                if let Some(outbound) = self.payment_store.get(&outbound_id).await? {
+                    if self
+                        .payment_hash_index
+                        .names_send(&payment_hash, &outbound)?
+                        && matches!(
+                            outbound.status,
+                            PaymentStatus::Pending | PaymentStatus::Succeeded
+                        )
+                    {
+                        log_error!(
+                            self.logger,
+                            "Refused manual claim for payment {} due to active circular outbound payment {}",
+                            payment_id,
+                            outbound_id
+                        );
+                        return Err(Error::DuplicatePayment);
+                    }
+                }
+            }
+            self.payment_hash_index
                 .record_if_not_claimed_locked(
                     &claim_guard,
                     &self.payment_store,

@@ -452,6 +452,7 @@ pub(crate) type BumpTransactionEventHandler =
     >;
 
 pub(crate) type PaymentStore = crate::payment::store::PaymentStore<Arc<Logger>>;
+pub(crate) type OnchainTxStore = crate::payment::store::OnchainTxStore<Arc<Logger>>;
 pub(crate) type TombstoneStore = crate::payment::tombstone::TombstoneStore<Arc<Logger>>;
 pub(crate) type ChannelTxFactsStore = DataStore<ChannelTxFacts, Arc<Logger>, KeepLeastRecentlyUsed>;
 

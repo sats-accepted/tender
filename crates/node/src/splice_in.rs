@@ -524,14 +524,12 @@ async fn read_splice_in_lookup(kv: &KvStore, id: UserSpliceId) -> Result<RecordL
         Ok(Some(record)) => Ok(RecordLookup::Found(record)),
         Ok(None) => Ok(RecordLookup::Missing),
         Err(KvError::CorruptRecord {
+            primary,
             secondary,
             key,
             source,
         }) => {
-            log::warn!(
-                "passing over undecodable record {}/{secondary}/{key}: {source}",
-                kv::PRIMARY
-            );
+            log::warn!("passing over undecodable record {primary}/{secondary}/{key}: {source}");
             Ok(RecordLookup::Corrupt)
         }
         Err(error) => Err(error),
@@ -542,14 +540,12 @@ async fn write_or_pass_over(kv: &KvStore, record: &SpliceInRecord) -> Result<(),
     match kv.write_splice_in(record).await {
         Ok(()) => Ok(()),
         Err(KvError::CorruptRecord {
+            primary,
             secondary,
             key,
             source,
         }) => {
-            log::warn!(
-                "passing over undecodable record {}/{secondary}/{key}: {source}",
-                kv::PRIMARY
-            );
+            log::warn!("passing over undecodable record {primary}/{secondary}/{key}: {source}");
             Ok(())
         }
         Err(error) => Err(error),
@@ -560,14 +556,12 @@ async fn remove_or_pass_over(kv: &KvStore, id: UserSpliceId) -> Result<(), KvErr
     match kv.remove_splice_in(id).await {
         Ok(()) => Ok(()),
         Err(KvError::CorruptRecord {
+            primary,
             secondary,
             key,
             source,
         }) => {
-            log::warn!(
-                "passing over undecodable record {}/{secondary}/{key}: {source}",
-                kv::PRIMARY
-            );
+            log::warn!("passing over undecodable record {primary}/{secondary}/{key}: {source}");
             Ok(())
         }
         Err(error) => Err(error),
@@ -3800,6 +3794,13 @@ pub(crate) mod tests {
 
         fn list_unspent(&self) -> Vec<UnspentOutput> {
             Vec::new()
+        }
+
+        fn onchain_tx_record(
+            &self,
+            _: &PaymentId,
+        ) -> Result<Option<tender_ldk_engine::payment::PaymentDetails>, NodeError> {
+            Ok(None)
         }
 
         fn payment_record(&self, _: &PaymentId) -> Result<Option<PaymentRecord>, NodeError> {

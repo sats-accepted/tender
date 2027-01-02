@@ -2451,4 +2451,205 @@ mod batch_tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn lightning_payment_batches_update_freshness_once_and_onchain_records_zero() {
+        use std::num::NonZeroUsize;
+
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash as _;
+        use lightning::ln::channelmanager::PaymentId;
+        use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
+
+        use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed};
+        use crate::fail_stop::FailStopCell;
+        use crate::io::{
+            LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+            LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+            ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE, ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE,
+        };
+        use crate::logger::Logger;
+        use crate::payment::reservation::{
+            Ended, RepairTemplate, ReservationIndex, OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE,
+        };
+        use crate::payment::store::{OnchainTxStore, PaymentStore, StoredPaymentDetails};
+        use crate::payment::tombstone::{TombstoneStore, OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE};
+        use crate::payment::{
+            ConfirmationStatus, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+        };
+        use crate::types::{DynStore, DynStoreWrapper};
+        use crate::PaymentHashIndex;
+
+        let server = MockVss::start();
+        let cell = MemoryCell::new(&server);
+        let store = start(&server, Some(&cell));
+        let dyn_store: Arc<DynStore> = Arc::new(DynStoreWrapper(store.clone()));
+        let logger = Arc::new(Logger::new_log_facade());
+
+        let payment_store = PaymentStore::new(
+            Vec::new(),
+            KeepLeastRecentlyUsed::new(NonZeroUsize::new(64).unwrap()),
+            LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            Arc::clone(&dyn_store),
+            Arc::clone(&logger),
+        );
+        let hash_index = PaymentHashIndex::new(
+            Arc::clone(&dyn_store),
+            NonZeroUsize::new(64).unwrap(),
+            Arc::clone(&logger),
+        );
+        let tombstones = TombstoneStore::new(DataStore::new(
+            Vec::new(),
+            KeepLeastRecentlyUsed::new(NonZeroUsize::new(64).unwrap()),
+            OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE.to_string(),
+            String::new(),
+            Arc::clone(&dyn_store),
+            Arc::clone(&logger),
+        ));
+        let reservations = ReservationIndex::new(DataStore::new(
+            Vec::new(),
+            KeepAllEntries,
+            OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE.to_string(),
+            String::new(),
+            Arc::clone(&dyn_store),
+            Arc::clone(&logger),
+        ));
+        let onchain_store = OnchainTxStore::new(
+            Vec::new(),
+            KeepLeastRecentlyUsed::new(NonZeroUsize::new(64).unwrap()),
+            ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE.to_string(),
+            ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE.to_string(),
+            Arc::clone(&dyn_store),
+            Arc::clone(&logger),
+        );
+        let (fail_stop, _wake) = FailStopCell::new(None);
+
+        // 1. BDK on-chain tx record writes produce ZERO FreshnessCell churn.
+        let seq_before_onchain = cell.seq();
+        let onchain_id = PaymentId([0x11; 32]);
+        onchain_store
+            .insert_or_update(PaymentDetails::new(
+                onchain_id,
+                PaymentKind::Onchain {
+                    txid: bitcoin::Txid::from_byte_array([0x11; 32]),
+                    status: ConfirmationStatus::Unconfirmed,
+                    tx_type: None,
+                },
+                Some(50_000_000),
+                Some(250_000),
+                PaymentDirection::Inbound,
+                PaymentStatus::Pending,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cell.seq(), seq_before_onchain);
+
+        // 2. Lightning outbound reserve (3 keys: reservation + payment + hash_index) -> 1 PUT, 1 cell write.
+        let preimage = PaymentPreimage([0x44; 32]);
+        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+        let out_id = PaymentId(hash.0);
+        let template = RepairTemplate {
+            record: PaymentDetails::new(
+                out_id,
+                PaymentKind::Bolt11 {
+                    hash,
+                    preimage: None,
+                    secret: None,
+                    counterparty_skimmed_fee_msat: None,
+                },
+                Some(10_000),
+                None,
+                PaymentDirection::Outbound,
+                PaymentStatus::Pending,
+            ),
+            invoice_amount_msat: Some(10_000),
+        };
+        let puts_before_reserve = server.count("/putObjects");
+        let seq_before_reserve = cell.seq();
+        let crate::payment::reservation::ReserveOutcome::Reserved { attempt } = payment_store
+            .reserve(
+                &template,
+                Some(hash),
+                &hash_index,
+                &tombstones,
+                &reservations,
+                &fail_stop,
+                Vec::new,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected fresh reservation");
+        };
+        assert_eq!(server.count("/putObjects"), puts_before_reserve + 1);
+        assert_eq!(cell.seq(), seq_before_reserve + 1);
+
+        // 3. Lightning inbound PaymentClaimable-style batch (2 keys: payment + hash_index) -> 1 PUT, 1 cell write.
+        let in_id = PaymentId([0x55; 32]);
+        let in_stored = StoredPaymentDetails::new_unemitted(PaymentDetails::new(
+            in_id,
+            PaymentKind::Bolt11 {
+                hash,
+                preimage: Some(preimage),
+                secret: Some(PaymentSecret([0x56; 32])),
+                counterparty_skimmed_fee_msat: None,
+            },
+            Some(10_000),
+            None,
+            PaymentDirection::Inbound,
+            PaymentStatus::Pending,
+        ));
+        let puts_before_claimable = server.count("/putObjects");
+        let seq_before_claimable = cell.seq();
+        {
+            let claim_guard = hash_index.lock_claim().await;
+            let payment_guard = payment_store.write_lock().await;
+            let next_entry = hash_index
+                .plan_inbound_update_with_guard(&claim_guard, &payment_guard, &hash, in_id)
+                .await
+                .unwrap()
+                .expect("inbound entry update");
+            let ops = vec![
+                payment_guard.put_op(&in_stored),
+                PaymentHashIndex::entry_op(&hash, Some(&next_entry)),
+            ];
+            BatchKVStore::write_batch(payment_guard.kv_store(), ops)
+                .await
+                .unwrap();
+            payment_guard.commit_insert(in_stored);
+            hash_index.commit_entry(hash, Some(next_entry));
+        }
+        assert_eq!(server.count("/putObjects"), puts_before_claimable + 1);
+        assert_eq!(cell.seq(), seq_before_claimable + 1);
+
+        // Roll back the reservation so outbound can be removed with tombstone.
+        assert!(payment_store
+            .roll_back(&out_id, attempt, None, &fail_stop)
+            .await
+            .unwrap());
+        assert!(payment_store
+            .end_reservation(&out_id, attempt, Ended::Released, &reservations, &fail_stop)
+            .await
+            .unwrap());
+
+        // 4. Lightning outbound remove_leaving_tombstone (3 keys: tombstone + payment + hash_index) -> 1 PUT, 1 cell write.
+        let puts_before_remove = server.count("/putObjects");
+        let seq_before_remove = cell.seq();
+        {
+            let claim_guard = hash_index.lock_claim().await;
+            payment_store
+                .remove_leaving_tombstone(
+                    &claim_guard,
+                    &out_id,
+                    &hash_index,
+                    &tombstones,
+                    &fail_stop,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(server.count("/putObjects"), puts_before_remove + 1);
+        assert_eq!(cell.seq(), seq_before_remove + 1);
+    }
 }

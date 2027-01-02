@@ -2477,13 +2477,13 @@ mod tests {
                 metrics,
             )
             .unwrap();
-            let payment_store = Arc::new(crate::types::PaymentStore::new(
+            let payment_store = Arc::new(crate::types::OnchainTxStore::new(
                 Vec::new(),
                 crate::data_store::KeepLeastRecentlyUsed::new(
                     crate::config::PAYMENT_CACHE_CAPACITY,
                 ),
-                crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
-                crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+                crate::io::ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE.to_string(),
+                crate::io::ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE.to_string(),
                 Arc::clone(&store),
                 Arc::clone(&logger),
             ));
@@ -7155,7 +7155,7 @@ mod tests {
             }
 
             for fail_primary in [
-                crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+                crate::io::ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE,
                 crate::io::CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
             ] {
                 let armed = Arc::new(AtomicBool::new(false));
@@ -7290,13 +7290,13 @@ mod tests {
                     metrics,
                 )
                 .unwrap();
-                let payment_store = Arc::new(crate::types::PaymentStore::new(
+                let payment_store = Arc::new(crate::types::OnchainTxStore::new(
                     Vec::new(),
                     crate::data_store::KeepLeastRecentlyUsed::new(
                         crate::config::PAYMENT_CACHE_CAPACITY,
                     ),
-                    crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
-                    crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+                    crate::io::ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE.to_string(),
+                    crate::io::ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE.to_string(),
                     Arc::clone(&dyn_store),
                     Arc::clone(&logger),
                 ));

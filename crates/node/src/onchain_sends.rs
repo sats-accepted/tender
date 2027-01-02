@@ -2509,8 +2509,9 @@ impl KvStore {
             .map(decode)
             .transpose()
             .map_err(|source| KvError::CorruptRecord {
-                secondary: ONCHAIN_PAYMENTS_SECONDARY.to_string(),
-                key,
+                primary: PRIMARY,
+                secondary: ONCHAIN_PAYMENTS_SECONDARY,
+                key: key.into(),
                 source,
             })
     }
@@ -7264,7 +7265,7 @@ pub(crate) mod tests {
                     matches!(
                         &refused,
                         KvError::CorruptRecord { secondary, key, .. }
-                            if secondary == ONCHAIN_PAYMENTS_SECONDARY && *key == id.to_string()
+                            if *secondary == ONCHAIN_PAYMENTS_SECONDARY && **key == *id.to_string()
                     ),
                     "{refused:?}"
                 );

@@ -24,7 +24,7 @@ use tender_ldk_engine::lightning::routing::router::RouteParametersConfig;
 use tender_ldk_engine::lightning_invoice::Currency;
 use tender_ldk_engine::lightning_types::payment::PaymentHash;
 use tender_ldk_engine::payment::{
-    FailureProvenance, PaymentDirection, PaymentRecord, PaymentStatus,
+    FailureProvenance, PaymentDirection, PaymentHashLookup, PaymentRecord, PaymentStatus,
 };
 use tender_ldk_engine::{FailStop, Node, NodeError};
 use tokio::runtime::Handle;
@@ -33,7 +33,6 @@ use tokio::task::{JoinError, JoinHandle};
 use crate::activity;
 use crate::activity_store::ActivityStore;
 use crate::channels::payment_limit;
-use crate::kv::KvError;
 use crate::{Channels, RgsUrl, Wallet, joined};
 
 /// Why LDK gave up on a payment, as it said, if it said.
@@ -52,6 +51,28 @@ impl Reason {
     /// The reason's name, in `snake_case`; `unknown` where LDK gave none.
     pub const fn code(&self) -> &'static str {
         self.0.code()
+    }
+
+    pub(crate) const fn to_ldk_failure_reason(self) -> Option<PaymentFailureReason> {
+        match self.0 {
+            SendFailure::BlindedPathCreationFailed => {
+                Some(PaymentFailureReason::BlindedPathCreationFailed)
+            }
+            SendFailure::InvoiceRequestExpired => Some(PaymentFailureReason::InvoiceRequestExpired),
+            SendFailure::InvoiceRequestRejected => {
+                Some(PaymentFailureReason::InvoiceRequestRejected)
+            }
+            SendFailure::PaymentExpired => Some(PaymentFailureReason::PaymentExpired),
+            SendFailure::RecipientRejected => Some(PaymentFailureReason::RecipientRejected),
+            SendFailure::RetriesExhausted => Some(PaymentFailureReason::RetriesExhausted),
+            SendFailure::RouteNotFound => Some(PaymentFailureReason::RouteNotFound),
+            SendFailure::UnexpectedError => Some(PaymentFailureReason::UnexpectedError),
+            SendFailure::Unknown => None,
+            SendFailure::UnknownRequiredFeatures => {
+                Some(PaymentFailureReason::UnknownRequiredFeatures)
+            }
+            SendFailure::UserAbandoned => Some(PaymentFailureReason::UserAbandoned),
+        }
     }
 }
 
@@ -222,8 +243,6 @@ pub enum PayError {
         #[source]
         stop: Box<FailStop>,
     },
-    #[error(transparent)]
-    Kv(KvError),
     #[error("no channel to send payment {payment_hash} over; receive first")]
     NoChannel { payment_hash: PaymentHash },
     #[error(
@@ -339,7 +358,7 @@ impl PayError {
             | Self::DuplicateRaced { .. }
             | Self::NoChannel { .. }
             | Self::SentToAnother { .. } => ErrorKind::State,
-            Self::Kv(_) | Self::Payment { .. } | Self::RecordFailed { .. } => ErrorKind::Internal,
+            Self::Payment { .. } | Self::RecordFailed { .. } => ErrorKind::Internal,
             Self::FailStopped { .. }
             | Self::NoSnapshot { .. }
             | Self::NotRunning { .. }
@@ -543,8 +562,8 @@ impl RoutingFeeError {
 /// Where a send is in its life: pending, then succeeded or failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendState {
-    /// Why its latest attempt failed, as the node recorded it; for a send older code failed, as
-    /// its failure event gave it, and unknown until the wallet has handled that event.
+    /// Why its latest attempt failed, as the node recorded it; `None` if older code failed it and
+    /// left no reason.
     Failed {
         reason: Option<Reason>,
     },
@@ -637,6 +656,31 @@ fn other_network(network: Network, invoice_currency: Currency) -> Option<Invoice
 struct Records {
     chosen: (PaymentHash, Record),
     others: Vec<(PaymentHash, Record)>,
+}
+
+impl Records {
+    /// Only for the chosen invoice does a receive hide a send: a send to any other one may be
+    /// what the text already paid.
+    fn from_lookups(
+        (chosen, lookup): (PaymentHash, &PaymentHashLookup),
+        others: &[(PaymentHash, PaymentHashLookup)],
+    ) -> Self {
+        let sent = |payment_hash, lookup: &PaymentHashLookup| {
+            record(payment_hash, lookup.outbound.as_ref())
+        };
+        let chosen_record = if lookup.has_inbound {
+            Record::Inbound
+        } else {
+            sent(chosen, lookup)
+        };
+        Self {
+            chosen: (chosen, chosen_record),
+            others: others
+                .iter()
+                .map(|(other, lookup)| (*other, sent(*other, lookup)))
+                .collect(),
+        }
+    }
 }
 
 /// How a send of text `input` whose hashes hold `records` may begin: refused for the wallet's
@@ -1005,17 +1049,18 @@ impl Wallet {
         let others: Vec<PaymentHash> = retry_set.hashes().skip(1).collect();
         self.blocking(move |node| {
             let read = |payment_hash: PaymentHash| {
-                node.payment_record(&PaymentId(payment_hash.0))
-                    .map(|stored| (payment_hash, record(payment_hash, stored.as_ref())))
+                node.payment_by_hash(&payment_hash)
                     .map_err(|source| PayError::Payment {
                         payment_hash,
                         source,
                     })
             };
-            Ok(Records {
-                chosen: read(chosen)?,
-                others: others.into_iter().map(read).collect::<Result<_, _>>()?,
-            })
+            let chosen_lookup = read(chosen)?;
+            let others = others
+                .into_iter()
+                .map(|other| read(other).map(|lookup| (other, lookup)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Records::from_lookups((chosen, &chosen_lookup), &others))
         })
         .await
         .map_err(|source| PayError::ReadShutdown {
@@ -1080,42 +1125,22 @@ impl Wallet {
     }
 
     /// The send to the invoice for `payment_hash`, its amount and why its latest attempt failed
-    /// from one read of the node's record; `None` if the wallet sent none.
+    /// from one lookup in the node's store; `None` if the wallet sent none.
     ///
     /// # Errors
     ///
-    /// The node's payment store cannot be read, or the wallet's record of why a send older code
-    /// failed cannot be read or is corrupt.
+    /// The node's payment store cannot be read.
     pub async fn payment(&self, payment_hash: PaymentHash) -> Result<Option<Payment>, PayError> {
-        let payment_id = PaymentId(payment_hash.0);
-        let stored = self
+        let lookup = self
             .node
-            .payment_record_async(&payment_id)
+            .payment_by_hash_async(&payment_hash)
             .await
             .map_err(|source| PayError::Payment {
                 payment_hash,
                 source,
             })?;
-        let legacy =
-            stored.as_ref().and_then(|stored| stored.failure) == Some(FailureProvenance::Legacy);
-        match record(payment_hash, stored.as_ref()) {
+        match record(payment_hash, lookup.outbound.as_ref()) {
             Record::Inbound | Record::Nothing => Ok(None),
-            Record::Sent(Payment {
-                state: SendState::Failed { .. },
-                amount,
-                ..
-            }) if legacy => {
-                let reason = self
-                    .kv
-                    .send_failure(payment_hash)
-                    .await
-                    .map_err(PayError::Kv)?;
-                Ok(Some(Payment {
-                    payment_hash,
-                    amount,
-                    state: SendState::Failed { reason },
-                }))
-            }
             Record::Sent(payment) => Ok(Some(payment)),
         }
     }
@@ -1381,16 +1406,6 @@ impl Wallet {
         .await?;
         let invoice = payable.into_invoice();
         let route = route_parameters_config(max_fee);
-        if attempt == Attempt::Again {
-            // Gone before LDK can fail this attempt, so no reason outlives the attempt it was for.
-            let kv = self.kv.clone();
-            joined(self.detached.spawn_tracked(&self.runtime, async move {
-                kv.forget_send_failure(payment_hash).await
-            }))
-            .await
-            .map_err(shutdown)?
-            .map_err(PayError::Kv)?;
-        }
         let outcome = self
             .hand_over_recorded(payment_hash, amount.into(), move |node| {
                 let payments = node.bolt11_payment();
@@ -1631,6 +1646,49 @@ mod tests {
     }
 
     #[test]
+    fn a_receive_hides_a_send_only_for_the_invoice_the_text_chooses() {
+        let lookup = |has_inbound, outbound| PaymentHashLookup {
+            has_inbound,
+            outbound,
+        };
+        for (status, state) in [
+            (PaymentStatus::Pending, SendState::Pending),
+            (
+                PaymentStatus::Succeeded,
+                SendState::Succeeded {
+                    fee: Some(Msat(1_000)),
+                },
+            ),
+        ] {
+            let both = lookup(true, Some(outbound(status, Some(1))));
+            let others = [(OTHER, both.clone())];
+            let decide = |chosen: &PaymentHashLookup| {
+                attempt(TEXT, &Records::from_lookups((HASH, chosen), &others))
+            };
+            for chosen in [
+                lookup(false, None),
+                lookup(false, Some(outbound(PaymentStatus::Failed, Some(1)))),
+            ] {
+                assert!(
+                    matches!(
+                        decide(&chosen),
+                        Err(PayError::SentToAnother { pays: HASH, sent: OTHER, state: held, .. })
+                            if held == state
+                    ),
+                    "{status:?}"
+                );
+            }
+            assert!(matches!(
+                decide(&both),
+                Err(PayError::OwnInvoice { payment_hash: HASH })
+            ));
+        }
+        let received = [(OTHER, lookup(true, None))];
+        let first = Records::from_lookups((HASH, &lookup(false, None)), &received);
+        assert!(matches!(attempt(TEXT, &first), Ok(Attempt::First)));
+    }
+
+    #[test]
     fn a_text_is_answered_by_a_send_to_any_invoice_it_names() {
         let failed = SendState::Failed { reason: None };
         let pending = SendState::Pending;
@@ -1827,10 +1885,6 @@ mod tests {
                     stop: Box::new(fail_stop()),
                 },
                 ErrorKind::Transient,
-            ),
-            (
-                PayError::Kv(KvError::NewerSchema { found: 2, known: 1 }),
-                ErrorKind::Internal,
             ),
             (PayError::NoChannel { payment_hash: HASH }, ErrorKind::State),
             (

@@ -15,6 +15,7 @@ mod follow;
 mod hand_off;
 mod invoices;
 mod kv;
+mod kv_migration;
 mod lnurl;
 mod lock;
 mod locks;
@@ -3093,7 +3094,7 @@ mod tests {
     #[derive(Default)]
     struct Memory(
         std::sync::Mutex<(usize, Entries)>,
-        std::sync::Mutex<Option<(&'static str, usize)>>,
+        std::sync::Mutex<Option<((&'static str, &'static str), usize)>>,
     );
 
     impl Memory {
@@ -3128,7 +3129,7 @@ mod tests {
             value: Vec<u8>,
         ) -> io::Result<()> {
             if let Some((failing, left)) = self.1.lock().unwrap().as_mut()
-                && *failing == primary
+                && *failing == (primary, secondary)
             {
                 if *left == 0 {
                     return Err(io::Error::new(
@@ -3215,8 +3216,9 @@ mod tests {
                                 op,
                                 BatchOp::Put {
                                     primary_namespace,
+                                    secondary_namespace,
                                     ..
-                                } if primary_namespace == failing
+                                } if *failing == (&**primary_namespace, &**secondary_namespace)
                             )
                         })
                         .count();
@@ -3596,7 +3598,7 @@ mod tests {
             .unwrap();
             // The send's reservation is the one write it lets through: with no channel, LDK
             // finds no route, and its rollback's write fails.
-            *memory.1.lock().unwrap() = Some(("payments", 1));
+            *memory.1.lock().unwrap() = Some(((kv::PRIMARY, kv::PAYMENTS_SECONDARY), 1));
             let sent = wallet
                 .blocking(move |node| node.bolt11_payment().send(&invoice, None))
                 .await
@@ -3686,7 +3688,7 @@ mod tests {
                 while node.status().is_running || !node.quiescent_for_lease_release() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                *fail_memory.1.lock().unwrap() = Some(("outbound_tombstones", 0));
+                *fail_memory.1.lock().unwrap() = Some((("outbound_tombstones", ""), 0));
                 let removed = trip_runtime
                     .spawn_blocking(move || node.remove_payment(&payment_id))
                     .await
@@ -3923,8 +3925,8 @@ mod tests {
             },
             faults::Rule {
                 op: faults::Op::Write,
-                primary: "payments".to_string(),
-                secondary: String::new(),
+                primary: kv::PRIMARY.to_string(),
+                secondary: kv::PAYMENTS_SECONDARY.to_string(),
                 key: None,
                 nth: NonZeroUsize::new(2).unwrap(),
                 action: faults::Action::Fail,
@@ -4063,7 +4065,7 @@ mod tests {
 
         // The rollback's write fails, so the node fail-stops with attempt 0 reserved.
         let wallet = start(&memory).unwrap();
-        *memory.1.lock().unwrap() = Some(("payments", 1));
+        *memory.1.lock().unwrap() = Some(((kv::PRIMARY, kv::PAYMENTS_SECONDARY), 1));
         let first = invoice.clone();
         let sent = runtime
             .block_on(wallet.blocking(move |node| {
@@ -4161,7 +4163,7 @@ mod tests {
     }
 
     #[test]
-    fn a_send_older_code_failed_reads_its_reason_from_the_wallets_row() {
+    fn a_send_older_code_failed_keeps_its_reason_through_the_migration() {
         use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
         use tender_ldk_engine::lightning::util::ser::Writeable;
         use tender_ldk_engine::payment::{
@@ -4179,7 +4181,7 @@ mod tests {
                 kv::META_SECONDARY,
                 kv::SCHEMA_VERSION_KEY,
                 kv::SchemaVersion {
-                    version: kv::SCHEMA_VERSION,
+                    version: 6,
                     network: Network::Regtest,
                 }
                 .encode(),
@@ -4203,6 +4205,15 @@ mod tests {
         memory
             .write("payments", "", &hash.to_string(), older.encode())
             .unwrap();
+        let route = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::SENDS_SECONDARY,
+                &kv::payment_hash_key(hash),
+                kv::encode_send_failure(route),
+            )
+            .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -4222,27 +4233,120 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(record.failure, Some(FailureProvenance::Legacy));
-        let failed = |reason| {
+        assert_eq!(
+            record.failure,
+            Some(FailureProvenance::Recorded(Some(
+                PaymentFailureReason::RouteNotFound
+            )))
+        );
+        assert_eq!(
+            runtime.block_on(wallet.payment(hash)).unwrap(),
             Some(Payment {
                 payment_hash: hash,
                 amount: Some(Msat(1_000_000)),
-                state: SendState::Failed { reason },
+                state: SendState::Failed {
+                    reason: Some(route)
+                },
             })
-        };
-        assert_eq!(
-            runtime.block_on(wallet.payment(hash)).unwrap(),
-            failed(None)
-        );
-        let route = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
-        runtime
-            .block_on(wallet.kv.set_send_failure(hash, route))
-            .unwrap();
-        assert_eq!(
-            runtime.block_on(wallet.payment(hash)).unwrap(),
-            failed(Some(route))
         );
         runtime.block_on(wallet.stop()).unwrap();
+        assert_eq!(memory.list("payments", "").unwrap(), [""; 0]);
+        assert_eq!(
+            memory.list(kv::PRIMARY, kv::SENDS_SECONDARY).unwrap(),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn an_invoice_paid_under_an_event_id_before_the_migration_is_still_our_own() {
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+        use tender_ldk_engine::lightning::util::ser::Writeable;
+        use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::payment::{
+            PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+        };
+
+        let esplora = StubEsplora::start();
+        let settings = offline(&esplora);
+        let hash = PaymentHash([8; 32]);
+        let payment_id = PaymentId([9; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Regtest)
+            .description("ours".to_string())
+            .payment_hash(hash)
+            .payment_secret(PaymentSecret([10; 32]))
+            .duration_since_epoch(SystemTime::now().duration_since(UNIX_EPOCH).unwrap())
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(1_000_000)
+            .build_signed(|digest| {
+                let key = SecretKey::from_slice(&[0x45; 32]).unwrap();
+                Secp256k1::new().sign_ecdsa_recoverable(digest, &key)
+            })
+            .unwrap();
+        let received = PaymentDetails {
+            id: payment_id,
+            kind: PaymentKind::Bolt11 {
+                hash,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            amount_msat: Some(1_000_000),
+            fee_paid_msat: None,
+            direction: PaymentDirection::Inbound,
+            status: PaymentStatus::Succeeded,
+            latest_update_timestamp: 0,
+        };
+        let memory = Arc::new(Memory::default());
+        let schema = kv::SchemaVersion {
+            version: 6,
+            network: Network::Regtest,
+        };
+        for (primary, secondary, key, buf) in [
+            (
+                kv::PRIMARY,
+                kv::META_SECONDARY,
+                kv::SCHEMA_VERSION_KEY,
+                schema.encode(),
+            ),
+            (
+                "payments",
+                "",
+                &*kv::payment_hash_key(PaymentHash(payment_id.0)),
+                received.encode(),
+            ),
+        ] {
+            memory.write(primary, secondary, key, buf).unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let wallet = Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(memory),
+                runtime.handle().clone(),
+                unexpected_fail_stop,
+            )
+            .await
+            .unwrap();
+            let payable = wallet.parse_invoice(invoice.to_string()).await.unwrap();
+            let preflight = wallet.preflight_send(&payable, None, None).await;
+            assert!(
+                matches!(preflight, Err(PayError::OwnInvoice { payment_hash }) if payment_hash == hash),
+                "{preflight:?}"
+            );
+            let sent = wallet.send(payable, None, None).await;
+            assert!(
+                matches!(sent, Err(PayError::OwnInvoice { payment_hash }) if payment_hash == hash),
+                "{sent:?}"
+            );
+            wallet.stop().await.unwrap();
+        });
     }
 
     /// How long the test below waits on the loop, and the loop on it.
@@ -4259,7 +4363,9 @@ mod tests {
 
     impl KVStoreSync for HeldCorruptPaymentRead {
         fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
-            if primary == "payments" && secondary.is_empty() && key == self.target_key {
+            if (primary, secondary) == (kv::PRIMARY, kv::PAYMENTS_SECONDARY)
+                && key == self.target_key
+            {
                 self.entered.send(()).unwrap();
                 let _ = self.release.lock().unwrap().recv_timeout(HOLD);
                 return Ok(vec![0xff; 4]);
@@ -4911,7 +5017,7 @@ mod tests {
             read(kv::ONCHAIN_PAYMENTS_SECONDARY, &unreadable.to_string()),
             [0]
         );
-        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(6));
+        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(7));
     }
 
     #[test]
@@ -5700,7 +5806,7 @@ mod tests {
         }
     }
 
-    fn seed_legacy_failed_send(memory: &Memory, payment_hash: PaymentHash) {
+    fn seed_schema_6_failed_send(memory: &Memory, payment_hash: PaymentHash, reason: Reason) {
         use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
         use tender_ldk_engine::lightning::util::ser::Writeable;
         use tender_ldk_engine::payment::{
@@ -5713,7 +5819,7 @@ mod tests {
                 kv::META_SECONDARY,
                 kv::SCHEMA_VERSION_KEY,
                 kv::SchemaVersion {
-                    version: kv::SCHEMA_VERSION,
+                    version: 6,
                     network: Network::Regtest,
                 }
                 .encode(),
@@ -5736,9 +5842,17 @@ mod tests {
         memory
             .write("payments", "", &payment_hash.to_string(), older.encode())
             .unwrap();
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::SENDS_SECONDARY,
+                &kv::payment_hash_key(payment_hash),
+                kv::encode_send_failure(reason),
+            )
+            .unwrap();
     }
 
-    fn signed_test_invoice(payment_hash: PaymentHash) -> String {
+    pub(crate) fn signed_test_invoice(payment_hash: PaymentHash) -> String {
         use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
         use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
         use tender_ldk_engine::lightning_types::payment::PaymentSecret;
@@ -5765,7 +5879,8 @@ mod tests {
         let settings = offline(&esplora);
         let memory = Arc::new(Memory::default());
         let legacy_send = PaymentHash([0x7c; 32]);
-        seed_legacy_failed_send(&memory, legacy_send);
+        let route = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
+        seed_schema_6_failed_send(&memory, legacy_send, route);
         let stall = StallController::default();
         let store = StallingReadStore {
             inner: PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
@@ -5789,12 +5904,6 @@ mod tests {
             wallet
                 .kv
                 .write_invoice(payment_hash, &signed_test_invoice(payment_hash), None)
-                .await
-                .unwrap();
-            let route = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
-            wallet
-                .kv
-                .set_send_failure(legacy_send, route)
                 .await
                 .unwrap();
 
@@ -5839,18 +5948,18 @@ mod tests {
 
             stall
                 .assert_cancels_on_drop(
-                    ("inbound_payments_by_hash", ""),
+                    (kv::PRIMARY, "payment_hashes"),
                     wallet.invoice(payment_hash),
                 )
                 .await;
             stall
-                .assert_cancels_on_drop(("payments", ""), wallet.payment(unknown_send))
+                .assert_cancels_on_drop(
+                    (kv::PRIMARY, "payment_hashes"),
+                    wallet.payment(unknown_send),
+                )
                 .await;
             stall
-                .assert_cancels_on_drop(
-                    (kv::PRIMARY, kv::SENDS_SECONDARY),
-                    wallet.payment(legacy_send),
-                )
+                .assert_cancels_on_drop((kv::PRIMARY, "payments"), wallet.payment(unknown_send))
                 .await;
 
             stall.clear();

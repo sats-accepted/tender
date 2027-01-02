@@ -14,10 +14,11 @@ use lightning::ln::msgs::DecodeError;
 use lightning::util::ser::{Readable, Writeable};
 use lightning_types::payment::PaymentHash;
 
+use crate::payment::hash_index::is_qualifying_inbound_bolt11_claim;
 pub use crate::payment::hash_index::{
-    PaymentHashEntry, PaymentHashEntryDecodeError, PAYMENT_HASH_INDEX_RECORD_VERSION,
+    replaces_indexed_send, PaymentHashEntry, PaymentHashEntryDecodeError,
+    PAYMENT_HASH_INDEX_RECORD_VERSION,
 };
-use crate::payment::inbound_hash_index::is_qualifying_inbound_bolt11_claim;
 use crate::payment::store::StoredPaymentDetails;
 use crate::payment::{PaymentDirection, PaymentStatus};
 

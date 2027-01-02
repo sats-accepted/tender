@@ -48,16 +48,19 @@ use lightning_types::string::UntrustedString;
 
 use crate::config::{may_announce_channel, Config, PEER_RECONNECTION_INTERVAL};
 use crate::connection::ConnectionManager;
-use crate::data_store::{DataStoreUpdateResult, UpdatableObject};
+use crate::data_store::{
+    DataStoreReadError, DataStoreWriteGuard, KeepLeastRecentlyUsed, UpdatableObject,
+};
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::fee_estimator::ConfirmationTarget;
 use crate::inbound_channel_policy::check_inbound_channel;
+use crate::io::BatchKVStore;
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger, Logger};
 use crate::payment::attempt::{
     bind_failure, bind_success, current_attempt, locate, FailureBinding, Located, SuccessBinding,
 };
-use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
+use crate::payment::hash_index::PaymentHashIndex;
 use crate::payment::reservation::Reservations;
 use crate::payment::store::{
     Channel, PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
@@ -961,6 +964,10 @@ pub(crate) fn is_already_claimed(stored: &StoredPaymentDetails, claim_id: Paymen
         && stored.emitted_claim_ids.contains(&claim_id)
 }
 
+fn is_outbound(stored: &StoredPaymentDetails) -> bool {
+    stored.details.direction == PaymentDirection::Outbound
+}
+
 struct EventQueueDeserWrapper(VecDeque<Event>);
 
 impl Readable for EventQueueDeserWrapper {
@@ -1174,7 +1181,7 @@ where
     payment_store: Arc<PaymentStore>,
     tombstones: Arc<TombstoneStore>,
     reservations: Arc<Reservations>,
-    inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+    payment_hash_index: Arc<PaymentHashIndex>,
     peer_store: Arc<PeerStore<L>>,
     keys_manager: Arc<KeysManager>,
     #[allow(dead_code)]
@@ -1295,7 +1302,7 @@ where
         payment_store: Arc<PaymentStore>,
         tombstones: Arc<TombstoneStore>,
         reservations: Arc<Reservations>,
-        inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+        payment_hash_index: Arc<PaymentHashIndex>,
         peer_store: Arc<PeerStore<L>>,
         keys_manager: Arc<KeysManager>,
         onion_messenger: Arc<OnionMessenger>,
@@ -1325,7 +1332,7 @@ where
             payment_store,
             tombstones,
             reservations,
-            inbound_payment_hash_index,
+            payment_hash_index,
             peer_store,
             keys_manager,
             onion_messenger,
@@ -1708,19 +1715,39 @@ where
         payment_hash: &PaymentHash,
     ) -> Result<(PaymentId, Option<StoredPaymentDetails>), ReplayEvent> {
         let legacy_id = PaymentId(payment_hash.0);
-        let payment_id = event_payment_id.unwrap_or(legacy_id);
+        let Some(event_id) = event_payment_id else {
+            // Without an event payment_id, legacy `PaymentId(hash.0)` is the sole key, including
+            // any outbound record (even `Failed`) so circular collision refuses before overwriting.
+            let found = self
+                .payment_store
+                .get_stored(&legacy_id)
+                .await
+                .map_err(|e| {
+                    log_error!(self.logger, "Failed to access payment store: {}", e);
+                    ReplayEvent()
+                })?;
+            return Ok((legacy_id, found));
+        };
 
-        let lookup = |id: PaymentId| async move {
+        let lookup_event = async {
             Ok(self
                 .payment_store
-                .get_stored(&id)
+                .get_stored(&event_id)
                 .await?
-                .map(|info| (id, info)))
+                .map(|info| (event_id, info)))
         };
-        let found = if legacy_id == payment_id {
-            lookup(payment_id).await
+        let found = if legacy_id == event_id {
+            lookup_event.await
         } else {
-            first_found(lookup(payment_id), lookup(legacy_id)).await
+            let lookup_legacy_inbound = async {
+                Ok(self
+                    .payment_store
+                    .get_stored(&legacy_id)
+                    .await?
+                    .filter(|info| info.details.direction == PaymentDirection::Inbound)
+                    .map(|info| (legacy_id, info)))
+            };
+            first_found(lookup_event, lookup_legacy_inbound).await
         }
         .map_err(|e: Error| {
             log_error!(self.logger, "Failed to access payment store: {}", e);
@@ -1729,8 +1756,59 @@ where
 
         Ok(match found {
             Some((id, info)) => (id, Some(info)),
-            None => (payment_id, None),
+            None => (event_id, None),
         })
+    }
+
+    async fn has_active_circular_outbound_locked(
+        &self,
+        claim_guard: &tokio::sync::MutexGuard<'_, ()>,
+        payment_guard: &DataStoreWriteGuard<
+            '_,
+            StoredPaymentDetails,
+            Arc<Logger>,
+            KeepLeastRecentlyUsed,
+        >,
+        payment_hash: &PaymentHash,
+    ) -> Result<bool, ReplayEvent> {
+        let entry = self
+            .payment_hash_index
+            .get_locked(claim_guard, payment_hash)
+            .await
+            .map_err(|e| {
+                log_error!(
+                    self.logger,
+                    "Failed to read payment hash index for circular check on {}: {}",
+                    hex_utils::to_string(&payment_hash.0),
+                    e
+                );
+                ReplayEvent()
+            })?;
+        let Some(outbound_id) = entry.and_then(|e| e.outbound) else {
+            return Ok(false);
+        };
+        let outbound = payment_guard.lookup(&outbound_id).await.map_err(|e| {
+            log_error!(
+                self.logger,
+                "Failed to read outbound payment {} for circular check: {}",
+                outbound_id,
+                e
+            );
+            ReplayEvent()
+        })?;
+        let Some(outbound) = outbound else {
+            return Ok(false);
+        };
+        // `names_send` logs the entry it refuses.
+        let is_send = self
+            .payment_hash_index
+            .names_send(payment_hash, &outbound.details)
+            .map_err(|_| ReplayEvent())?;
+        Ok(is_send
+            && matches!(
+                outbound.details.status,
+                PaymentStatus::Pending | PaymentStatus::Succeeded
+            ))
     }
 
     /// Inserts the record of an inbound payment that [`Self::resolve_inbound_payment_id`], given
@@ -1752,6 +1830,31 @@ where
         }
     }
 
+    /// Ends a claimed event whose record id a send holds, which must not be written over, and
+    /// releases the commit of the event if it was delivered.
+    fn end_claim_over_send(
+        &self,
+        payment_id: PaymentId,
+        payment_hash: &PaymentHash,
+        claim_id: PaymentId,
+    ) {
+        log_error!(
+            self.logger,
+            "Claimed payment hash {} is left unrecorded: ID {} is an outbound payment's.",
+            hex_utils::to_string(&payment_hash.0),
+            payment_id,
+        );
+        let delivered = self
+            .pending_claim_commits
+            .lock()
+            .expect("lock")
+            .remove(&claim_id);
+        if let Some(commit) = delivered {
+            self.push_commit(commit);
+        }
+        self.reset_backoff();
+    }
+
     async fn claim_inbound_funds(
         &self,
         is_bolt11: bool,
@@ -1760,9 +1863,9 @@ where
         preimage: PaymentPreimage,
     ) -> Result<(), ReplayEvent> {
         if is_bolt11 {
-            let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
+            let claim_guard = self.payment_hash_index.lock_claim().await;
             if let Err(e) = self
-                .inbound_payment_hash_index
+                .payment_hash_index
                 .record_if_not_claimed_locked(
                     &claim_guard,
                     &self.payment_store,
@@ -1773,7 +1876,7 @@ where
             {
                 log_error!(
                     self.logger,
-                    "Failed to persist inbound payment hash barrier for hash {} / ID {}: {}",
+                    "Failed to persist payment hash barrier for hash {} / ID {}: {}",
                     hex_utils::to_string(&payment_hash.0),
                     payment_id,
                     e
@@ -2475,34 +2578,36 @@ where
                     }
                 }
 
-                if let Some(info) = payment_info.as_ref() {
-                    match &info.kind {
-						PaymentKind::Bolt11 { .. } | PaymentKind::Bolt12Offer { .. } => {
-							let update = PaymentDetailsUpdate {
-								amount_msat: Some(Some(amount_msat)),
-								counterparty_skimmed_fee_msat: Some(
-									(counterparty_skimmed_fee_msat > 0)
-										.then_some(counterparty_skimmed_fee_msat),
-								),
-								..PaymentDetailsUpdate::new(payment_id)
-							};
-							if let Err(e) = self.payment_store.update(update).await {
-								log_error!(self.logger, "Failed to access payment store: {}", e);
-								return Err(ReplayEvent());
-							}
-						},
-						_ => debug_assert_eq!(counterparty_skimmed_fee_msat, 0, "We only expect the counterparty to withhold fees for LSPS2 invoice payments."),
-					}
-                }
+                let pending_update = payment_info.as_ref().and_then(|info| match &info.kind {
+                    PaymentKind::Bolt11 { .. } | PaymentKind::Bolt12Offer { .. } => {
+                        Some(PaymentDetailsUpdate {
+                            amount_msat: Some(Some(amount_msat)),
+                            counterparty_skimmed_fee_msat: Some(
+                                (counterparty_skimmed_fee_msat > 0)
+                                    .then_some(counterparty_skimmed_fee_msat),
+                            ),
+                            ..PaymentDetailsUpdate::new(payment_id)
+                        })
+                    }
+                    _ => {
+                        debug_assert_eq!(
+                            counterparty_skimmed_fee_msat, 0,
+                            "We only expect the counterparty to withhold fees for LSPS2 invoice payments."
+                        );
+                        None
+                    }
+                });
 
-                if payment_info.is_none() {
+                if purpose.preimage().is_none() {
                     if let PaymentPurpose::Bolt11InvoicePayment {
                         payment_preimage: None,
                         payment_secret,
                         ..
                     } = &purpose
                     {
-                        if !self.config.manually_handle_unknown_bolt11_payments {
+                        if payment_info.is_none()
+                            && !self.config.manually_handle_unknown_bolt11_payments
+                        {
                             log_info!(
                                 self.logger,
                                 "Refusing unknown BOLT11 payment with hash {} of {}msat",
@@ -2518,48 +2623,74 @@ where
                             return Ok(());
                         }
 
-                        let kind = PaymentKind::Bolt11 {
-                            hash: payment_hash,
-                            preimage: None,
-                            secret: Some(*payment_secret),
-                            counterparty_skimmed_fee_msat: if counterparty_skimmed_fee_msat > 0 {
-                                Some(counterparty_skimmed_fee_msat)
-                            } else {
-                                None
-                            },
-                        };
-                        let payment = PaymentDetails::new(
-                            payment_id,
-                            kind,
-                            Some(amount_msat),
-                            None,
-                            PaymentDirection::Inbound,
-                            PaymentStatus::Pending,
-                        );
-
-                        if let Err(e) = self
-                            .insert_unrecorded_payment(event_payment_id, payment.clone())
-                            .await
+                        // Check circular outbound before accepting a manual-claim payment.
                         {
-                            log_error!(
-                                self.logger,
-                                "Failed to insert payment with ID {}: {}",
-                                payment_id,
-                                e
-                            );
-                            return Err(ReplayEvent());
+                            let claim_guard = self.payment_hash_index.lock_claim().await;
+                            let payment_guard = self.payment_store.write_lock().await;
+                            if self
+                                .has_active_circular_outbound_locked(
+                                    &claim_guard,
+                                    &payment_guard,
+                                    &payment_hash,
+                                )
+                                .await?
+                            {
+                                drop(payment_guard);
+                                drop(claim_guard);
+                                log_info!(
+                                    self.logger,
+                                    "Refused inbound payment with ID {}: circular payments are unsupported.",
+                                    payment_id
+                                );
+                                self.record_receive_failure(
+                                    payment_hash,
+                                    PaymentReceiveFailureReason::CircularPayment,
+                                );
+                                self.refuse_if_fail_stopped()?;
+                                self.channel_manager.fail_htlc_backwards(&payment_hash);
+                                return Ok(());
+                            }
                         }
-                        payment_info = Some(payment);
-                    }
-                }
 
-                let should_insert_payment = payment_info.is_none();
-                if let Some(info) = payment_info {
-                    // If this is known by the store but ChannelManager doesn't know the preimage,
-                    // the payment needs to be manually claimed via user interaction.
-                    match info.kind {
-                        PaymentKind::Bolt11 { preimage, .. } => {
-                            if purpose.preimage().is_none() {
+                        if let Some(update) = pending_update {
+                            if let Err(e) = self.payment_store.update(update).await {
+                                log_error!(self.logger, "Failed to access payment store: {}", e);
+                                return Err(ReplayEvent());
+                            }
+                        } else if payment_info.is_none() {
+                            let kind = PaymentKind::Bolt11 {
+                                hash: payment_hash,
+                                preimage: None,
+                                secret: Some(*payment_secret),
+                                counterparty_skimmed_fee_msat: (counterparty_skimmed_fee_msat > 0)
+                                    .then_some(counterparty_skimmed_fee_msat),
+                            };
+                            let payment = PaymentDetails::new(
+                                payment_id,
+                                kind,
+                                Some(amount_msat),
+                                None,
+                                PaymentDirection::Inbound,
+                                PaymentStatus::Pending,
+                            );
+
+                            if let Err(e) = self
+                                .insert_unrecorded_payment(event_payment_id, payment.clone())
+                                .await
+                            {
+                                log_error!(
+                                    self.logger,
+                                    "Failed to insert payment with ID {}: {}",
+                                    payment_id,
+                                    e
+                                );
+                                return Err(ReplayEvent());
+                            }
+                            payment_info = Some(payment);
+                        }
+
+                        if let Some(info) = payment_info {
+                            if let PaymentKind::Bolt11 { preimage, .. } = info.kind {
                                 debug_assert!(
                                     preimage.is_none(),
                                     "We would have registered the preimage if we knew"
@@ -2582,185 +2713,13 @@ where
                                 return Ok(());
                             }
                         }
-                        _ => {}
-                    }
-                }
-
-                log_info!(
-                    self.logger,
-                    "Received payment from payment hash {} of {}msat",
-                    hex_utils::to_string(&payment_hash.0),
-                    amount_msat,
-                );
-                let is_bolt11 = matches!(purpose, PaymentPurpose::Bolt11InvoicePayment { .. });
-                let payment_preimage = match purpose {
-                    PaymentPurpose::Bolt11InvoicePayment {
-                        payment_preimage,
-                        payment_secret,
-                        ..
-                    } => {
-                        if should_insert_payment {
-                            let kind = PaymentKind::Bolt11 {
-                                hash: payment_hash,
-                                preimage: payment_preimage,
-                                secret: Some(payment_secret),
-                                counterparty_skimmed_fee_msat: if counterparty_skimmed_fee_msat > 0
-                                {
-                                    Some(counterparty_skimmed_fee_msat)
-                                } else {
-                                    None
-                                },
-                            };
-
-                            let payment = PaymentDetails::new(
-                                payment_id,
-                                kind,
-                                Some(amount_msat),
-                                None,
-                                PaymentDirection::Inbound,
-                                PaymentStatus::Pending,
-                            );
-
-                            if let Err(e) = self
-                                .insert_unrecorded_payment(event_payment_id, payment)
-                                .await
-                            {
-                                log_error!(
-                                    self.logger,
-                                    "Failed to insert payment with ID {}: {}",
-                                    payment_id,
-                                    e
-                                );
-                                return Err(ReplayEvent());
-                            }
+                    } else if let Some(update) = pending_update {
+                        if let Err(e) = self.payment_store.update(update).await {
+                            log_error!(self.logger, "Failed to access payment store: {}", e);
+                            return Err(ReplayEvent());
                         }
-
-                        payment_preimage
                     }
-                    PaymentPurpose::Bolt12OfferPayment {
-                        payment_preimage,
-                        payment_secret,
-                        payment_context,
-                        ..
-                    } => {
-                        let payer_note = payment_context.invoice_request.payer_note_truncated;
-                        let offer_id = payment_context.offer_id;
-                        let quantity = payment_context.invoice_request.quantity;
-                        if should_insert_payment {
-                            let kind = PaymentKind::Bolt12Offer {
-                                hash: Some(payment_hash),
-                                preimage: payment_preimage,
-                                secret: Some(payment_secret),
-                                counterparty_skimmed_fee_msat: (counterparty_skimmed_fee_msat > 0)
-                                    .then_some(counterparty_skimmed_fee_msat),
-                                offer_id,
-                                payer_note,
-                                quantity,
-                            };
 
-                            let payment = PaymentDetails::new(
-                                payment_id,
-                                kind,
-                                Some(amount_msat),
-                                None,
-                                PaymentDirection::Inbound,
-                                PaymentStatus::Pending,
-                            );
-
-                            if let Err(e) = self
-                                .insert_unrecorded_payment(event_payment_id, payment)
-                                .await
-                            {
-                                log_error!(
-                                    self.logger,
-                                    "Failed to insert payment with ID {}: {}",
-                                    payment_id,
-                                    e
-                                );
-                                return Err(ReplayEvent());
-                            }
-                        }
-                        payment_preimage
-                    }
-                    PaymentPurpose::Bolt12RefundPayment {
-                        payment_preimage,
-                        payment_secret,
-                        ..
-                    } => {
-                        if should_insert_payment {
-                            // TODO: Set `payer_note` and `quantity` once LDK v0.4 exposes refund
-                            // context via `PaymentClaimable`.
-                            // See https://github.com/lightningdevkit/ldk-node/issues/1023.
-                            let kind = PaymentKind::Bolt12Refund {
-                                hash: Some(payment_hash),
-                                preimage: payment_preimage,
-                                secret: Some(payment_secret),
-                                payer_note: None,
-                                quantity: None,
-                            };
-
-                            let payment = PaymentDetails::new(
-                                payment_id,
-                                kind,
-                                Some(amount_msat),
-                                None,
-                                PaymentDirection::Inbound,
-                                PaymentStatus::Pending,
-                            );
-
-                            if let Err(e) = self
-                                .insert_unrecorded_payment(event_payment_id, payment)
-                                .await
-                            {
-                                log_error!(
-                                    self.logger,
-                                    "Failed to insert payment with ID {}: {}",
-                                    payment_id,
-                                    e
-                                );
-                                return Err(ReplayEvent());
-                            }
-                        }
-                        payment_preimage
-                    }
-                    PaymentPurpose::SpontaneousPayment(preimage) => {
-                        if should_insert_payment {
-                            let kind = PaymentKind::Spontaneous {
-                                hash: payment_hash,
-                                preimage: Some(preimage),
-                            };
-
-                            let payment = PaymentDetails::new(
-                                payment_id,
-                                kind,
-                                Some(amount_msat),
-                                None,
-                                PaymentDirection::Inbound,
-                                PaymentStatus::Pending,
-                            );
-
-                            if let Err(e) = self
-                                .insert_unrecorded_payment(event_payment_id, payment)
-                                .await
-                            {
-                                log_error!(
-                                    self.logger,
-                                    "Failed to insert payment with ID {}: {}",
-                                    payment_id,
-                                    e
-                                );
-                                return Err(ReplayEvent());
-                            }
-                        }
-
-                        Some(preimage)
-                    }
-                };
-
-                if let Some(preimage) = payment_preimage {
-                    self.claim_inbound_funds(is_bolt11, payment_hash, payment_id, preimage)
-                        .await?;
-                } else {
                     log_error!(
                         self.logger,
                         "Failed to claim payment with ID {}: preimage unknown.",
@@ -2786,6 +2745,240 @@ where
                         }
                     };
                 }
+
+                log_info!(
+                    self.logger,
+                    "Received payment from payment hash {} of {}msat",
+                    hex_utils::to_string(&payment_hash.0),
+                    amount_msat,
+                );
+                let is_bolt11 = matches!(purpose, PaymentPurpose::Bolt11InvoicePayment { .. });
+                let should_insert_payment = payment_info.is_none();
+                let (preimage, new_payment) = match purpose {
+                    PaymentPurpose::Bolt11InvoicePayment {
+                        payment_preimage: Some(preimage),
+                        payment_secret,
+                        ..
+                    } => {
+                        let new_payment = should_insert_payment.then(|| {
+                            PaymentDetails::new(
+                                payment_id,
+                                PaymentKind::Bolt11 {
+                                    hash: payment_hash,
+                                    preimage: Some(preimage),
+                                    secret: Some(payment_secret),
+                                    counterparty_skimmed_fee_msat: (counterparty_skimmed_fee_msat
+                                        > 0)
+                                    .then_some(counterparty_skimmed_fee_msat),
+                                },
+                                Some(amount_msat),
+                                None,
+                                PaymentDirection::Inbound,
+                                PaymentStatus::Pending,
+                            )
+                        });
+                        (preimage, new_payment)
+                    }
+                    PaymentPurpose::Bolt12OfferPayment {
+                        payment_preimage: Some(preimage),
+                        payment_secret,
+                        payment_context,
+                        ..
+                    } => {
+                        let new_payment = should_insert_payment.then(|| {
+                            PaymentDetails::new(
+                                payment_id,
+                                PaymentKind::Bolt12Offer {
+                                    hash: Some(payment_hash),
+                                    preimage: Some(preimage),
+                                    secret: Some(payment_secret),
+                                    counterparty_skimmed_fee_msat: (counterparty_skimmed_fee_msat
+                                        > 0)
+                                    .then_some(counterparty_skimmed_fee_msat),
+                                    offer_id: payment_context.offer_id,
+                                    payer_note: payment_context
+                                        .invoice_request
+                                        .payer_note_truncated,
+                                    quantity: payment_context.invoice_request.quantity,
+                                },
+                                Some(amount_msat),
+                                None,
+                                PaymentDirection::Inbound,
+                                PaymentStatus::Pending,
+                            )
+                        });
+                        (preimage, new_payment)
+                    }
+                    PaymentPurpose::Bolt12RefundPayment {
+                        payment_preimage: Some(preimage),
+                        payment_secret,
+                        ..
+                    } => {
+                        let new_payment = should_insert_payment.then(|| {
+                            PaymentDetails::new(
+                                payment_id,
+                                PaymentKind::Bolt12Refund {
+                                    hash: Some(payment_hash),
+                                    preimage: Some(preimage),
+                                    secret: Some(payment_secret),
+                                    payer_note: None,
+                                    quantity: None,
+                                },
+                                Some(amount_msat),
+                                None,
+                                PaymentDirection::Inbound,
+                                PaymentStatus::Pending,
+                            )
+                        });
+                        (preimage, new_payment)
+                    }
+                    PaymentPurpose::SpontaneousPayment(preimage) => {
+                        let new_payment = should_insert_payment.then(|| {
+                            PaymentDetails::new(
+                                payment_id,
+                                PaymentKind::Spontaneous {
+                                    hash: payment_hash,
+                                    preimage: Some(preimage),
+                                },
+                                Some(amount_msat),
+                                None,
+                                PaymentDirection::Inbound,
+                                PaymentStatus::Pending,
+                            )
+                        });
+                        (preimage, new_payment)
+                    }
+                    _ => unreachable!("purpose.preimage().is_none() returned above"),
+                };
+
+                // Lock order: `claim_lock` (held through `claim_funds`) -> `lightning_store`.
+                let claim_guard = self.payment_hash_index.lock_claim().await;
+                let payment_guard = self.payment_store.write_lock().await;
+                let legacy_existing = if event_payment_id.is_none() {
+                    payment_guard.lookup(&payment_id).await.map_err(|e| {
+                        log_error!(self.logger, "Failed to access payment store: {}", e);
+                        ReplayEvent()
+                    })?
+                } else {
+                    None
+                };
+                let raced_legacy_outbound = legacy_existing
+                    .as_ref()
+                    .is_some_and(|rec| rec.details.direction == PaymentDirection::Outbound);
+                // This claim's own record means its preimage may be out: never fail its HTLCs back.
+                let replays_own_claim = event_payment_id.is_some() && !should_insert_payment;
+                if raced_legacy_outbound
+                    || (!replays_own_claim
+                        && self
+                            .has_active_circular_outbound_locked(
+                                &claim_guard,
+                                &payment_guard,
+                                &payment_hash,
+                            )
+                            .await?)
+                {
+                    drop(payment_guard);
+                    drop(claim_guard);
+                    log_info!(
+                        self.logger,
+                        "Refused inbound payment with ID {}: circular payments are unsupported.",
+                        payment_id
+                    );
+                    self.record_receive_failure(
+                        payment_hash,
+                        PaymentReceiveFailureReason::CircularPayment,
+                    );
+                    self.refuse_if_fail_stopped()?;
+                    self.channel_manager.fail_htlc_backwards(&payment_hash);
+                    return Ok(());
+                }
+
+                let stored_to_write = if let Some(details) = new_payment {
+                    debug_assert!(details.kind.is_lightning_payment());
+                    if event_payment_id == Some(payment_id) {
+                        Some(StoredPaymentDetails::new_unemitted(details))
+                    } else {
+                        Some(StoredPaymentDetails {
+                            details,
+                            emitted_claim_ids: legacy_existing
+                                .as_ref()
+                                .map(|s| s.emitted_claim_ids.clone())
+                                .unwrap_or_default(),
+                            attempt: legacy_existing.as_ref().and_then(|s| s.attempt),
+                            failure_reason: legacy_existing.as_ref().and_then(|s| s.failure_reason),
+                        })
+                    }
+                } else if let Some(update) = pending_update {
+                    let existing = if event_payment_id.is_none() {
+                        legacy_existing
+                    } else {
+                        payment_guard.lookup(&payment_id).await.map_err(|e| {
+                            log_error!(self.logger, "Failed to access payment store: {}", e);
+                            ReplayEvent()
+                        })?
+                    };
+                    existing.and_then(|mut s| s.update(update).then_some(s))
+                } else {
+                    None
+                };
+
+                let hash_to_write = if is_bolt11 {
+                    self.payment_hash_index
+                        .plan_inbound_update_with_guard(
+                            &claim_guard,
+                            &payment_guard,
+                            &payment_hash,
+                            payment_id,
+                        )
+                        .await
+                        .map_err(|e| {
+                            log_error!(
+                                self.logger,
+                                "Failed to plan payment hash barrier for hash {} / ID {}: {}",
+                                hex_utils::to_string(&payment_hash.0),
+                                payment_id,
+                                e
+                            );
+                            ReplayEvent()
+                        })?
+                } else {
+                    None
+                };
+
+                let mut ops = Vec::with_capacity(
+                    usize::from(stored_to_write.is_some()) + usize::from(hash_to_write.is_some()),
+                );
+                if let Some(ref stored) = stored_to_write {
+                    payment_guard.invalidate(&payment_id);
+                    ops.push(payment_guard.put_op(stored));
+                }
+                if let Some(ref entry) = hash_to_write {
+                    self.payment_hash_index.pre_evict(&payment_hash);
+                    ops.push(PaymentHashIndex::entry_op(&payment_hash, Some(entry)));
+                }
+                if !ops.is_empty() {
+                    if let Err(e) = BatchKVStore::write_batch(payment_guard.kv_store(), ops).await {
+                        log_error!(
+                            self.logger,
+                            "Failed to persist claimable payment batch for hash {} / ID {}: {}",
+                            hex_utils::to_string(&payment_hash.0),
+                            payment_id,
+                            e
+                        );
+                        return Err(ReplayEvent());
+                    }
+                    if let Some(stored) = stored_to_write {
+                        payment_guard.commit_insert(stored);
+                    }
+                    if let Some(entry) = hash_to_write {
+                        self.payment_hash_index
+                            .commit_entry(payment_hash, Some(entry));
+                    }
+                }
+                drop(payment_guard);
+                self.refuse_if_fail_stopped()?;
+                self.channel_manager.claim_funds(preimage);
+                drop(claim_guard);
             }
             LdkEvent::PaymentClaimed {
                 payment_id: event_payment_id,
@@ -2797,7 +2990,7 @@ where
                 sender_intended_total_msat: _,
                 onion_fields,
             } => {
-                let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
+                let claim_guard = self.payment_hash_index.lock_claim().await;
                 let (payment_id, existing) = match self
                     .resolve_inbound_payment_id_stored(event_payment_id, &payment_hash)
                     .await
@@ -2817,6 +3010,12 @@ where
                     amount_msat,
                 );
 
+                if existing.as_ref().is_some_and(is_outbound) {
+                    drop(claim_guard);
+                    self.end_claim_over_send(payment_id, &payment_hash, claim_id);
+                    return Ok(());
+                }
+
                 let is_bolt11 = matches!(purpose, PaymentPurpose::Bolt11InvoicePayment { .. });
 
                 if existing
@@ -2825,7 +3024,7 @@ where
                 {
                     if is_bolt11 {
                         if let Err(e) = self
-                            .inbound_payment_hash_index
+                            .payment_hash_index
                             .record_if_not_claimed_locked(
                                 &claim_guard,
                                 &self.payment_store,
@@ -2836,7 +3035,7 @@ where
                         {
                             log_error!(
                                 self.logger,
-                                "Failed to persist inbound payment hash index for hash {} / ID {}: {}",
+                                "Failed to persist payment hash index for hash {} / ID {}: {}",
                                 hex_utils::to_string(&payment_hash.0),
                                 payment_id,
                                 e
@@ -2957,7 +3156,7 @@ where
                 if !already_delivered {
                     if is_bolt11 {
                         if let Err(e) = self
-                            .inbound_payment_hash_index
+                            .payment_hash_index
                             .record_if_not_claimed_locked(
                                 &claim_guard,
                                 &self.payment_store,
@@ -2968,7 +3167,7 @@ where
                         {
                             log_error!(
                                 self.logger,
-                                "Failed to persist inbound payment hash index for hash {} / ID {}: {}",
+                                "Failed to persist payment hash index for hash {} / ID {}: {}",
                                 hex_utils::to_string(&payment_hash.0),
                                 payment_id,
                                 e
@@ -3016,94 +3215,120 @@ where
                     drop(claim_guard);
                 }
 
-                // Re-acquire `claim_guard` after unlocked sink delivery to restore any barrier
-                // removed concurrently by `Node::remove_payment` and re-check duplicate claims.
-                let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
-                if is_bolt11 {
-                    if let Err(e) = self
-                        .inbound_payment_hash_index
-                        .record_if_not_claimed_locked(
+                // The locks were free during delivery: a send may hold `payment_id` by now.
+                let claim_guard = self.payment_hash_index.lock_claim().await;
+                let payment_guard = self.payment_store.write_lock().await;
+                let re_read = match payment_guard
+                    .lookup(&payment_id)
+                    .await
+                    .map_err(DataStoreReadError::into_persistence_error)
+                {
+                    Ok(re_read) => re_read,
+                    Err(e) => {
+                        log_error!(self.logger, "Failed to access payment store: {}", e);
+                        drop(payment_guard);
+                        drop(claim_guard);
+                        return Err(self.backoff_transient().await);
+                    }
+                };
+                if re_read.as_ref().is_some_and(is_outbound) {
+                    drop(payment_guard);
+                    drop(claim_guard);
+                    self.end_claim_over_send(payment_id, &payment_hash, claim_id);
+                    return Ok(());
+                }
+                let hash_to_write = if is_bolt11 {
+                    match self
+                        .payment_hash_index
+                        .plan_inbound_update_with_guard(
                             &claim_guard,
-                            &self.payment_store,
+                            &payment_guard,
                             &payment_hash,
                             payment_id,
                         )
                         .await
                     {
-                        log_error!(
-                            self.logger,
-                            "Failed to persist inbound payment hash index for hash {} / ID {}: {}",
-                            hex_utils::to_string(&payment_hash.0),
-                            payment_id,
-                            e
-                        );
-                        drop(claim_guard);
-                        return Err(self.backoff_transient().await);
+                        Ok(planned) => planned,
+                        Err(e) => {
+                            log_error!(
+                                self.logger,
+                                "Failed to plan payment hash index for hash {} / ID {}: {}",
+                                hex_utils::to_string(&payment_hash.0),
+                                payment_id,
+                                e
+                            );
+                            drop(payment_guard);
+                            drop(claim_guard);
+                            return Err(self.backoff_transient().await);
+                        }
                     }
-                }
-                let re_read = match self.payment_store.get_stored(&payment_id).await {
-                    Ok(re_read) => re_read,
-                    Err(e) => {
-                        log_error!(self.logger, "Failed to access payment store: {}", e);
-                        drop(claim_guard);
-                        return Err(self.backoff_transient().await);
-                    }
+                } else {
+                    None
                 };
-                if re_read
+
+                let stored_to_write = if re_read
                     .as_ref()
                     .is_some_and(|stored| is_already_claimed(stored, claim_id))
                 {
-                    if let Some(commit) = self
-                        .pending_claim_commits
-                        .lock()
-                        .expect("lock")
-                        .remove(&claim_id)
-                    {
-                        self.push_commit(commit);
-                    }
-                    drop(claim_guard);
-                    self.reset_backoff();
-                    return Ok(());
-                }
-
-                let write_res = match self.payment_store.update(update).await {
-                    Ok(DataStoreUpdateResult::Updated) | Ok(DataStoreUpdateResult::Unchanged) => {
-                        Ok(())
-                    }
-                    Ok(DataStoreUpdateResult::NotFound) => {
-                        let payment = PaymentDetails::new(
-                            payment_id,
-                            kind_for_insert,
-                            Some(amount_msat),
-                            None,
-                            PaymentDirection::Inbound,
-                            PaymentStatus::Succeeded,
-                        );
-                        self.payment_store
-                            .insert_stored(StoredPaymentDetails::new_with_emitted_claim(
+                    None
+                } else {
+                    match re_read {
+                        Some(mut existing_rec) => {
+                            existing_rec.update(update).then_some(existing_rec)
+                        }
+                        None => {
+                            let payment = PaymentDetails::new(
+                                payment_id,
+                                kind_for_insert,
+                                Some(amount_msat),
+                                None,
+                                PaymentDirection::Inbound,
+                                PaymentStatus::Succeeded,
+                            );
+                            Some(StoredPaymentDetails::new_with_emitted_claim(
                                 payment, claim_id,
                             ))
-                            .await
-                            .map_err(|e| {
-                                log_error!(
-                                    self.logger,
-                                    "Failed to insert payment with ID {}: {}",
-                                    payment_id,
-                                    e
-                                );
-                                e
-                            })
-                    }
-                    Err(e) => {
-                        log_error!(
-                            self.logger,
-                            "Failed to update payment with ID {}: {}",
-                            payment_id,
-                            e
-                        );
-                        Err(e)
+                        }
                     }
                 };
+
+                let mut ops = Vec::with_capacity(
+                    usize::from(stored_to_write.is_some()) + usize::from(hash_to_write.is_some()),
+                );
+                if let Some(ref stored) = stored_to_write {
+                    debug_assert!(stored.details.kind.is_lightning_payment());
+                    payment_guard.invalidate(&payment_id);
+                    ops.push(payment_guard.put_op(stored));
+                }
+                if let Some(ref entry) = hash_to_write {
+                    self.payment_hash_index.pre_evict(&payment_hash);
+                    ops.push(PaymentHashIndex::entry_op(&payment_hash, Some(entry)));
+                }
+                let write_res = if ops.is_empty() {
+                    Ok(())
+                } else {
+                    BatchKVStore::write_batch(payment_guard.kv_store(), ops)
+                        .await
+                        .map_err(|e| {
+                            log_error!(
+                                self.logger,
+                                "Failed to commit claimed payment batch for ID {}: {}",
+                                payment_id,
+                                e
+                            );
+                            Error::PersistenceFailed
+                        })
+                };
+                if write_res.is_ok() {
+                    if let Some(stored) = stored_to_write {
+                        payment_guard.commit_insert(stored);
+                    }
+                    if let Some(entry) = hash_to_write {
+                        self.payment_hash_index
+                            .commit_entry(payment_hash, Some(entry));
+                    }
+                }
+                drop(payment_guard);
                 drop(claim_guard);
 
                 match write_res {
@@ -3172,8 +3397,10 @@ where
                 let mut ended_attempt = None;
                 loop {
                     self.payment_store
-                        .mutate_stored_guarded(
+                        .mutate_outbound_with_hash_index_guarded(
                             &record_id,
+                            Some(payment_hash),
+                            &self.payment_hash_index,
                             &self.fail_stop,
                             FailStopOperation::PaymentSentWrite,
                             |current| {
@@ -3303,8 +3530,10 @@ where
                 let mut ended_attempt = None;
                 loop {
                     self.payment_store
-                        .mutate_stored_guarded(
+                        .mutate_outbound_with_hash_index_guarded(
                             &record_id,
+                            payment_hash,
+                            &self.payment_hash_index,
                             &self.fail_stop,
                             FailStopOperation::PaymentFailedWrite,
                             |current| {
@@ -5761,12 +5990,21 @@ pub(crate) mod tests {
             gate
         }
 
+        fn ns_key(primary: &str, secondary: &str) -> String {
+            if secondary.is_empty() {
+                primary.to_string()
+            } else {
+                format!("{primary}/{secondary}")
+            }
+        }
+
         fn injected(
             &self,
-            namespace: &str,
+            primary: &str,
+            secondary: &str,
             call: KvCall,
         ) -> (Option<Fault>, Option<crate::fail_stop::Gate>) {
-            let key = (namespace.to_string(), call);
+            let key = (Self::ns_key(primary, secondary), call);
             let fault = self.faults.lock().unwrap().get(&key).copied();
             let gate = self.gates.lock().unwrap().remove(&key);
             (fault, gate)
@@ -5806,10 +6044,10 @@ pub(crate) mod tests {
             secondary_namespace: &str,
             key: &str,
         ) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static {
-            self.reads
-                .lock()
-                .unwrap()
-                .push((primary_namespace.to_string(), key.to_string()));
+            self.reads.lock().unwrap().push((
+                Self::ns_key(primary_namespace, secondary_namespace),
+                key.to_string(),
+            ));
             let fail = primary_namespace
                 == crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE
                 && self.fail_tombstone_reads.load(Ordering::SeqCst);
@@ -5817,7 +6055,10 @@ pub(crate) mod tests {
                 .read_errors
                 .lock()
                 .unwrap()
-                .get(&(primary_namespace.to_string(), key.to_string()))
+                .get(&(
+                    Self::ns_key(primary_namespace, secondary_namespace),
+                    key.to_string(),
+                ))
                 .copied();
             let read = self.inner.read(primary_namespace, secondary_namespace, key);
             async move {
@@ -5841,10 +6082,12 @@ pub(crate) mod tests {
             key: &str,
             buf: Vec<u8>,
         ) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
-            let is_index =
-                primary_namespace == crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE;
-            let is_payments =
-                primary_namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
+            let is_index = primary_namespace == crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
+                && secondary_namespace == crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE;
+            let is_payments = primary_namespace
+                == crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE
+                && secondary_namespace
+                    == crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE;
             let is_tombstones = primary_namespace
                 == crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE;
 
@@ -5858,7 +6101,8 @@ pub(crate) mod tests {
                     && self
                         .fail_tombstone_writes_after_commit
                         .load(Ordering::SeqCst));
-            let (fault, gate) = self.injected(primary_namespace, KvCall::Write);
+            let (fault, gate) =
+                self.injected(primary_namespace, secondary_namespace, KvCall::Write);
             let fail_before = fail_before || fault == Some(Fault::BeforeCommit);
             let fail_after = fail_after || fault == Some(Fault::AfterCommit);
             let barrier = if gate.is_some() {
@@ -5910,18 +6154,21 @@ pub(crate) mod tests {
             key: &str,
             lazy: bool,
         ) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
-            self.removes
-                .lock()
-                .unwrap()
-                .push((primary_namespace.to_string(), key.to_string()));
-            let is_payments =
-                primary_namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
+            self.removes.lock().unwrap().push((
+                Self::ns_key(primary_namespace, secondary_namespace),
+                key.to_string(),
+            ));
+            let is_payments = primary_namespace
+                == crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE
+                && secondary_namespace
+                    == crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE;
             let fail_before = is_payments && self.fail_payment_removes.load(Ordering::SeqCst);
             let fail_after = is_payments
                 && self
                     .fail_payment_removes_after_commit
                     .load(Ordering::SeqCst);
-            let (fault, gate) = self.injected(primary_namespace, KvCall::Remove);
+            let (fault, gate) =
+                self.injected(primary_namespace, secondary_namespace, KvCall::Remove);
             let fail_before = fail_before || fault == Some(Fault::BeforeCommit);
             let fail_after = fail_after || fault == Some(Fault::AfterCommit);
             let barrier = if gate.is_some() {
@@ -5994,12 +6241,18 @@ pub(crate) mod tests {
             for op in &ops {
                 match op {
                     crate::io::BatchOp::Put {
-                        primary_namespace, ..
+                        primary_namespace,
+                        secondary_namespace,
+                        ..
                     } => {
                         let is_index = primary_namespace
-                            == crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE;
+                            == crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
+                            && secondary_namespace
+                                == crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE;
                         let is_payments = primary_namespace
-                            == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
+                            == crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE
+                            && secondary_namespace
+                                == crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE;
                         let is_tombstones = primary_namespace
                             == crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE;
                         let op_before = (is_index && self.fail_index_writes.load(Ordering::SeqCst))
@@ -6013,7 +6266,8 @@ pub(crate) mod tests {
                                 && self
                                     .fail_tombstone_writes_after_commit
                                     .load(Ordering::SeqCst));
-                        let (fault, gate) = self.injected(primary_namespace, KvCall::Write);
+                        let (fault, gate) =
+                            self.injected(primary_namespace, secondary_namespace, KvCall::Write);
                         if op_before || fault == Some(Fault::BeforeCommit) {
                             fail_before = true;
                             if is_payments {
@@ -6043,22 +6297,25 @@ pub(crate) mod tests {
                     }
                     crate::io::BatchOp::Remove {
                         primary_namespace,
+                        secondary_namespace,
                         key,
-                        ..
                     } => {
-                        self.removes
-                            .lock()
-                            .unwrap()
-                            .push((primary_namespace.clone(), key.clone()));
+                        self.removes.lock().unwrap().push((
+                            Self::ns_key(primary_namespace, secondary_namespace),
+                            key.clone(),
+                        ));
                         let is_payments = primary_namespace
-                            == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
+                            == crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE
+                            && secondary_namespace
+                                == crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE;
                         let op_before =
                             is_payments && self.fail_payment_removes.load(Ordering::SeqCst);
                         let op_after = is_payments
                             && self
                                 .fail_payment_removes_after_commit
                                 .load(Ordering::SeqCst);
-                        let (fault, gate) = self.injected(primary_namespace, KvCall::Remove);
+                        let (fault, gate) =
+                            self.injected(primary_namespace, secondary_namespace, KvCall::Remove);
                         if op_before || fault == Some(Fault::BeforeCommit) {
                             fail_before = true;
                         }
@@ -6178,7 +6435,7 @@ pub(crate) mod tests {
             Arc::clone(&node.payment_store),
             Arc::clone(&node.tombstones),
             Arc::clone(&node.reservations),
-            Arc::clone(&node.inbound_payment_hash_index),
+            Arc::clone(&node.payment_hash_index),
             Arc::clone(&node.peer_store),
             Arc::clone(&node.keys_manager),
             Arc::clone(&node.onion_messenger),
@@ -6280,10 +6537,15 @@ pub(crate) mod tests {
         node.runtime.block_on(async {
             KVStore::write(
                 &store,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&hash.0),
-                id_a.0.to_vec(),
+                crate::payment::hash_index::PaymentHashEntry {
+                    inbound: Some(id_a),
+                    outbound: None,
+                }
+                .encode()
+                .unwrap(),
             )
             .await
             .unwrap();
@@ -6434,8 +6696,8 @@ pub(crate) mod tests {
             .runtime
             .block_on(KVStore::read(
                 &store,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&hash_dead.0),
             ))
             .unwrap_err();
@@ -6519,9 +6781,7 @@ pub(crate) mod tests {
                 .unwrap();
             store.reads.lock().unwrap()[before..]
                 .iter()
-                .filter(|(namespace, _)| {
-                    namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE
-                })
+                .filter(|(namespace, _)| namespace == "tender/payments")
                 .map(|(_, key)| key.clone())
                 .collect::<Vec<_>>()
         };
@@ -6579,8 +6839,8 @@ pub(crate) mod tests {
                 .runtime
                 .block_on(KVStore::read(
                     &store,
-                    crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
-                    crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                    crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                    crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
                     &hex_utils::to_string(&hash.0),
                 ))
                 .unwrap_err();
@@ -6709,8 +6969,8 @@ pub(crate) mod tests {
             .runtime
             .block_on(KVStore::read(
                 &store,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&hash.0),
             ))
             .unwrap_err();
@@ -6726,12 +6986,20 @@ pub(crate) mod tests {
             .runtime
             .block_on(KVStore::read(
                 &store,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&hash.0),
             ))
             .unwrap();
-        assert_eq!(stored, payment_id.0.to_vec());
+        assert_eq!(
+            stored,
+            crate::payment::hash_index::PaymentHashEntry {
+                inbound: Some(payment_id),
+                outbound: None,
+            }
+            .encode()
+            .unwrap()
+        );
     }
 
     #[test]
@@ -6761,8 +7029,8 @@ pub(crate) mod tests {
             .runtime
             .block_on(KVStore::read(
                 &store,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&hash.0),
             ))
             .unwrap_err();
@@ -6821,8 +7089,8 @@ pub(crate) mod tests {
             .runtime
             .block_on(KVStore::read(
                 &store,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&hash.0),
             ))
             .unwrap_err();
@@ -6838,12 +7106,20 @@ pub(crate) mod tests {
             .runtime
             .block_on(KVStore::read(
                 &store,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
-                crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&hash.0),
             ))
             .unwrap();
-        assert_eq!(stored, payment_id.0.to_vec());
+        assert_eq!(
+            stored,
+            crate::payment::hash_index::PaymentHashEntry {
+                inbound: Some(payment_id),
+                outbound: None,
+            }
+            .encode()
+            .unwrap()
+        );
     }
 
     #[test]
@@ -7528,8 +7804,8 @@ pub(crate) mod tests {
         node.runtime
             .block_on(KVStore::write(
                 &store,
-                crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-                crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&payment_id.0),
                 old_succeeded.encode(),
             ))
@@ -7574,8 +7850,8 @@ pub(crate) mod tests {
             .runtime
             .block_on(KVStore::read(
                 &store,
-                crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-                crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&payment_id.0),
             ))
             .unwrap();
@@ -7583,8 +7859,8 @@ pub(crate) mod tests {
         node.runtime
             .block_on(KVStore::write(
                 &store,
-                crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-                crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
                 &hex_utils::to_string(&payment_id.0),
                 old_decoded.encode(),
             ))
@@ -8418,6 +8694,123 @@ pub(crate) mod tests {
         assert_eq!(restarted2_sink.next_event(), None);
     }
 
+    /// A claimed event from before LDK named inbound payments, its preimage and the send that
+    /// holds its record id.
+    fn claimed_over_send(seed: u8) -> (LdkEvent, PaymentHash, PaymentDetails) {
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let preimage = PaymentPreimage([seed; 32]);
+        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+        let claimed = LdkEvent::PaymentClaimed {
+            receiver_node_id: None,
+            payment_hash: hash,
+            amount_msat: 90_000,
+            purpose: PaymentPurpose::Bolt11InvoicePayment {
+                payment_preimage: Some(preimage),
+                payment_secret: PaymentSecret([0xc2; 32]),
+            },
+            htlcs: Vec::new(),
+            sender_intended_total_msat: Some(90_000),
+            onion_fields: None,
+            payment_id: None,
+        };
+        let send = PaymentDetails::new(
+            PaymentId(hash.0),
+            PaymentKind::Bolt11 {
+                hash,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            Some(50_000),
+            None,
+            PaymentDirection::Outbound,
+            PaymentStatus::Failed,
+        );
+        (claimed, hash, send)
+    }
+
+    #[test]
+    fn a_claimed_event_whose_id_a_failed_send_holds_leaves_the_send_on_every_replay() {
+        let store = SharedBarrierTestStore::new();
+        let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
+        let (claimed, hash, send) = claimed_over_send(0xc5);
+        node.runtime
+            .block_on(node.payment_store.insert(send.clone()))
+            .unwrap();
+        for _ in 0..2 {
+            node.runtime
+                .block_on(handler.handle_event(claimed.clone()))
+                .unwrap();
+            assert_eq!(node.payment(&send.id).unwrap(), Some(send.clone()));
+            assert_eq!(sink.next_event(), None);
+        }
+        assert_eq!(
+            node.payment_by_hash(&hash)
+                .unwrap()
+                .outbound
+                .unwrap()
+                .details,
+            send
+        );
+
+        let (restarted, handler, sink) = node_and_event_handler_with_store_and_sink(store.clone());
+        restarted
+            .runtime
+            .block_on(handler.handle_event(claimed))
+            .unwrap();
+        assert_eq!(restarted.payment(&send.id).unwrap(), Some(send));
+        assert_eq!(sink.next_event(), None);
+
+        // Delivered, then replayed because its record was not written, with a send made meanwhile.
+        let (claimed, _, send) = claimed_over_send(0xc6);
+        store.fail_payment_writes.store(true, Ordering::SeqCst);
+        assert!(restarted
+            .runtime
+            .block_on(handler.handle_event(claimed.clone()))
+            .is_err());
+        store.fail_payment_writes.store(false, Ordering::SeqCst);
+        restarted
+            .runtime
+            .block_on(restarted.payment_store.insert(send.clone()))
+            .unwrap();
+        restarted
+            .runtime
+            .block_on(handler.handle_event(claimed))
+            .unwrap();
+        assert_eq!(restarted.payment(&send.id).unwrap(), Some(send));
+        let delivered = sink.drain_events();
+        assert!(matches!(delivered[..], [Event::PaymentReceived { .. }]));
+        handler.drain_pending_batch_commits();
+        assert_eq!(sink.drain_released_commits(), delivered);
+    }
+
+    #[test]
+    fn a_send_that_takes_a_claims_id_during_its_delivery_is_not_overwritten() {
+        let store = SharedBarrierTestStore::new();
+        let (node, handler, sink) = node_and_event_handler_with_store_and_sink(store);
+        let (claimed, _, send) = claimed_over_send(0xc7);
+        let (entered, release) = sink.gate_next_on_event();
+
+        let runtime = Arc::clone(&node.runtime);
+        let (handled, ()) = runtime.block_on(async {
+            tokio::join!(handler.handle_event(claimed), async {
+                entered.notified().await;
+                node.payment_store.insert(send.clone()).await.unwrap();
+                release.notify_one();
+            })
+        });
+        handled.unwrap();
+
+        assert_eq!(node.payment(&send.id).unwrap(), Some(send));
+        let delivered = sink.drain_events();
+        assert!(matches!(delivered[..], [Event::PaymentReceived { .. }]));
+        assert!(handler.pending_claim_commits.lock().unwrap().is_empty());
+        handler.drain_pending_batch_commits();
+        assert_eq!(sink.drain_released_commits(), delivered);
+    }
+
     #[test]
     fn remove_payment_serializes_with_in_flight_claim() {
         use bitcoin::hashes::sha256::Hash as Sha256;
@@ -8445,10 +8838,7 @@ pub(crate) mod tests {
 
         // Pause during the payment_store write where claim_guard is held so remove_payment must
         // serialize behind the claim commit.
-        let (entered, release) = store.gate(
-            crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-            KvCall::Write,
-        );
+        let (entered, release) = store.gate("tender/payments", KvCall::Write);
 
         let claim_handler = Arc::clone(&event_handler);
         let claim_runtime = Arc::clone(&node.runtime);
@@ -8545,8 +8935,8 @@ pub(crate) mod tests {
                 .unwrap();
             let record = runtime
                 .block_on(store.read_present(
-                    crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-                    crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
                     &key,
                 ))
                 .is_some();
@@ -8815,8 +9205,11 @@ pub(crate) mod tests {
 
                 let id = record_id();
                 node.runtime.block_on(async {
-                    let removal = node.wallet.remove_payment_leaving_tombstone(
+                    let claim_guard = node.payment_hash_index.lock_claim().await;
+                    let removal = node.payment_store.remove_leaving_tombstone(
+                        &claim_guard,
                         &id,
+                        &node.payment_hash_index,
                         &node.tombstones,
                         &node.fail_stop,
                     );
@@ -8910,10 +9303,13 @@ pub(crate) mod tests {
                 let (handled, removed) = node.runtime.block_on(async {
                     let removing = async {
                         located.notified().await;
+                        let claim_guard = node.payment_hash_index.lock_claim().await;
                         let removed = node
-                            .wallet
-                            .remove_payment_leaving_tombstone(
+                            .payment_store
+                            .remove_leaving_tombstone(
+                                &claim_guard,
                                 &record_id(),
+                                &node.payment_hash_index,
                                 &node.tombstones,
                                 &node.fail_stop,
                             )
@@ -8985,6 +9381,7 @@ pub(crate) mod tests {
                 let reserved = node.runtime.block_on(node.payment_store.reserve(
                     &template,
                     Some(hash()),
+                    &node.payment_hash_index,
                     &node.tombstones,
                     node.reservations.index(),
                     &node.fail_stop,
@@ -9080,7 +9477,7 @@ pub(crate) mod tests {
         use crate::data_store::StorableObjectId;
         use crate::event::tests::{Fault, KvCall};
         use crate::fail_stop::FailStopOperation;
-        use crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS;
+        const PAYMENTS: &str = "tender/payments";
         use crate::payment::attempt::attempt_id;
         use crate::payment::reservation::{
             Ended, RepairTemplate, ReservationEntry, ReserveOutcome, ReserveRefusal,
@@ -9148,6 +9545,7 @@ pub(crate) mod tests {
             node.runtime.block_on(node.payment_store.reserve(
                 &template,
                 Some(hash()),
+                &node.payment_hash_index,
                 &node.tombstones,
                 node.reservations.index(),
                 &node.fail_stop,
@@ -9177,10 +9575,15 @@ pub(crate) mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
-            let read = |namespace: &str| runtime.block_on(store.read_present(namespace, "", &key));
-            let record =
-                read(PAYMENTS).map(|bytes| StoredPaymentDetails::read(&mut &bytes[..]).unwrap());
-            let entry = read(RESERVATIONS)
+            let record = runtime
+                .block_on(store.read_present(
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                    &key,
+                ))
+                .map(|bytes| StoredPaymentDetails::read(&mut &bytes[..]).unwrap());
+            let entry = runtime
+                .block_on(store.read_present(RESERVATIONS, "", &key))
                 .map(|bytes| ReservationEntry::read(&mut &bytes[..]).unwrap().attempt);
             (record, entry)
         }
@@ -9393,6 +9796,93 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_reserve_looks_at_the_send_of_another_id_the_index_names() {
+            use crate::payment::migration::PaymentHashEntry;
+
+            let other = PaymentId([0x53; 32]);
+            let refused = |status| {
+                Ok(ReserveOutcome::Refused(ReserveRefusal::SentUnderOtherId {
+                    payment_id: other,
+                    status,
+                }))
+            };
+            let reserved = Ok(ReserveOutcome::Reserved { attempt: 1 });
+            let stray = PaymentHash([0x54; 32]);
+            for (sent_hash, status, expected) in [
+                (hash(), PaymentStatus::Failed, reserved),
+                (
+                    hash(),
+                    PaymentStatus::Pending,
+                    refused(PaymentStatus::Pending),
+                ),
+                (
+                    hash(),
+                    PaymentStatus::Succeeded,
+                    refused(PaymentStatus::Succeeded),
+                ),
+                (
+                    stray,
+                    PaymentStatus::Failed,
+                    Err(Error::CorruptPaymentRecord),
+                ),
+            ] {
+                let store = SharedBarrierTestStore::new();
+                let (node, _) = node_and_event_handler_with_store(store.clone());
+                let kind = PaymentKind::Bolt11 {
+                    hash: sent_hash,
+                    preimage: None,
+                    secret: None,
+                    counterparty_skimmed_fee_msat: None,
+                };
+                let details = PaymentDetails {
+                    id: other,
+                    kind,
+                    ..details(status)
+                };
+                node.runtime
+                    .block_on(node.payment_store.insert(details))
+                    .unwrap();
+                let index_key = hex_utils::to_string(&hash().0);
+                let entry = PaymentHashEntry {
+                    inbound: None,
+                    outbound: Some(other),
+                };
+                node.runtime
+                    .block_on(KVStore::write(
+                        &store,
+                        crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                        crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                        &index_key,
+                        entry.encode().unwrap(),
+                    ))
+                    .unwrap();
+
+                assert_eq!(reserve(&node, Vec::new()), expected);
+
+                let indexed = node
+                    .runtime
+                    .block_on(KVStore::read(
+                        &store,
+                        crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                        crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                        &index_key,
+                    ))
+                    .unwrap();
+                let outbound = PaymentHashEntry::decode(&indexed).unwrap().outbound;
+                if expected == reserved {
+                    assert_eq!(outbound, Some(record_id()));
+                    assert_eq!(
+                        summary(&store),
+                        (Some((Some(1), PaymentStatus::Pending, None)), Some(1))
+                    );
+                } else {
+                    assert_eq!(outbound, Some(other));
+                    assert_eq!(summary(&store), (None, None));
+                }
+            }
+        }
+
+        #[test]
         fn a_hash_ldk_still_sends_refuses_and_writes_nothing() {
             let store = SharedBarrierTestStore::new();
             let (node, _) = node_and_event_handler_with_store(store.clone());
@@ -9585,7 +10075,6 @@ pub(crate) mod tests {
         use super::*;
         use crate::data_store::StorableObjectId;
         use crate::fail_stop::{FailStopCause, FailStopOperation};
-        use crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS;
         use crate::payment::attempt::attempt_id;
         use crate::payment::reservation::{RepairTemplate, ReserveOutcome};
         use crate::payment::FailureProvenance;
@@ -9659,7 +10148,11 @@ pub(crate) mod tests {
                 .build()
                 .unwrap();
             let bytes = runtime
-                .block_on(store.inner.read(PAYMENTS, "", &key))
+                .block_on(store.inner.read(
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                    crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                    &key,
+                ))
                 .unwrap();
             let record = StoredPaymentDetails::read(&mut &bytes[..]).unwrap();
             (record.attempt, record.details.status, record.failure_reason)
@@ -9767,6 +10260,7 @@ pub(crate) mod tests {
             let outcome = node.runtime.block_on(node.payment_store.reserve(
                 &template,
                 Some(hash()),
+                &node.payment_hash_index,
                 &node.tombstones,
                 node.reservations.index(),
                 &node.fail_stop,
@@ -9795,6 +10289,38 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_success_whose_write_has_an_unknown_outcome_is_read_from_the_store() {
+            for (after_commit, status) in [
+                (false, PaymentStatus::Pending),
+                (true, PaymentStatus::Succeeded),
+            ] {
+                let store = SharedBarrierTestStore::new();
+                let (node, handler) = node_and_event_handler_with_hooks(store.clone(), None, None);
+                seed(&node, PaymentStatus::Pending, Some(0), 5_000, None);
+                let flag = if after_commit {
+                    &store.fail_payment_writes_after_commit
+                } else {
+                    &store.fail_payment_writes
+                };
+                flag.store(true, Ordering::SeqCst);
+                let sent = LdkEvent::PaymentSent {
+                    payment_id: Some(attempt_id(&hash(), 0)),
+                    payment_preimage: PREIMAGE,
+                    payment_hash: hash(),
+                    amount_msat: None,
+                    fee_paid_msat: Some(7),
+                    bolt12_invoice: None,
+                };
+                assert!(node.runtime.block_on(handler.handle_event(sent)).is_err());
+
+                let record = node.payment_record(&record_id()).unwrap().unwrap();
+                assert_eq!(record.details.status, status);
+                let by_hash = node.payment_by_hash(&hash()).unwrap().outbound.unwrap();
+                assert_eq!(by_hash.details.status, status);
+            }
+        }
+
+        #[test]
         fn a_repaired_success_clears_the_reason() {
             let store = SharedBarrierTestStore::new();
             let (node, _) = node_and_event_handler_with_hooks(store.clone(), None, None);
@@ -9811,6 +10337,7 @@ pub(crate) mod tests {
             let outcome = node.runtime.block_on(node.payment_store.reserve(
                 &template,
                 Some(hash()),
+                &node.payment_hash_index,
                 &node.tombstones,
                 node.reservations.index(),
                 &node.fail_stop,
@@ -9996,10 +10523,12 @@ pub(crate) mod tests {
         }
 
         /// Fails the event's payment write as `fault` says, and checks the node fail-stops on it
-        /// once, before the failure is logged, and refuses the event's replay.
+        /// once, before the failure is logged, and refuses the event's replay. The payment reads as
+        /// the store holds it: `written` if the write landed, else still pending.
         fn fail_stops_on(
             event: LdkEvent,
             operation: FailStopOperation,
+            written: PaymentStatus,
             after_commit: bool,
             kind: lightning::io::ErrorKind,
         ) {
@@ -10013,6 +10542,11 @@ pub(crate) mod tests {
                 &store.fail_payment_writes
             };
             flag.store(true, Ordering::SeqCst);
+            let stored = if after_commit {
+                written
+            } else {
+                PaymentStatus::Pending
+            };
 
             assert!(node
                 .runtime
@@ -10025,7 +10559,7 @@ pub(crate) mod tests {
             assert_eq!(stop.record, crate::FailStopRecord::Payment(record_id()));
             assert!(matches!(stop.cause, FailStopCause::Io { kind: k, .. } if k == kind));
             assert_eq!(*seen.causes.lock().unwrap(), vec![(stop, false)]);
-            assert_eq!(status(&node), PaymentStatus::Pending);
+            assert_eq!(status(&node), stored);
 
             store.reset_faults();
             assert!(node
@@ -10033,7 +10567,7 @@ pub(crate) mod tests {
                 .block_on(event_handler.handle_event(event))
                 .is_err());
             assert_eq!(seen.causes.lock().unwrap().len(), 1);
-            assert_eq!(status(&node), PaymentStatus::Pending);
+            assert_eq!(status(&node), stored);
         }
 
         #[test]
@@ -10046,6 +10580,7 @@ pub(crate) mod tests {
                     fail_stops_on(
                         sent(),
                         FailStopOperation::PaymentSentWrite,
+                        PaymentStatus::Succeeded,
                         after_commit,
                         kind,
                     );
@@ -10063,6 +10598,7 @@ pub(crate) mod tests {
                     fail_stops_on(
                         failed(),
                         FailStopOperation::PaymentFailedWrite,
+                        PaymentStatus::Failed,
                         after_commit,
                         kind,
                     );
@@ -10985,5 +11521,648 @@ pub(crate) mod tests {
         assert!(!state.is_committed(ch));
         state.finish_cm_persist(committing_persist);
         assert!(state.is_committed(ch));
+    }
+
+    #[test]
+    fn inbound_identity_isolation_refuses_second_id_and_preserves_first_claim() {
+        use crate::payment::migration::PaymentHashEntry;
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let store = SharedBarrierTestStore::new();
+        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+
+        let preimage = PaymentPreimage([0x91; 32]);
+        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+        let secret = PaymentSecret([0x92; 32]);
+        let id_1 = PaymentId([0xa1; 32]);
+        let id_2 = PaymentId([0xa2; 32]);
+
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimable_event(
+                id_1,
+                hash,
+                Some(preimage),
+                secret,
+                100_000,
+                None,
+                0,
+            )))
+            .unwrap();
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimed_event(
+                id_1,
+                hash,
+                Some(preimage),
+                secret,
+                100_000,
+            )))
+            .unwrap();
+
+        let id_1_key = hex_utils::to_string(&id_1.0);
+        let hash_key = hex_utils::to_string(&hash.0);
+        let id_1_bytes_before = node
+            .runtime
+            .block_on(KVStore::read(
+                &store,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                &id_1_key,
+            ))
+            .unwrap();
+        let index_bytes = node
+            .runtime
+            .block_on(KVStore::read(
+                &store,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                &hash_key,
+            ))
+            .unwrap();
+        assert_eq!(
+            PaymentHashEntry::decode(&index_bytes).unwrap(),
+            PaymentHashEntry {
+                inbound: Some(id_1),
+                outbound: None,
+            }
+        );
+
+        // Second PaymentClaimable with distinct id_2 and over-limit skim is refused without
+        // touching id_1 or treating id_2 as committed.
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimable_event(
+                id_2,
+                hash,
+                Some(preimage),
+                secret,
+                100_000,
+                None,
+                500,
+            )))
+            .unwrap();
+        assert_eq!(
+            event_handler.receive_failures.lock().unwrap().remove(&hash),
+            Some(PaymentReceiveFailureReason::UnexpectedSkimmedFee {
+                counterparty_skimmed_fee_msat: 500,
+            })
+        );
+        let id_1_bytes_after = node
+            .runtime
+            .block_on(KVStore::read(
+                &store,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                &id_1_key,
+            ))
+            .unwrap();
+        assert_eq!(id_1_bytes_after, id_1_bytes_before);
+        assert!(node.is_claim_committed(hash, id_1).unwrap());
+        assert!(!node.is_claim_committed(hash, id_2).unwrap());
+    }
+
+    #[test]
+    fn circular_payment_checks_active_outbound_allows_failed_and_preserves_reclaim() {
+        use crate::payment::migration::PaymentHashEntry;
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let store = SharedBarrierTestStore::new();
+        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+
+        let seed_outbound =
+            |out_id: PaymentId, hash: PaymentHash, kind: PaymentKind, status: PaymentStatus| {
+                let details = PaymentDetails::new(
+                    out_id,
+                    kind,
+                    Some(50_000),
+                    None,
+                    PaymentDirection::Outbound,
+                    status,
+                );
+                node.runtime
+                    .block_on(node.payment_store.insert(details))
+                    .unwrap();
+                let entry = PaymentHashEntry {
+                    inbound: None,
+                    outbound: Some(out_id),
+                };
+                node.runtime
+                    .block_on(KVStore::write(
+                        &store,
+                        crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                        crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                        &hex_utils::to_string(&hash.0),
+                        entry.encode().unwrap(),
+                    ))
+                    .unwrap();
+            };
+
+        // 1. Pending BOLT11 outbound refuses PaymentClaimable as CircularPayment.
+        let p1 = PaymentPreimage([0xb1; 32]);
+        let h1 = PaymentHash(Sha256::hash(&p1.0).to_byte_array());
+        seed_outbound(
+            PaymentId(h1.0),
+            h1,
+            PaymentKind::Bolt11 {
+                hash: h1,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            PaymentStatus::Pending,
+        );
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimable_event(
+                PaymentId([0xc1; 32]),
+                h1,
+                Some(p1),
+                PaymentSecret([0xd1; 32]),
+                50_000,
+                None,
+                0,
+            )))
+            .unwrap();
+        assert_eq!(
+            event_handler.receive_failures.lock().unwrap().remove(&h1),
+            Some(PaymentReceiveFailureReason::CircularPayment)
+        );
+        assert!(node.payment(&PaymentId([0xc1; 32])).unwrap().is_none());
+
+        // 2. Succeeded BOLT12 outbound with arbitrary PaymentId refuses CircularPayment.
+        let p2 = PaymentPreimage([0xb2; 32]);
+        let h2 = PaymentHash(Sha256::hash(&p2.0).to_byte_array());
+        let out_b12 = PaymentId([0xe2; 32]);
+        seed_outbound(
+            out_b12,
+            h2,
+            PaymentKind::Bolt12Offer {
+                hash: Some(h2),
+                preimage: Some(p2),
+                secret: None,
+                offer_id: lightning::offers::offer::OfferId([0x22; 32]),
+                payer_note: None,
+                quantity: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            PaymentStatus::Succeeded,
+        );
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimable_event(
+                PaymentId([0xc2; 32]),
+                h2,
+                Some(p2),
+                PaymentSecret([0xd2; 32]),
+                50_000,
+                None,
+                0,
+            )))
+            .unwrap();
+        assert_eq!(
+            event_handler.receive_failures.lock().unwrap().remove(&h2),
+            Some(PaymentReceiveFailureReason::CircularPayment)
+        );
+
+        // 3. Failed outbound allows modern event_payment_id claim and keeps entry.outbound.
+        let p3 = PaymentPreimage([0xb3; 32]);
+        let h3 = PaymentHash(Sha256::hash(&p3.0).to_byte_array());
+        let out_failed = PaymentId(h3.0);
+        let in_id_3 = PaymentId([0xc3; 32]);
+        seed_outbound(
+            out_failed,
+            h3,
+            PaymentKind::Bolt11 {
+                hash: h3,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            PaymentStatus::Failed,
+        );
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimable_event(
+                in_id_3,
+                h3,
+                Some(p3),
+                PaymentSecret([0xd3; 32]),
+                50_000,
+                None,
+                0,
+            )))
+            .unwrap();
+        assert_eq!(
+            event_handler.receive_failures.lock().unwrap().remove(&h3),
+            None
+        );
+        assert_eq!(
+            node.payment(&in_id_3).unwrap().unwrap().direction,
+            PaymentDirection::Inbound
+        );
+        let entry_3 = PaymentHashEntry::decode(
+            &node
+                .runtime
+                .block_on(KVStore::read(
+                    &store,
+                    crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                    crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                    &hex_utils::to_string(&h3.0),
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            entry_3,
+            PaymentHashEntry {
+                inbound: Some(in_id_3),
+                outbound: Some(out_failed),
+            }
+        );
+
+        // 4. Legacy event_payment_id == None colliding with Failed outbound at PaymentId(hash.0)
+        //    refuses CircularPayment and never overwrites the outbound record.
+        let p4 = PaymentPreimage([0xb4; 32]);
+        let h4 = PaymentHash(Sha256::hash(&p4.0).to_byte_array());
+        seed_outbound(
+            PaymentId(h4.0),
+            h4,
+            PaymentKind::Bolt11 {
+                hash: h4,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            PaymentStatus::Failed,
+        );
+        let mut legacy_ev = bolt11_claimable_event(
+            PaymentId([0; 32]),
+            h4,
+            Some(p4),
+            PaymentSecret([0xd4; 32]),
+            50_000,
+            None,
+            0,
+        );
+        if let LdkEvent::PaymentClaimable { payment_id, .. } = &mut legacy_ev {
+            *payment_id = None;
+        }
+        node.runtime
+            .block_on(event_handler.handle_event(legacy_ev))
+            .unwrap();
+        assert_eq!(
+            event_handler.receive_failures.lock().unwrap().remove(&h4),
+            Some(PaymentReceiveFailureReason::CircularPayment)
+        );
+        assert_eq!(
+            node.payment(&PaymentId(h4.0)).unwrap().unwrap().direction,
+            PaymentDirection::Outbound
+        );
+
+        // 5. Re-claim exemption: existing Succeeded inbound at event_payment_id still re-claims
+        //    even if an active outbound exists for the same hash.
+        let p5 = PaymentPreimage([0xb5; 32]);
+        let h5 = PaymentHash(Sha256::hash(&p5.0).to_byte_array());
+        let in_id_5 = PaymentId([0xc5; 32]);
+        let out_id_5 = PaymentId([0xe5; 32]);
+        node.runtime
+            .block_on(node.payment_store.insert(PaymentDetails::new(
+                in_id_5,
+                PaymentKind::Bolt11 {
+                    hash: h5,
+                    preimage: Some(p5),
+                    secret: Some(PaymentSecret([0xd5; 32])),
+                    counterparty_skimmed_fee_msat: None,
+                },
+                Some(50_000),
+                None,
+                PaymentDirection::Inbound,
+                PaymentStatus::Succeeded,
+            )))
+            .unwrap();
+        seed_outbound(
+            out_id_5,
+            h5,
+            PaymentKind::Bolt11 {
+                hash: h5,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            PaymentStatus::Pending,
+        );
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimable_event(
+                in_id_5,
+                h5,
+                Some(p5),
+                PaymentSecret([0xd5; 32]),
+                50_000,
+                None,
+                0,
+            )))
+            .unwrap();
+        assert_eq!(
+            event_handler.receive_failures.lock().unwrap().remove(&h5),
+            None
+        );
+
+        // A replay of a claim whose own record is still Pending is exempt the same way.
+        let p7 = PaymentPreimage([0xb7; 32]);
+        let h7 = PaymentHash(Sha256::hash(&p7.0).to_byte_array());
+        let in_id_7 = PaymentId([0xc7; 32]);
+        node.runtime
+            .block_on(node.payment_store.insert(PaymentDetails::new(
+                in_id_7,
+                PaymentKind::Bolt11 {
+                    hash: h7,
+                    preimage: Some(p7),
+                    secret: Some(PaymentSecret([0xd7; 32])),
+                    counterparty_skimmed_fee_msat: None,
+                },
+                Some(50_000),
+                None,
+                PaymentDirection::Inbound,
+                PaymentStatus::Pending,
+            )))
+            .unwrap();
+        seed_outbound(
+            PaymentId(h7.0),
+            h7,
+            PaymentKind::Bolt11 {
+                hash: h7,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            PaymentStatus::Pending,
+        );
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimable_event(
+                in_id_7,
+                h7,
+                Some(p7),
+                PaymentSecret([0xd7; 32]),
+                50_000,
+                None,
+                0,
+            )))
+            .unwrap();
+        assert_eq!(
+            event_handler.receive_failures.lock().unwrap().remove(&h7),
+            None
+        );
+
+        // 6. Manual-claim (preimage: None) refuses CircularPayment when active outbound exists.
+        let p6 = PaymentPreimage([0xb6; 32]);
+        let h6 = PaymentHash(Sha256::hash(&p6.0).to_byte_array());
+        let in_id_6 = PaymentId([0xc6; 32]);
+        node.runtime
+            .block_on(node.payment_store.insert(PaymentDetails::new(
+                in_id_6,
+                PaymentKind::Bolt11 {
+                    hash: h6,
+                    preimage: None,
+                    secret: Some(PaymentSecret([0xd6; 32])),
+                    counterparty_skimmed_fee_msat: None,
+                },
+                Some(50_000),
+                None,
+                PaymentDirection::Inbound,
+                PaymentStatus::Pending,
+            )))
+            .unwrap();
+        seed_outbound(
+            PaymentId(h6.0),
+            h6,
+            PaymentKind::Bolt11 {
+                hash: h6,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            PaymentStatus::Pending,
+        );
+        node.runtime
+            .block_on(event_handler.handle_event(bolt11_claimable_event(
+                in_id_6,
+                h6,
+                None,
+                PaymentSecret([0xd6; 32]),
+                50_000,
+                None,
+                0,
+            )))
+            .unwrap();
+        assert_eq!(
+            event_handler.receive_failures.lock().unwrap().remove(&h6),
+            Some(PaymentReceiveFailureReason::CircularPayment)
+        );
+        *node.is_running.write().expect("lock") = true;
+        assert_eq!(
+            node.bolt11_payment().claim_for_id(in_id_6, p6),
+            Err(Error::DuplicatePayment)
+        );
+        *node.is_running.write().expect("lock") = false;
+    }
+
+    #[test]
+    fn a_claim_is_held_while_the_index_names_the_send_of_another_hash() {
+        use crate::payment::migration::PaymentHashEntry;
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let store = SharedBarrierTestStore::new();
+        let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+        let preimage = PaymentPreimage([0xa1; 32]);
+        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+        let (in_id, stray) = (PaymentId([0xa2; 32]), PaymentId([0xa3; 32]));
+        let bolt11 = |hash| PaymentKind::Bolt11 {
+            hash,
+            preimage: None,
+            secret: Some(PaymentSecret([0xa4; 32])),
+            counterparty_skimmed_fee_msat: None,
+        };
+        // Failed, so that only the hash it is of can hold the claim.
+        for (id, hash, direction, status) in [
+            (
+                stray,
+                PaymentHash([0xa5; 32]),
+                PaymentDirection::Outbound,
+                PaymentStatus::Failed,
+            ),
+            (
+                in_id,
+                hash,
+                PaymentDirection::Inbound,
+                PaymentStatus::Pending,
+            ),
+        ] {
+            let details =
+                PaymentDetails::new(id, bolt11(hash), Some(50_000), None, direction, status);
+            node.runtime
+                .block_on(node.payment_store.insert(details))
+                .unwrap();
+        }
+        let entry = PaymentHashEntry {
+            inbound: None,
+            outbound: Some(stray),
+        };
+        node.runtime
+            .block_on(KVStore::write(
+                &store,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                &hex_utils::to_string(&hash.0),
+                entry.encode().unwrap(),
+            ))
+            .unwrap();
+        let _ = node.channel_manager.get_and_clear_needs_persistence();
+
+        // A new payment's claim, and the arrival of one that is claimed by hand.
+        for (id, known_preimage) in [(PaymentId([0xa6; 32]), Some(preimage)), (in_id, None)] {
+            let handled =
+                node.runtime
+                    .block_on(event_handler.handle_event(bolt11_claimable_event(
+                        id,
+                        hash,
+                        known_preimage,
+                        PaymentSecret([0xa4; 32]),
+                        50_000,
+                        None,
+                        0,
+                    )));
+            assert!(matches!(handled, Err(ReplayEvent())));
+        }
+        assert!(event_handler.receive_failures.lock().unwrap().is_empty());
+
+        *node.is_running.write().expect("lock") = true;
+        assert_eq!(
+            node.bolt11_payment().claim_for_id(in_id, preimage),
+            Err(Error::CorruptPaymentRecord)
+        );
+        *node.is_running.write().expect("lock") = false;
+        assert!(!node.channel_manager.get_and_clear_needs_persistence());
+    }
+
+    #[test]
+    fn remove_payment_clears_only_removed_direction_in_hash_index() {
+        use crate::payment::migration::PaymentHashEntry;
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let store = SharedBarrierTestStore::new();
+        let (node, _event_handler) = node_and_event_handler_with_store(store.clone());
+
+        let preimage = PaymentPreimage([0xf1; 32]);
+        let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+        let in_id = PaymentId([0xf2; 32]);
+        let out_id = PaymentId(hash.0);
+
+        let in_details = PaymentDetails::new(
+            in_id,
+            PaymentKind::Bolt11 {
+                hash,
+                preimage: Some(preimage),
+                secret: Some(PaymentSecret([0xf3; 32])),
+                counterparty_skimmed_fee_msat: None,
+            },
+            Some(20_000),
+            None,
+            PaymentDirection::Inbound,
+            PaymentStatus::Succeeded,
+        );
+        let out_details = PaymentDetails::new(
+            out_id,
+            PaymentKind::Bolt11 {
+                hash,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            Some(20_000),
+            None,
+            PaymentDirection::Outbound,
+            PaymentStatus::Failed,
+        );
+        let out_stored = StoredPaymentDetails::new_attempt(out_details, 1);
+
+        node.runtime
+            .block_on(node.payment_store.insert(in_details))
+            .unwrap();
+        node.runtime
+            .block_on(KVStore::write(
+                &store,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                crate::io::LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
+                &hex_utils::to_string(&out_id.0),
+                out_stored.encode(),
+            ))
+            .unwrap();
+        let initial_entry = PaymentHashEntry {
+            inbound: Some(in_id),
+            outbound: Some(out_id),
+        };
+        node.runtime
+            .block_on(KVStore::write(
+                &store,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                &hex_utils::to_string(&hash.0),
+                initial_entry.encode().unwrap(),
+            ))
+            .unwrap();
+
+        // Removing inbound removes only tender/payments/<in_id> and clears entry.inbound.
+        node.remove_payment(&in_id).unwrap();
+        assert!(node.payment(&in_id).unwrap().is_none());
+        let after_in = PaymentHashEntry::decode(
+            &node
+                .runtime
+                .block_on(KVStore::read(
+                    &store,
+                    crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                    crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                    &hex_utils::to_string(&hash.0),
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            after_in,
+            PaymentHashEntry {
+                inbound: None,
+                outbound: Some(out_id),
+            }
+        );
+        assert!(node.payment_by_hash(&hash).unwrap().outbound.is_some());
+
+        // Removing outbound writes tombstone, deletes payment, and removes empty hash key.
+        node.remove_payment(&out_id).unwrap();
+        assert!(node.payment(&out_id).unwrap().is_none());
+        let hash_err = node
+            .runtime
+            .block_on(KVStore::read(
+                &store,
+                crate::io::PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+                crate::io::PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+                &hex_utils::to_string(&hash.0),
+            ))
+            .unwrap_err();
+        assert_eq!(hash_err.kind(), lightning::io::ErrorKind::NotFound);
+        let tombstone_bytes = node
+            .runtime
+            .block_on(KVStore::read(
+                &store,
+                crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE,
+                "",
+                &hex_utils::to_string(&out_id.0),
+            ))
+            .unwrap();
+        assert!(!tombstone_bytes.is_empty());
+        assert_eq!(
+            node.payment_by_hash(&hash).unwrap(),
+            crate::payment::PaymentHashLookup {
+                has_inbound: false,
+                outbound: None,
+            }
+        );
     }
 }

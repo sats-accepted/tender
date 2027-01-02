@@ -71,7 +71,7 @@ use crate::event::{
     Event, EventCommit, EventDelivery, EventSink, EventSinkError, OnchainSyncedTx,
     SpliceDiscardReason,
 };
-use crate::fail_stop::{FailStopCell, FailStopOperation};
+use crate::fail_stop::FailStopOperation;
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::fee_tiers::MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
@@ -84,8 +84,7 @@ use crate::payment::{
 use crate::runtime::Runtime;
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::types::{
-    Broadcaster, ChannelTxFactsStore, DynStore, OnchainPaymentTracker, PaymentStore,
-    TombstoneStore, UserSpliceId,
+    Broadcaster, ChannelTxFactsStore, DynStore, OnchainPaymentTracker, OnchainTxStore, UserSpliceId,
 };
 use crate::wallet::payment_tracker::{tracks_channel, FundingTxCandidate, TrackedOnchainPayment};
 use crate::wallet::prepared_tx::{PreparedOnchainTxRecord, PreparedSendKind, PreparedSendRequest};
@@ -372,7 +371,7 @@ impl Wallet {
         broadcaster: Arc<Broadcaster>,
         fee_estimator: Arc<OnchainFeeEstimator>,
         chain_source: Arc<ChainSource>,
-        payment_store: Arc<PaymentStore>,
+        onchain_tx_store: Arc<OnchainTxStore>,
         runtime: Arc<Runtime>,
         config: Arc<Config>,
         logger: Arc<Logger>,
@@ -400,7 +399,7 @@ impl Wallet {
             runtime,
             config,
             logger,
-            payment_stores: PaymentStores::new(payment_store, payment_tracker),
+            payment_stores: PaymentStores::new(onchain_tx_store, payment_tracker),
             channel_tx_facts_store,
             channel_liveness: OnceLock::new(),
             event_sink: OnceLock::new(),
@@ -6946,22 +6945,6 @@ impl Wallet {
         stores.remove_payment(payment_id).await
     }
 
-    /// Like [`Self::remove_payment`], for a removal the user asked for: a finished outbound
-    /// Lightning send leaves its tombstone, and one in flight is refused.
-    pub(crate) async fn remove_payment_leaving_tombstone(
-        &self,
-        payment_id: &PaymentId,
-        tombstones: &TombstoneStore,
-        fail_stop: &FailStopCell,
-    ) -> Result<(), Error> {
-        let stores = self.payment_stores.lock().await;
-        fail_stop.admit()?;
-        stores.remove_tracked_payment(payment_id).await?;
-        stores
-            .remove_payment_leaving_tombstone(payment_id, tombstones, fail_stop)
-            .await
-    }
-
     /// The payment the transaction `target_txid` belongs to, as far as anything on record says.
     ///
     /// A round of an interactive funding identifies its payment outright, in the facts the
@@ -8197,7 +8180,7 @@ mod tests {
         CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE,
         ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE,
         ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE,
-        PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+        ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE, ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE,
     };
     use crate::io::{
         BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE, INPUT_OWNERS_PERSISTENCE_KEY,
@@ -8216,7 +8199,7 @@ mod tests {
     use crate::wallet::test_utils::{
         test_funding_contribution_with_outputs, test_funding_contribution_with_parts,
     };
-    use crate::{FailStopOperation, FailStopRecord};
+    use crate::{FailStopCell, FailStopOperation, FailStopRecord};
     use crate::{NodeMetrics, PersistedNodeMetrics};
     use lightning::chain::chaininterface::TransactionType as LdkTransactionType;
     use lightning::ln::msgs::DecodeError;
@@ -8773,11 +8756,11 @@ mod tests {
             node_metrics,
         )
         .unwrap();
-        let payment_store = Arc::new(PaymentStore::new(
+        let payment_store = Arc::new(OnchainTxStore::new(
             Vec::new(),
             KeepLeastRecentlyUsed::new(PAYMENT_CACHE_CAPACITY),
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE.to_string(),
+            ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE.to_string(),
             Arc::clone(&store),
             Arc::clone(&logger),
         ));
@@ -14073,7 +14056,7 @@ mod tests {
     /// the other entries.
     #[tokio::test]
     async fn an_unreadable_record_does_not_stop_the_tip_pass() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let fail_store = FailSwitchStore::failing_only(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
         let wallet = new_test_wallet(Arc::clone(&store), false).await;
 
@@ -14334,11 +14317,14 @@ mod tests {
         let payment_id = PaymentId([9u8; 32]);
         let details = PaymentDetails::new(
             payment_id,
-            PaymentKind::Bolt11 {
-                hash: lightning_types::payment::PaymentHash([0u8; 32]),
-                preimage: None,
-                secret: None,
-                counterparty_skimmed_fee_msat: None,
+            PaymentKind::Onchain {
+                txid: bitcoin::Txid::from_byte_array([9u8; 32]),
+                status: crate::payment::ConfirmationStatus::Confirmed {
+                    block_hash: bitcoin::BlockHash::from_byte_array([1u8; 32]),
+                    height: 100,
+                    timestamp: 1_700_000_000,
+                },
+                tx_type: None,
             },
             Some(1_000),
             None,
@@ -15309,7 +15295,7 @@ mod tests {
 
         let tx = wallet_paying_tx(&wallet, 1);
         let txid = tx.compute_txid();
-        let reads_before = counting_store.reads(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let reads_before = counting_store.reads(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let event = WalletEvent::TxUnconfirmed {
             txid,
             tx: Arc::new(tx),
@@ -15319,7 +15305,7 @@ mod tests {
             .update_payment_store(vec![event], wallet.latest_checkpoint_height())
             .await
             .unwrap();
-        let reads = counting_store.reads(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE) - reads_before;
+        let reads = counting_store.reads(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE) - reads_before;
 
         let payment_id = PaymentId(txid.to_byte_array());
         assert!(record_of(&wallet, &payment_id).await.is_some());
@@ -19662,8 +19648,8 @@ mod tests {
         let (wallet, txid, pid) = wallet_with_an_uncached_send(Arc::clone(&store)).await;
         KVStore::write(
             &*store,
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+            ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE,
+            ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE,
             &pid.encode_to_hex_str(),
             vec![0xff, 0x02, 0x03],
         )
@@ -19789,7 +19775,7 @@ mod tests {
         let mut recorded_at_some_point = false;
         for snapshot in snapshots.into_iter().skip(baseline) {
             let is_recorded = snapshot.keys().any(|(primary_namespace, _, _)| {
-                primary_namespace == PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE
+                primary_namespace == ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE
                     || primary_namespace == ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE
             });
             recorded_at_some_point |= is_recorded;
@@ -21770,58 +21756,6 @@ mod tests {
         assert!(events.is_empty());
     }
 
-    #[tokio::test]
-    async fn wallet_mutate_payment_preserves_emitted_claim_ids() {
-        use crate::payment::store::StoredPaymentDetails;
-
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let wallet = new_test_wallet(Arc::clone(&store), false).await;
-
-        let id = PaymentId([0x71; 32]);
-        let claim_id = PaymentId([0x72; 32]);
-        let details = PaymentDetails::new(
-            id,
-            PaymentKind::Onchain {
-                txid: Txid::from_byte_array([0x73; 32]),
-                status: ConfirmationStatus::Unconfirmed,
-                tx_type: None,
-            },
-            Some(50_000),
-            None,
-            PaymentDirection::Inbound,
-            PaymentStatus::Pending,
-        );
-        wallet
-            .payment_stores
-            .payment_store()
-            .insert_stored(StoredPaymentDetails::new_with_emitted_claim(
-                details, claim_id,
-            ))
-            .await
-            .unwrap();
-
-        let stores = wallet.payment_stores.lock().await;
-        stores
-            .mutate_payment(&id, |existing| {
-                let mut updated = existing?.clone();
-                updated.status = PaymentStatus::Succeeded;
-                Some(updated)
-            })
-            .await
-            .unwrap();
-        drop(stores);
-
-        let stored = wallet
-            .payment_stores
-            .payment_store()
-            .get_stored(&id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.details.status, PaymentStatus::Succeeded);
-        assert_eq!(stored.emitted_claim_ids, vec![claim_id]);
-    }
-
     /// A confirmed coin of the wallet's, locked as coin selection for a splice locks it.
     async fn locked_coin(wallet: &Wallet, seed: u8) -> OutPoint {
         let coin = wallet_paying_tx(wallet, seed);
@@ -22306,7 +22240,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_payment_write_failure_persists_the_rounds_eviction() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let fail_store = FailSwitchStore::failing_only(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
         let wallet = new_test_wallet(Arc::clone(&store), false).await;
         let coin = locked_coin(&wallet, 1).await;
@@ -25276,7 +25210,7 @@ mod tests {
     /// had then, or the payment settles on blocks that never buried it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_confirmation_is_judged_at_its_own_tip() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let fail_store = FailSwitchStore::failing_only(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
         let wallet = new_test_wallet(store, false).await;
         let coin = fund_confirmed_wallet(&wallet, 0x74).await;
@@ -25331,7 +25265,7 @@ mod tests {
     /// restart then never replays the sync's events.
     #[tokio::test]
     async fn an_unrelated_write_does_not_persist_an_unfinished_sync() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let fail_store = FailSwitchStore::failing_only(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
         let wallet = new_test_wallet(Arc::clone(&store), false).await;
         fund_confirmed_wallet(&wallet, 0x71).await;
@@ -25384,7 +25318,7 @@ mod tests {
     /// memory, but may not act on a depth a restart would not find.
     #[tokio::test]
     async fn a_retirement_waiting_out_a_failing_sync_retires_nothing() {
-        let gated = NamespaceGatedStore::new(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let gated = NamespaceGatedStore::new(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated.clone()));
         let wallet = new_test_wallet(store, false).await;
         wallet.set_channel_liveness(TestLiveness::empty());
@@ -25427,7 +25361,7 @@ mod tests {
     /// unfinished sync when it is started again.
     #[tokio::test]
     async fn a_start_sweep_keeps_every_lock_while_a_sync_is_unfinished() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let fail_store = FailSwitchStore::failing_only(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
         let wallet = new_test_wallet(store, false).await;
         wallet.set_channel_liveness(TestLiveness::empty());
@@ -25460,7 +25394,7 @@ mod tests {
     /// one without its parent, and finish in order once it recovers.
     #[tokio::test(flavor = "multi_thread")]
     async fn blocks_connected_during_a_store_fault_finish_in_order() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let fail_store = FailSwitchStore::failing_only(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
         let (wallet, sink) = new_reporting_wallet(&store).await;
         fund_confirmed_wallet(&wallet, 0x71).await;
@@ -25493,7 +25427,7 @@ mod tests {
     #[tokio::test]
     async fn an_aborted_sync_is_finished_by_the_next_one() {
         for abort_on_sink in [false, true] {
-            let gated = NamespaceGatedStore::new(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+            let gated = NamespaceGatedStore::new(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
             let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated.clone()));
             let (wallet, sink) = new_reporting_wallet(&store).await;
             fund_confirmed_wallet(&wallet, 0x71).await;
@@ -25565,7 +25499,7 @@ mod tests {
     /// spend is only in memory, and a restart would find the coin both unspent and unlocked.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_coin_spent_in_a_still_queued_block_stays_locked() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let fail_store = FailSwitchStore::failing_only(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
         let wallet = new_test_wallet(Arc::clone(&store), false).await;
         let coin = fund_confirmed_wallet(&wallet, 0x71).await;
@@ -25607,7 +25541,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_static_remote_sweep_does_not_persist_bdk_ahead_of_payment_store() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let fail_store = FailSwitchStore::failing_only(ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE);
         let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
         let (wallet, sink) = new_reporting_wallet(&store).await;
         fund_confirmed_wallet(&wallet, 0x71).await;
@@ -25737,7 +25671,7 @@ mod tests {
     async fn prepare_persist_io_error_fail_stops_without_evicting_or_deleting() {
         for namespace in [
             crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE,
-            crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+            crate::io::ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE,
             crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE,
         ] {
             let fail_store = FailSwitchStore::failing_only(namespace);
@@ -27357,7 +27291,7 @@ mod tests {
     async fn prepare_bump_fee_rbf_persist_io_error_fail_stops_without_evicting_or_deleting() {
         for namespace in [
             crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE,
-            crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+            crate::io::ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE,
             crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE,
         ] {
             let fail_store = FailSwitchStore::failing_only(namespace);
@@ -28521,8 +28455,8 @@ mod tests {
         .unwrap();
         let payments = crate::io::utils::read_all_objects(
             &*store,
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+            ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE,
+            ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE,
             Arc::clone(&logger),
         )
         .await
@@ -28543,11 +28477,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let payment_store = Arc::new(PaymentStore::new(
+        let payment_store = Arc::new(OnchainTxStore::new(
             payments,
             KeepLeastRecentlyUsed::new(PAYMENT_CACHE_CAPACITY),
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE.to_string(),
+            ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE.to_string(),
             Arc::clone(&store),
             Arc::clone(&logger),
         ));

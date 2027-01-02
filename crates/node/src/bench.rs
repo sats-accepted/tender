@@ -165,6 +165,26 @@ struct Seeded {
     _dir: TempDataDir,
 }
 
+/// Writes an inbound payment's record and its hash index entry.
+async fn write_received(kv: &KvStore, payment: &PaymentDetails, hash: PaymentHash) {
+    let index = tender_ldk_engine::payment::migration::PaymentHashEntry {
+        inbound: Some(payment.id),
+        outbound: None,
+    };
+    for (secondary, key, buf) in [
+        (kv::PAYMENTS_SECONDARY, payment.id.0, payment.encode()),
+        (
+            kv::PAYMENT_HASHES_SECONDARY,
+            hash.0,
+            index.encode().unwrap(),
+        ),
+    ] {
+        kv.write(kv::PRIMARY, secondary, &hex32(key), buf)
+            .await
+            .unwrap();
+    }
+}
+
 fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     assert!(scale > 0, "scale must be at least 1");
     let dir = TempDataDir::new(&format!("bench-store-{scale}"));
@@ -214,9 +234,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
                 status: PaymentStatus::Succeeded,
                 latest_update_timestamp: base_secs + i as u64,
             };
-            kv.write("payments", "", &hex32(id.0), payment.encode())
-                .await
-                .unwrap();
+            write_received(&kv, &payment, hash).await;
             let bolt11 = signed_invoice(&secp, &key, hash, secret, historical_ts);
             kv.write_invoice(hash, &bolt11.to_string(), None)
                 .await

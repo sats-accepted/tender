@@ -17,7 +17,6 @@ use tender_core::outgoing::{Htlc, HtlcState, SendInFlight, SendStatus, StuckSend
 use tender_ldk_engine::bitcoin::{OutPoint, Txid};
 use tender_ldk_engine::lightning::chain::channelmonitor::BalanceSource;
 use tender_ldk_engine::lightning::ln::channel_state::SpliceCandidateStatus;
-use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
 use tender_ldk_engine::lightning::ln::types::ChannelId;
 use tender_ldk_engine::lightning_types::payment::PaymentHash;
 use tender_ldk_engine::payment::{
@@ -311,17 +310,18 @@ fn sends(
 }
 
 fn send_status(node: &Node, payment_hash: PaymentHash) -> SendStatus {
-    // LDK Node's ID of a BOLT 11 send is its hash (`send_internal`, src/payment/bolt11.rs).
-    match node.payment_record(&PaymentId(payment_hash.0)) {
+    match node.payment_by_hash(&payment_hash) {
         Err(error) => {
             log::warn!("reading the record of the send {payment_hash} in flight: {error}");
             SendStatus::Unclear
         }
-        Ok(None) => SendStatus::Unclear,
-        Ok(Some(record)) => match record.details.status {
-            PaymentStatus::Failed => SendStatus::Unclear,
-            PaymentStatus::Pending => SendStatus::Pending,
-            PaymentStatus::Succeeded => SendStatus::Succeeded,
+        Ok(lookup) => match lookup.outbound {
+            None => SendStatus::Unclear,
+            Some(record) => match record.details.status {
+                PaymentStatus::Failed => SendStatus::Unclear,
+                PaymentStatus::Pending => SendStatus::Pending,
+                PaymentStatus::Succeeded => SendStatus::Succeeded,
+            },
         },
     }
 }

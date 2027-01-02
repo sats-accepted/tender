@@ -26,9 +26,7 @@ use tender_ldk_engine::bitcoin::{OutPoint, Txid};
 use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
 use tender_ldk_engine::lightning::ln::types::ChannelId;
 use tender_ldk_engine::lightning_types::payment::PaymentHash;
-use tender_ldk_engine::payment::{
-    ConfirmationStatus, FailureProvenance, PaymentDirection, UnspentOutput,
-};
+use tender_ldk_engine::payment::{ConfirmationStatus, PaymentDirection, UnspentOutput};
 use tender_ldk_engine::{
     ChannelDetails, Event, EventCommit, EventDelivery, EventSink, EventSinkError, Node, NodeError,
     OnchainOperationId, OnchainSyncedTx, PaymentReceiveFailureReason, SpliceDiscardReason,
@@ -546,8 +544,7 @@ const fn is_transient_node(err: &NodeError) -> bool {
 fn is_transient_record_error(err: &RecordError) -> bool {
     match err {
         RecordError::Kv(kv) => is_transient_kv(kv),
-        RecordError::Payments(node) | RecordError::Send(node) => is_transient_node(node),
-        RecordError::SendUnfinished(join) => is_transient_join(join),
+        RecordError::Payments(node) => is_transient_node(node),
     }
 }
 
@@ -782,7 +779,7 @@ impl NodeEventSink {
 
     async fn handle_pre_start(&self, node: &Arc<Node>, event: &Event) -> Result<(), Unhandled> {
         if let Some(wallet_event) = translate(event) {
-            record(node, &self.kv, wallet_event).await?;
+            record(&self.kv, wallet_event).await?;
         }
         let _ = activity::handle_node_event(
             node,
@@ -846,7 +843,7 @@ impl NodeEventSink {
             Unhandled,
         > = async {
             if let Some(wallet_event) = translate(event) {
-                record(node, &self.kv, wallet_event).await?;
+                record(&self.kv, wallet_event).await?;
                 local_items.push(PostEventItem::WalletEvent(wallet_event));
             }
             let activity_outcome = run_activity(
@@ -1247,40 +1244,8 @@ async fn reserve(sender: &mpsc::Sender<(PaymentHash, Duration)>) -> Option<Deadl
         .map(DeadlinePermit)
 }
 
-/// The send whose failure `event` reports.
-fn failed_send(event: WalletEvent) -> Option<PaymentHash> {
-    match event {
-        WalletEvent::PaymentFailed { payment_hash, .. } => Some(payment_hash),
-        _ => None,
-    }
-}
-
-/// How the node recorded the failure of the send to `payment_hash`; `None` unless it is failed.
-fn send_failure(
-    node: &Node,
-    payment_hash: PaymentHash,
-) -> Result<Option<FailureProvenance>, NodeError> {
-    node.payment_record(&PaymentId(payment_hash.0))
-        .map(|record| record.and_then(|record| record.failure))
-}
-
-/// Async counterpart to [`send_failure`] so `EventSink::on_event` never needs `spawn_blocking`.
-async fn send_failure_async(
-    node: &Node,
-    payment_hash: PaymentHash,
-) -> Result<Option<FailureProvenance>, NodeError> {
-    node.payment_record_async(&PaymentId(payment_hash.0))
-        .await
-        .map(|record| record.and_then(|record| record.failure))
-}
-
-/// Writes what `event` changes in the wallet's records; `failure` is how the node recorded the
-/// failure a `PaymentFailed` reports.
-async fn apply_record(
-    kv: &KvStore,
-    event: WalletEvent,
-    failure: Option<FailureProvenance>,
-) -> Result<(), KvError> {
+/// Writes what `event` changes in the wallet's records.
+async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
     let (payment_hash, change) = match event {
         WalletEvent::ChannelClosed { .. }
         | WalletEvent::InvoiceExpired { .. }
@@ -1290,6 +1255,7 @@ async fn apply_record(
         | WalletEvent::OnchainPaymentConflicted { .. }
         | WalletEvent::OnchainPaymentFailed { .. }
         | WalletEvent::OnchainReceived { .. }
+        | WalletEvent::PaymentFailed { .. }
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
         | WalletEvent::SpliceInFailed { .. }
@@ -1299,37 +1265,13 @@ async fn apply_record(
             payment_hash,
             reason,
         } => (payment_hash, Change::FailedBack(reason)),
-        WalletEvent::PaymentFailed {
-            payment_hash,
-            reason,
-        } => {
-            // Only older code's record lacks the node's reason; for any other the event is stale.
-            if failure != Some(FailureProvenance::Legacy) {
-                return Ok(());
-            }
-            return match kv.set_send_failure(payment_hash, reason).await {
-                Ok(()) => Ok(()),
-                Err(KvError::CorruptRecord {
-                    secondary,
-                    key,
-                    source,
-                }) => {
-                    log::warn!(
-                        "passing over undecodable record {}/{secondary}/{key}: {source}",
-                        kv::PRIMARY
-                    );
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            };
-        }
         WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
     };
     invoices::change(kv, payment_hash, change).await
 }
 
 /// Writes what `event` changes in the wallet's own records.
-async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
+async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
     let payment_hash = match event {
         WalletEvent::ChannelClosed { .. }
         | WalletEvent::InvoiceExpired { .. }
@@ -1339,6 +1281,7 @@ async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<()
         | WalletEvent::OnchainPaymentConflicted { .. }
         | WalletEvent::OnchainPaymentFailed { .. }
         | WalletEvent::OnchainReceived { .. }
+        | WalletEvent::PaymentFailed { .. }
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
         | WalletEvent::SpliceInFailed { .. }
@@ -1347,28 +1290,16 @@ async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<()
             return Ok(());
         }
         WalletEvent::FailedBack { payment_hash, .. }
-        | WalletEvent::PaymentFailed { payment_hash, .. }
         | WalletEvent::PaymentReceived { payment_hash } => payment_hash,
     };
-    let failed = |source| Unhandled::Record {
-        payment_hash,
-        source,
-    };
-    let failure = match failed_send(event) {
-        Some(payment_hash) => send_failure_async(node, payment_hash)
-            .await
-            .map_err(|source| failed(RecordError::Send(source)))?,
-        None => None,
-    };
-    apply_record(kv, event, failure)
+    apply_record(kv, event)
         .await
-        .map_err(|source| failed(RecordError::Kv(source)))
+        .map_err(|source| Unhandled::Record {
+            payment_hash,
+            source: RecordError::Kv(source),
+        })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "replays one pre-start event across invoices, activity, on-chain sends, and splice-ins"
-)]
 fn replay_one_event(
     kv: &KvStore,
     activity: &ActivityStore,
@@ -1376,21 +1307,11 @@ fn replay_one_event(
     runtime: &Handle,
     source: &impl ActivitySource,
     event: &Event,
-    failure: &impl Fn(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
     ask: &impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
 ) -> Result<(), RepairError> {
     if let Some(wallet_event) = translate(event) {
-        let failure = failed_send(wallet_event)
-            .map(|payment_hash| {
-                failure(payment_hash).map_err(|source| RepairError::Send {
-                    payment_hash,
-                    source,
-                })
-            })
-            .transpose()?
-            .flatten();
         runtime
-            .block_on(apply_record(kv, wallet_event, failure))
+            .block_on(apply_record(kv, wallet_event))
             .map_err(RepairError::Kv)?;
     }
     runtime
@@ -1447,12 +1368,9 @@ pub(crate) fn drain_legacy_events(
     let events = tender_ldk_engine::decode_legacy_event_queue(&bytes)
         .map_err(RepairError::LegacyEventsDecode)?;
     let channels = node.list_channels();
-    let failure = |payment_hash| send_failure(node, payment_hash);
     let ask = |id, query| onchain_sends::send_view_on_node(node, id, query);
     for event in &events {
-        replay_one_event(
-            kv, activity, &channels, runtime, node, event, &failure, &ask,
-        )?;
+        replay_one_event(kv, activity, &channels, runtime, node, event, &ask)?;
     }
     runtime
         .block_on(kv.remove("", "", "events"))
@@ -2525,15 +2443,6 @@ mod tests {
 
     const HASH: PaymentHash = PaymentHash([1; 32]);
 
-    /// A failed send's record as older code wrote it, with no reason of the node's.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the shape of a read of the node's record"
-    )]
-    fn legacy(_: PaymentHash) -> Result<Option<FailureProvenance>, NodeError> {
-        Ok(Some(FailureProvenance::Legacy))
-    }
-
     #[expect(
         clippy::unnecessary_wraps,
         reason = "matches replay_one_event's ask callback"
@@ -3015,38 +2924,6 @@ mod tests {
     }
 
     #[test]
-    fn event_loop_passes_over_corrupt_send_record_without_overwriting() {
-        let kv = KvStore::in_memory();
-        let key = kv::payment_hash_key(HASH);
-        let raw = [&[2_u8], b"route_not_found".as_slice()].concat();
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            kv.write(kv::PRIMARY, kv::SENDS_SECONDARY, &key, raw.clone())
-                .await
-                .unwrap();
-            apply_record(
-                &kv,
-                WalletEvent::PaymentFailed {
-                    payment_hash: HASH,
-                    reason: Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)),
-                },
-                Some(FailureProvenance::Legacy),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                kv.read_optional(kv::PRIMARY, kv::SENDS_SECONDARY, &key)
-                    .await
-                    .unwrap(),
-                Some(raw)
-            );
-        });
-    }
-
-    #[test]
     fn startup_replay_persists_each_event() {
         use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
         use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
@@ -3102,17 +2979,7 @@ mod tests {
         ];
         let activity = ActivityStore::new(kv.clone());
         for (i, event) in events.iter().enumerate() {
-            replay_one_event(
-                &kv,
-                &activity,
-                &[],
-                handle,
-                &NoopSource,
-                event,
-                &legacy,
-                &no_splices,
-            )
-            .unwrap();
+            replay_one_event(&kv, &activity, &[], handle, &NoopSource, event, &no_splices).unwrap();
             match i {
                 0 => assert!(
                     handle
@@ -3137,8 +3004,14 @@ mod tests {
                     );
                 }
                 2 => assert_eq!(
-                    handle.block_on(kv.send_failure(HASH)).unwrap(),
-                    Some(Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound)))
+                    handle
+                        .block_on(kv.read_optional(
+                            kv::PRIMARY,
+                            kv::SENDS_SECONDARY,
+                            &kv::payment_hash_key(HASH)
+                        ))
+                        .unwrap(),
+                    None
                 ),
                 _ => {}
             }
@@ -3179,6 +3052,13 @@ mod tests {
             Vec::new()
         }
 
+        fn onchain_tx_record(
+            &self,
+            _payment_id: &PaymentId,
+        ) -> Result<Option<tender_ldk_engine::payment::PaymentDetails>, NodeError> {
+            Ok(None)
+        }
+
         fn payment_record(
             &self,
             _payment_id: &PaymentId,
@@ -3193,45 +3073,6 @@ mod tests {
         fn tx_wallet_delta(&self, _txid: &Txid) -> Option<tender_ldk_engine::WalletTxDelta> {
             None
         }
-    }
-
-    #[test]
-    fn startup_replay_passes_over_corrupt_send_record() {
-        let kv = KvStore::in_memory();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let handle = runtime.handle();
-
-        let corrupt_hash = PaymentHash([9; 32]);
-        let corrupt_key = kv::payment_hash_key(corrupt_hash);
-        let raw = vec![2, 0];
-        handle
-            .block_on(kv.write(kv::PRIMARY, kv::SENDS_SECONDARY, &corrupt_key, raw.clone()))
-            .unwrap();
-        let event = Event::PaymentFailed {
-            payment_id: PaymentId([5; 32]),
-            payment_hash: Some(corrupt_hash),
-            reason: Some(PaymentFailureReason::RouteNotFound),
-        };
-        let activity = ActivityStore::new(kv.clone());
-        replay_one_event(
-            &kv,
-            &activity,
-            &[],
-            handle,
-            &NoopSource,
-            &event,
-            &legacy,
-            &no_splices,
-        )
-        .unwrap();
-        assert_eq!(
-            handle
-                .block_on(kv.read_optional(kv::PRIMARY, kv::SENDS_SECONDARY, &corrupt_key))
-                .unwrap(),
-            Some(raw)
-        );
     }
 
     const SEND: OnchainSendId = OnchainSendId([4; 32]);
@@ -3482,7 +3323,6 @@ mod tests {
                 handle,
                 &NoopSource,
                 &signed,
-                &legacy,
                 &no_splices,
             )
             .unwrap();
@@ -3563,10 +3403,13 @@ mod tests {
             .unwrap();
         let handle = runtime.handle();
 
-        let event = Event::PaymentFailed {
+        let event = Event::PaymentReceived {
             payment_id: PaymentId([5; 32]),
-            payment_hash: Some(HASH),
-            reason: Some(PaymentFailureReason::RouteNotFound),
+            payment_hash: HASH,
+            amount_msat: 10_000,
+            custom_records: Vec::new(),
+            claim_id: None,
+            counterparty_skimmed_fee_msat: None,
         };
         let err = replay_one_event(
             &kv,
@@ -3575,79 +3418,10 @@ mod tests {
             handle,
             &NoopSource,
             &event,
-            &legacy,
             &no_splices,
         )
         .unwrap_err();
         assert!(matches!(err, RepairError::Kv(KvError::Io { .. })));
-    }
-
-    #[test]
-    fn a_send_failure_the_node_recorded_or_that_is_stale_writes_no_send_row() {
-        use std::cell::RefCell;
-
-        let kv = KvStore::in_memory();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let handle = runtime.handle();
-        let route = Some(PaymentFailureReason::RouteNotFound);
-        // A record failed by this node, then one a retry has made pending again.
-        for failure in [Some(FailureProvenance::Recorded(None)), None] {
-            let event = Event::PaymentFailed {
-                payment_id: PaymentId(HASH.0),
-                payment_hash: Some(HASH),
-                reason: route,
-            };
-            let read = RefCell::new(Vec::new());
-            replay_one_event(
-                &kv,
-                &ActivityStore::new(kv.clone()),
-                &[],
-                handle,
-                &NoopSource,
-                &event,
-                &|payment_hash| {
-                    read.borrow_mut().push(payment_hash);
-                    Ok(failure)
-                },
-                &no_splices,
-            )
-            .unwrap();
-            assert_eq!(read.into_inner(), [HASH]);
-            assert_eq!(handle.block_on(kv.send_failure(HASH)).unwrap(), None);
-        }
-    }
-
-    #[test]
-    fn a_failed_read_of_the_nodes_record_stops_replay() {
-        let kv = KvStore::in_memory();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let event = Event::PaymentFailed {
-            payment_id: PaymentId(HASH.0),
-            payment_hash: Some(HASH),
-            reason: None,
-        };
-        let err = replay_one_event(
-            &kv,
-            &ActivityStore::new(kv.clone()),
-            &[],
-            runtime.handle(),
-            &NoopSource,
-            &event,
-            &|_| Err(NodeError::PersistenceFailed),
-            &no_splices,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            RepairError::Send {
-                payment_hash: HASH,
-                source: NodeError::PersistenceFailed
-            }
-        ));
     }
 
     fn replay_queue(
@@ -3665,7 +3439,6 @@ mod tests {
                 handle,
                 &NoopSource,
                 event,
-                &legacy,
                 &no_splices,
             )
             .unwrap();
@@ -4088,17 +3861,9 @@ mod tests {
             counterparty_skimmed_fee_msat: None,
         };
 
-        let replay_err = replay_one_event(
-            &kv,
-            &activity,
-            &[],
-            handle,
-            &NoopSource,
-            &recv,
-            &legacy,
-            &no_splices,
-        )
-        .unwrap_err();
+        let replay_err =
+            replay_one_event(&kv, &activity, &[], handle, &NoopSource, &recv, &no_splices)
+                .unwrap_err();
         assert!(matches!(
             replay_err,
             RepairError::Activity(ActivityStoreError::Kv(KvError::Io { .. }))
@@ -4532,6 +4297,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "ends the sink with a permanent error, then follows one receive through both phases"
+    )]
     fn permanent_sink_error_closes_subscribers_while_phase2_and_receives_continue() {
         use tender_core::activity::ActivityId;
 
@@ -4552,7 +4321,6 @@ mod tests {
 
         let memory = Arc::new(Memory::default());
         let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
-        let node_memory = Arc::new(Memory::default());
         let mut builder =
             tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
                 network: tender_ldk_engine::bitcoin::Network::Regtest,
@@ -4564,27 +4332,32 @@ mod tests {
             builder
                 .build_with_store(
                     crate::Mnemonic::from_entropy(&[7; 16]).unwrap().entropy(),
-                    PaginatedKVStoreSyncWrapper(Arc::clone(&node_memory)),
+                    PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
                 )
                 .unwrap(),
         );
-        let harness = DirectHarness::new(handle, node, kv.clone(), MaxActivityEntries::default());
+        let harness = DirectHarness::new(
+            handle,
+            Arc::clone(&node),
+            kv.clone(),
+            MaxActivityEntries::default(),
+        );
         let mut sub = harness.events.subscribe();
 
-        // Plant a corrupt payment record in LDK Node's store so PaymentFailed triggers a
-        // Permanent RecordError::Send(NodeError::CorruptPaymentRecord) in Phase 1.
-        let corrupt_hash = PaymentHash([0x99; 32]);
-        let corrupt_key = kv::payment_hash_key(corrupt_hash);
-        node_memory
-            .write("payments", "", &corrupt_key, vec![0xff, 0x00])
-            .unwrap();
+        let failed_hash = PaymentHash([0x99; 32]);
         let trigger = Event::PaymentFailed {
-            payment_id: PaymentId(corrupt_hash.0),
-            payment_hash: Some(corrupt_hash),
+            payment_id: PaymentId(failed_hash.0),
+            payment_hash: Some(failed_hash),
             reason: None,
         };
         let err = handle
-            .block_on(harness.sink.on_event(&trigger, EventDelivery::Live))
+            .block_on(
+                harness
+                    .sink
+                    .handle_live_with(&node, &trigger, |_, _, _, _, _| async {
+                        Err(ActivityHookError::Node(NodeError::CorruptPaymentRecord))
+                    }),
+            )
             .unwrap_err();
         assert!(matches!(err, EventSinkError::Permanent(_)));
 
@@ -5424,33 +5197,33 @@ mod tests {
             fn list_unspent(&self) -> Vec<UnspentOutput> {
                 Vec::new()
             }
-            fn payment_record(
+            fn onchain_tx_record(
                 &self,
                 payment_id: &PaymentId,
-            ) -> Result<Option<PaymentRecord>, NodeError> {
+            ) -> Result<Option<PaymentDetails>, NodeError> {
                 if *payment_id != self.deposit_pid {
                     return Ok(None);
                 }
-                Ok(Some(PaymentRecord {
-                    details: PaymentDetails {
-                        id: self.deposit_pid,
-                        kind: PaymentKind::Onchain {
-                            txid: self.deposit_txid,
-                            status: ConfirmationStatus::Confirmed {
-                                block_hash: BlockHash::all_zeros(),
-                                height: 105,
-                                timestamp: 1_000,
-                            },
-                            tx_type: None,
+                Ok(Some(PaymentDetails {
+                    id: self.deposit_pid,
+                    kind: PaymentKind::Onchain {
+                        txid: self.deposit_txid,
+                        status: ConfirmationStatus::Confirmed {
+                            block_hash: BlockHash::all_zeros(),
+                            height: 105,
+                            timestamp: 1_000,
                         },
-                        amount_msat: Some(self.amount_sats * 1_000),
-                        fee_paid_msat: None,
-                        direction: PaymentDirection::Inbound,
-                        status: PaymentStatus::Succeeded,
-                        latest_update_timestamp: 1_000,
+                        tx_type: None,
                     },
-                    failure: None,
+                    amount_msat: Some(self.amount_sats * 1_000),
+                    fee_paid_msat: None,
+                    direction: PaymentDirection::Inbound,
+                    status: PaymentStatus::Succeeded,
+                    latest_update_timestamp: 1_000,
                 }))
+            }
+            fn payment_record(&self, _: &PaymentId) -> Result<Option<PaymentRecord>, NodeError> {
+                Ok(None)
             }
             fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
                 (*txid == self.deposit_txid).then(|| OnchainTxStatus::Confirmed {
@@ -5809,7 +5582,7 @@ mod tests {
                 }
                 let res = self.live.write(p, s, k, buf);
                 if res.is_ok()
-                    && p == "payments"
+                    && (p, s) == (kv::PRIMARY, kv::PAYMENTS_SECONDARY)
                     && !self.sealed.load(Ordering::SeqCst)
                     && !self
                         .live
@@ -5850,8 +5623,10 @@ mod tests {
                         op,
                         tender_ldk_engine::io::BatchOp::Put {
                             primary_namespace,
+                            secondary_namespace,
                             ..
-                        } if primary_namespace == "payments"
+                        } if primary_namespace == kv::PRIMARY
+                            && secondary_namespace == kv::PAYMENTS_SECONDARY
                     )
                 });
                 if !self.sealed.load(Ordering::SeqCst) {

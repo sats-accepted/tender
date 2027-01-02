@@ -215,15 +215,13 @@ pub(crate) const PEER_INFO_PERSISTENCE_PRIMARY_NAMESPACE: &str = "";
 pub(crate) const PEER_INFO_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
 pub(crate) const PEER_INFO_PERSISTENCE_KEY: &str = "peers";
 
-/// The payment information will be persisted under this prefix.
-pub(crate) const PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE: &str = "payments";
-pub(crate) const PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
-
-/// Inbound BOLT11 payment-hash index entries and backfill metadata.
-pub(crate) const INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE: &str = "inbound_payments_by_hash";
-pub(crate) const INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE: &str = "";
-pub(crate) const INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE: &str = "meta";
-pub(crate) const INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY: &str = "version";
+/// Lightning payment records are persisted under `tender / payments`.
+pub(crate) use crate::payment::migration::{
+    LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+    LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE, ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE,
+    ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE, PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+    PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+};
 
 /// Tracked on-chain payments are persisted under this prefix.
 pub(crate) const ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE: &str = "pending_payments";

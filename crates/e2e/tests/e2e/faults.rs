@@ -148,7 +148,7 @@ fn a_failed_rollback_write_exits_74_and_a_later_build_releases_the_send()
 -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
-    let record = format!("payments//{hash}");
+    let record = format!("tender/payments/{hash}");
     // The reserve writes the record Pending, then the rollback writes it Failed.
     let plan = format!("write {record} 2 fail");
     wallet.restart(&project, &faults.env(&plan))?;
@@ -213,7 +213,7 @@ fn a_failed_rollback_write_exits_74_and_a_later_build_releases_the_send()
 fn a_failure_write_that_fails_as_the_node_starts_exits_74() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (_, held_id) = held_send(&project, &wallet)?;
-    let record = format!("payments//{HELD_HASH}");
+    let record = format!("tender/payments/{HELD_HASH}");
     // The failure LDK reports is the record's first write in this run.
     let plan = format!("write {record} 1 gate:r2");
     wallet.restart(&project, &faults.env(&plan))?;
@@ -244,7 +244,7 @@ fn a_failure_write_that_fails_as_the_node_starts_exits_74() -> Result<(), Box<dy
 fn a_failure_write_its_stop_abandons_exits_74_as_cancelled() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (_, held_id) = held_send(&project, &wallet)?;
-    let plan = format!("write payments//{HELD_HASH} 1 gate:r2");
+    let plan = format!("write tender/payments/{HELD_HASH} 1 gate:r2");
     // One worker, so the stop's abort of the event handler runs before `main` is woken.
     let env = faults.env(&plan);
     let limits = [env[0], env[1], ("TOKIO_WORKER_THREADS", "1")];
@@ -267,7 +267,7 @@ fn a_failure_write_its_stop_abandons_exits_74_as_cancelled() -> Result<(), Box<d
 fn a_rollback_write_failing_while_the_only_worker_is_held_exits_74() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
-    let record = format!("payments//{hash}");
+    let record = format!("tender/payments/{hash}");
     let plan = format!("write {record} 2 gate:r1");
     let env = faults.env(&plan);
     let limits = [env[0], env[1], ("TOKIO_WORKER_THREADS", "1")];
@@ -293,7 +293,7 @@ fn a_rollback_write_failing_while_the_only_worker_is_held_exits_74() -> Result<(
 fn a_fail_stop_with_stderr_closed_still_exits_74() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
-    let plan = format!("write payments//{hash} 2 fail");
+    let plan = format!("write tender/payments/{hash} 2 fail");
     let stopped = terminated(&mut wallet)?;
     assert!(stopped.success(), "tenderd stopped with {stopped}");
     wallet.spawn_again(&project, Stdio::piped(), &faults.env(&plan))?;
@@ -1182,7 +1182,7 @@ fn a_kill_at_each_write_of_a_direct_send_recovers_and_pays_once() -> Result<(), 
         &mut wallet,
         &faults,
         "d4",
-        "write payments//* 1 gate:dw3b",
+        "write onchain_tx_records//* 1 gate:dw3b",
         "dw3b",
     )?;
     spent += verify_direct_kill_after_prepared(

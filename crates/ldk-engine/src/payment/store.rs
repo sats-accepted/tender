@@ -17,7 +17,6 @@ use lightning::ln::channelmanager::{PaymentId, RecentPaymentDetails};
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
 use lightning::offers::offer::OfferId;
-use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
 use lightning::{
     _init_and_read_len_prefixed_tlv_fields, impl_writeable_tlv_based,
@@ -35,9 +34,11 @@ use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::io::BatchKVStore;
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::payment::attempt::{plan_removal, RemovalPlan};
+use crate::payment::hash_index::{PaymentHashEntry, PaymentHashIndex};
 use crate::payment::reservation::{
     decide_reserve, listed_for, may_end, reconcile, refuse_existing, Ended, Reconcile,
     RepairTemplate, ReservationEntry, ReservationIndex, ReserveDecision, ReserveOutcome,
+    ReserveRefusal,
 };
 use crate::payment::tombstone::{OutboundTombstone, TombstoneStore};
 use crate::types::DynStore;
@@ -511,6 +512,7 @@ where
     }
 
     pub(crate) async fn insert(&self, details: PaymentDetails) -> Result<(), Error> {
+        debug_assert!(details.kind.is_lightning_payment());
         // Outbound records never carry `emitted_claim_ids`, so skip the lookup round trip.
         if details.direction == PaymentDirection::Outbound {
             return self
@@ -535,13 +537,8 @@ where
     }
 
     pub(crate) async fn insert_stored(&self, stored: StoredPaymentDetails) -> Result<(), Error> {
+        debug_assert!(stored.details.kind.is_lightning_payment());
         self.0.insert(stored).await
-    }
-
-    pub(crate) async fn insert_or_update(&self, details: PaymentDetails) -> Result<bool, Error> {
-        self.0
-            .insert_or_update(StoredPaymentDetails::new_unemitted(details))
-            .await
     }
 
     pub(crate) async fn update(
@@ -566,22 +563,27 @@ where
                     .unwrap_or_default();
                 let attempt = existing.and_then(|stored| stored.attempt);
                 let failure_reason = existing.and_then(|stored| stored.failure_reason);
-                f(existing.map(|stored| &stored.details)).map(|details| StoredPaymentDetails {
-                    details,
-                    emitted_claim_ids: preserved,
-                    attempt,
-                    failure_reason,
+                f(existing.map(|stored| &stored.details)).map(|details| {
+                    debug_assert!(details.kind.is_lightning_payment());
+                    StoredPaymentDetails {
+                        details,
+                        emitted_claim_ids: preserved,
+                        attempt,
+                        failure_reason,
+                    }
                 })
             })
             .await
             .map(|opt| opt.map(|stored| stored.details))
     }
 
-    /// Like [`Self::mutate`], over the whole stored record, including its attempt, for a
-    /// payment-path write (J11).
-    pub(crate) async fn mutate_stored_guarded<F>(
+    /// Mutates an outbound Lightning payment record and atomically updates `tender / payment_hashes`
+    /// when `payment_hash` is known and not yet indexed for `id`, guarded by `fail_stop` (J11).
+    pub(crate) async fn mutate_outbound_with_hash_index_guarded<F>(
         &self,
         id: &PaymentId,
+        payment_hash: Option<PaymentHash>,
+        hash_index: &PaymentHashIndex,
         fail_stop: &FailStopCell,
         operation: FailStopOperation,
         f: F,
@@ -589,13 +591,66 @@ where
     where
         F: FnOnce(Option<&StoredPaymentDetails>) -> Option<StoredPaymentDetails>,
     {
-        self.0
-            .mutate_guarded(id, fail_stop, operation, *id, f)
+        // Lock order: `claim_lock` -> `lightning_store.mutation_lock`.
+        let claim_guard = match payment_hash {
+            Some(_) => Some(hash_index.lock_claim().await),
+            None => None,
+        };
+        let payment_guard = self.0.write_lock().await;
+        fail_stop.admit()?;
+        let current = payment_guard
+            .lookup(id)
             .await
-    }
+            .map_err(DataStoreReadError::into_persistence_error)?;
+        let Some(updated) = f(current.as_ref()) else {
+            return Ok(None);
+        };
+        debug_assert!(updated.details.kind.is_lightning_payment());
+        debug_assert_eq!(updated.details.id, *id);
 
-    pub(crate) async fn remove(&self, id: &PaymentId) -> Result<(), Error> {
-        self.0.remove(id).await
+        let hash_update = match (payment_hash, claim_guard.as_ref()) {
+            (Some(hash), Some(guard)) => hash_index
+                .plan_outbound_update_with_guard(
+                    guard,
+                    &payment_guard,
+                    &hash,
+                    *id,
+                    updated.details.status,
+                )
+                .await?
+                .map(|entry| (hash, entry)),
+            _ => None,
+        };
+
+        // Before the write, so an ambiguous or cancelled one leaves no stale record to read.
+        payment_guard.invalidate(id);
+        let mut ops = Vec::with_capacity(1 + usize::from(hash_update.is_some()));
+        ops.push(payment_guard.put_op(&updated));
+        if let Some((hash, ref entry)) = hash_update {
+            hash_index.pre_evict(&hash);
+            ops.push(PaymentHashIndex::entry_op(&hash, Some(entry)));
+        }
+
+        // Armed after lock guards so cancellation records fail-stop before releasing locks.
+        let armed = fail_stop.arm(operation, *id);
+        let written = BatchKVStore::write_batch(payment_guard.kv_store(), ops).await;
+        armed.observe(written).map_err(|e| {
+            log_error!(
+                payment_guard.logger(),
+                "Outbound payment batch write for {} failed due to: {}",
+                id,
+                e
+            );
+            if let Some((hash, _)) = hash_update {
+                hash_index.pre_evict(&hash);
+            }
+            Error::PersistenceFailed
+        })?;
+        payment_guard.commit_insert(updated.clone());
+        if let Some((hash, entry)) = hash_update {
+            hash_index.commit_entry(hash, Some(entry));
+        }
+        Ok(Some(updated))
     }
 
     pub(crate) async fn write_lock(
@@ -604,25 +659,27 @@ where
         self.0.write_lock().await
     }
 
-    #[cfg(test)]
-    pub(crate) fn lock_requests(&self) -> usize {
-        self.0.lock_requests()
-    }
-
     /// Reserves the template record's key for a new attempt, deciding under the mutation lock (J2)
-    /// and committing the index entry and Pending record atomically (J1). `recent` is LDK's
-    /// `list_recent_payments`, read under the lock for J9 when `hash` is given.
+    /// and committing the index entry, Pending record, and payment-hash index atomically (J1).
+    /// `recent` is LDK's `list_recent_payments`, read under the lock for J9 when `hash` is given.
     pub(crate) async fn reserve<R: FnOnce() -> Vec<RecentPaymentDetails>>(
         &self,
         template: &RepairTemplate,
         hash: Option<PaymentHash>,
+        hash_index: &PaymentHashIndex,
         tombstones: &TombstoneStore<L>,
         index: &ReservationIndex<L>,
         fail_stop: &FailStopCell,
         recent: R,
     ) -> Result<ReserveOutcome, Error> {
+        debug_assert!(template.record.kind.is_lightning_payment());
         let id = template.record.id;
-        let payment_guard = self.0.write_lock_counted().await;
+        // Lock order: `claim_lock` -> `lightning_store` -> `tombstones` -> `reservation_index`.
+        let claim_guard = match hash {
+            Some(_) => Some(hash_index.lock_claim().await),
+            None => None,
+        };
+        let payment_guard = self.0.write_lock().await;
         fail_stop.admit()?;
         let current = payment_guard
             .lookup(&id)
@@ -630,6 +687,45 @@ where
             .map_err(DataStoreReadError::into_persistence_error)?;
         if let Some(refusal) = refuse_existing(current.as_ref()) {
             return Ok(ReserveOutcome::Refused(refusal));
+        }
+        let existing_hash_entry = match (hash, claim_guard.as_ref()) {
+            (Some(h), Some(guard)) => hash_index
+                .get_locked(guard, &h)
+                .await
+                .map_err(DataStoreReadError::into_persistence_error)?,
+            _ => None,
+        };
+        if let Some(in_id) = existing_hash_entry.and_then(|entry| entry.inbound) {
+            if let Some(in_rec) = payment_guard
+                .lookup(&in_id)
+                .await
+                .map_err(DataStoreReadError::into_persistence_error)?
+            {
+                if in_rec.details.direction == PaymentDirection::Inbound {
+                    return Ok(ReserveOutcome::Refused(ReserveRefusal::OtherPayment {
+                        direction: PaymentDirection::Inbound,
+                    }));
+                }
+            }
+        }
+        let indexed_send = existing_hash_entry
+            .and_then(|entry| entry.outbound)
+            .filter(|out_id| *out_id != id);
+        if let (Some(h), Some(out_id)) = (hash, indexed_send) {
+            if let Some(out_rec) = payment_guard
+                .lookup(&out_id)
+                .await
+                .map_err(DataStoreReadError::into_persistence_error)?
+            {
+                if hash_index.names_send(&h, &out_rec.details)?
+                    && out_rec.details.status != PaymentStatus::Failed
+                {
+                    return Ok(ReserveOutcome::Refused(ReserveRefusal::SentUnderOtherId {
+                        payment_id: out_id,
+                        status: out_rec.details.status,
+                    }));
+                }
+            }
         }
         let removed = tombstones.get(&id).await?;
         let listed = hash
@@ -642,46 +738,68 @@ where
             hash.as_ref(),
             template,
         );
+        let hash_update = hash.and_then(|h| {
+            let existing = existing_hash_entry.unwrap_or_default();
+            (existing.outbound != Some(id)).then_some((
+                h,
+                PaymentHashEntry {
+                    inbound: existing.inbound,
+                    outbound: Some(id),
+                },
+            ))
+        });
         match decision {
             ReserveDecision::Refuse(refusal) => Ok(ReserveOutcome::Refused(refusal)),
             ReserveDecision::Repair { mut record } => {
+                debug_assert!(record.details.kind.is_lightning_payment());
                 record.details.stamp();
                 let attempt = record.attempt.unwrap_or(0);
-                let store_key = record.id().encode_to_hex_str();
-                let data = record.encode();
+                payment_guard.invalidate(&id);
+                let mut ops = Vec::with_capacity(1 + usize::from(hash_update.is_some()));
+                ops.push(payment_guard.put_op(&record));
+                if let Some((h, ref entry)) = hash_update {
+                    hash_index.pre_evict(&h);
+                    ops.push(PaymentHashIndex::entry_op(&h, Some(entry)));
+                }
                 // Armed after `payment_guard`, so it drops first and sets fail-stop before unlock.
                 let armed = fail_stop.arm(FailStopOperation::RepairWrite, id);
-                let written = KVStore::write(
-                    payment_guard.kv_store(),
-                    payment_guard.primary_namespace(),
-                    payment_guard.secondary_namespace(),
-                    &store_key,
-                    data,
-                )
-                .await;
+                let written = BatchKVStore::write_batch(payment_guard.kv_store(), ops).await;
                 armed.observe(written).map_err(|e| {
                     log_error!(
                         payment_guard.logger(),
-                        "Write for key {}/{}/{} failed due to: {}",
-                        payment_guard.primary_namespace(),
-                        payment_guard.secondary_namespace(),
-                        store_key,
+                        "Repair batch write for payment {} failed due to: {}",
+                        id,
                         e
                     );
                     payment_guard.invalidate(&id);
+                    if let Some((h, _)) = hash_update {
+                        hash_index.pre_evict(&h);
+                    }
                     Error::PersistenceFailed
                 })?;
                 payment_guard.commit_insert(record);
+                if let Some((h, entry)) = hash_update {
+                    hash_index.commit_entry(h, Some(entry));
+                }
                 Ok(ReserveOutcome::Repaired { attempt })
             }
             ReserveDecision::Reserve { attempt } => {
-                // Lock order: `payment_store.mutation_lock` -> `index.mutation_lock`.
+                // Lock order: `claim_lock` -> `payment_store.mutation_lock` -> `index.mutation_lock`.
                 let index_guard = index.write_lock().await;
                 fail_stop.admit()?;
                 let entry = ReservationEntry { id, attempt };
                 let record = StoredPaymentDetails::new_attempt(template.record.clone(), attempt);
-                let ops = vec![index_guard.put_op(&entry), payment_guard.put_op(&record)];
-                // Armed after both lock guards, so it drops first on cancellation.
+                // Before the write, so an ambiguous or cancelled one leaves no stale entry to read.
+                index_guard.invalidate(&id);
+                payment_guard.invalidate(&id);
+                let mut ops = Vec::with_capacity(2 + usize::from(hash_update.is_some()));
+                ops.push(index_guard.put_op(&entry));
+                ops.push(payment_guard.put_op(&record));
+                if let Some((h, ref hash_entry)) = hash_update {
+                    hash_index.pre_evict(&h);
+                    ops.push(PaymentHashIndex::entry_op(&h, Some(hash_entry)));
+                }
+                // Armed after all lock guards, so it drops first on cancellation.
                 let armed = fail_stop.arm(FailStopOperation::ReserveWrite, id);
                 let written = BatchKVStore::write_batch(payment_guard.kv_store(), ops).await;
                 armed.observe(written).map_err(|e| {
@@ -693,10 +811,16 @@ where
                     );
                     index_guard.invalidate(&id);
                     payment_guard.invalidate(&id);
+                    if let Some((h, _)) = hash_update {
+                        hash_index.pre_evict(&h);
+                    }
                     Error::PersistenceFailed
                 })?;
                 index_guard.commit_insert(entry);
                 payment_guard.commit_insert(record);
+                if let Some((h, hash_entry)) = hash_update {
+                    hash_index.commit_entry(h, Some(hash_entry));
+                }
                 Ok(ReserveOutcome::Reserved { attempt })
             }
         }
@@ -795,17 +919,19 @@ where
         Ok(released)
     }
 
-    /// Removes the record under `id`. A finished outbound Lightning send commits its tombstone and
-    /// deletes the record atomically when the tombstone must advance (J8, J11), or deletes the
-    /// record alone when a higher or equal tombstone is already durable; one still in flight is
-    /// refused with [`Error::PaymentInFlight`].
+    /// Removes the record under `id` and atomically updates `tender / payment_hashes` (clearing
+    /// only this payment's direction). A finished outbound Lightning send commits its tombstone
+    /// and deletes the record atomically when the tombstone must advance (J8, J11); one still in
+    /// flight is refused with [`Error::PaymentInFlight`].
     pub(crate) async fn remove_leaving_tombstone(
         &self,
+        claim_guard: &tokio::sync::MutexGuard<'_, ()>,
         id: &PaymentId,
+        hash_index: &PaymentHashIndex,
         tombstones: &TombstoneStore<L>,
         fail_stop: &FailStopCell,
     ) -> Result<(), Error> {
-        let payment_guard = self.0.write_lock_counted().await;
+        let payment_guard = self.0.write_lock().await;
         fail_stop.admit()?;
         let Some(current) = payment_guard
             .lookup(id)
@@ -814,34 +940,47 @@ where
         else {
             return Ok(());
         };
+        let hash_update = match current.details.kind.payment_hash() {
+            Some(hash) => hash_index
+                .plan_partial_remove_locked(claim_guard, &hash, current.details.direction, *id)
+                .await?
+                .map(|next| (hash, next)),
+            None => None,
+        };
         match plan_removal(&current) {
             RemovalPlan::InFlight => Err(Error::PaymentInFlight),
             RemovalPlan::Plain => {
-                let store_key = id.encode_to_hex_str();
-                KVStore::remove(
-                    payment_guard.kv_store(),
-                    payment_guard.primary_namespace(),
-                    payment_guard.secondary_namespace(),
-                    &store_key,
-                    false,
-                )
-                .await
-                .map_err(|e| {
-                    log_error!(
-                        payment_guard.logger(),
-                        "Removing object data for key {}/{}/{} failed due to: {}",
-                        payment_guard.primary_namespace(),
-                        payment_guard.secondary_namespace(),
-                        store_key,
-                        e
-                    );
-                    Error::PersistenceFailed
-                })?;
+                // Pre-evict touched cache entries before executing the batch.
+                payment_guard.invalidate(id);
+                let mut ops = Vec::with_capacity(1 + usize::from(hash_update.is_some()));
+                ops.push(payment_guard.remove_op(id));
+                if let Some((hash, ref next)) = hash_update {
+                    hash_index.pre_evict(&hash);
+                    ops.push(PaymentHashIndex::entry_op(&hash, next.as_ref()));
+                }
+                BatchKVStore::write_batch(payment_guard.kv_store(), ops)
+                    .await
+                    .map_err(|e| {
+                        log_error!(
+                            payment_guard.logger(),
+                            "Removing inbound payment {} failed due to: {}",
+                            id,
+                            e
+                        );
+                        payment_guard.invalidate(id);
+                        if let Some((hash, _)) = hash_update {
+                            hash_index.pre_evict(&hash);
+                        }
+                        Error::PersistenceFailed
+                    })?;
                 payment_guard.commit_remove(id);
+                if let Some((hash, next)) = hash_update {
+                    hash_index.commit_entry(hash, next);
+                }
                 Ok(())
             }
             RemovalPlan::Tombstone { attempt } => {
-                // Lock order: `payment_store.mutation_lock` -> `tombstones.mutation_lock`.
+                // Lock order: `claim_lock` -> `payment_store.mutation_lock` -> `tombstones.mutation_lock`.
                 let tombstone_guard = tombstones.write_lock().await;
                 fail_stop.admit()?;
                 let current_tombstone = tombstone_guard
@@ -852,53 +991,51 @@ where
                     Some(existing) if existing.attempt >= attempt => None,
                     _ => Some(OutboundTombstone { id: *id, attempt }),
                 };
-                if let Some(tombstone) = updated_tombstone {
-                    let ops = vec![
-                        tombstone_guard.put_op(&tombstone),
-                        payment_guard.remove_op(id),
-                    ];
-                    let armed = fail_stop.arm(FailStopOperation::TombstoneWrite, *id);
-                    let written = BatchKVStore::write_batch(payment_guard.kv_store(), ops).await;
-                    armed.observe(written).map_err(|e| {
-                        log_error!(
-                            payment_guard.logger(),
-                            "Removing payment {} with tombstone failed due to: {}",
-                            id,
-                            e
-                        );
-                        tombstone_guard.invalidate(id);
-                        payment_guard.invalidate(id);
-                        Error::PersistenceFailed
-                    })?;
-                    tombstone_guard.commit_insert(tombstone);
-                    payment_guard.commit_remove(id);
-                    Ok(())
-                } else {
-                    let store_key = id.encode_to_hex_str();
-                    let armed = fail_stop.arm(FailStopOperation::RecordDelete, *id);
-                    let removed = KVStore::remove(
-                        payment_guard.kv_store(),
-                        payment_guard.primary_namespace(),
-                        payment_guard.secondary_namespace(),
-                        &store_key,
-                        false,
-                    )
-                    .await;
-                    armed.observe(removed).map_err(|e| {
-                        log_error!(
-                            payment_guard.logger(),
-                            "Removing object data for key {}/{}/{} failed due to: {}",
-                            payment_guard.primary_namespace(),
-                            payment_guard.secondary_namespace(),
-                            store_key,
-                            e
-                        );
-                        payment_guard.invalidate(id);
-                        Error::PersistenceFailed
-                    })?;
-                    payment_guard.commit_remove(id);
-                    Ok(())
+                let mut ops = Vec::with_capacity(
+                    1 + usize::from(updated_tombstone.is_some())
+                        + usize::from(hash_update.is_some()),
+                );
+                if let Some(ref tombstone) = updated_tombstone {
+                    tombstone_guard.invalidate(id);
+                    ops.push(tombstone_guard.put_op(tombstone));
                 }
+                payment_guard.invalidate(id);
+                ops.push(payment_guard.remove_op(id));
+                if let Some((hash, ref next)) = hash_update {
+                    hash_index.pre_evict(&hash);
+                    ops.push(PaymentHashIndex::entry_op(&hash, next.as_ref()));
+                }
+                let op_kind = if updated_tombstone.is_some() {
+                    FailStopOperation::TombstoneWrite
+                } else {
+                    FailStopOperation::RecordDelete
+                };
+                let armed = fail_stop.arm(op_kind, *id);
+                let written = BatchKVStore::write_batch(payment_guard.kv_store(), ops).await;
+                armed.observe(written).map_err(|e| {
+                    log_error!(
+                        payment_guard.logger(),
+                        "Removing outbound payment {} failed due to: {}",
+                        id,
+                        e
+                    );
+                    if updated_tombstone.is_some() {
+                        tombstone_guard.invalidate(id);
+                    }
+                    payment_guard.invalidate(id);
+                    if let Some((hash, _)) = hash_update {
+                        hash_index.pre_evict(&hash);
+                    }
+                    Error::PersistenceFailed
+                })?;
+                if let Some(tombstone) = updated_tombstone {
+                    tombstone_guard.commit_insert(tombstone);
+                }
+                payment_guard.commit_remove(id);
+                if let Some((hash, next)) = hash_update {
+                    hash_index.commit_entry(hash, next);
+                }
+                Ok(())
             }
         }
     }
@@ -906,6 +1043,104 @@ where
     #[cfg(test)]
     pub(crate) fn is_cached(&self, id: &PaymentId) -> bool {
         self.0.is_cached(id)
+    }
+}
+
+/// Bounded LRU store for engine-internal BDK on-chain transaction records (`onchain_tx_records`).
+pub(crate) struct OnchainTxStore<L: Deref = Arc<Logger>>(
+    DataStore<PaymentDetails, L, KeepLeastRecentlyUsed>,
+)
+where
+    L::Target: LdkLogger;
+
+impl<L: Deref> OnchainTxStore<L>
+where
+    L::Target: LdkLogger,
+{
+    pub(crate) fn new(
+        objects: Vec<PaymentDetails>,
+        cache_policy: KeepLeastRecentlyUsed,
+        primary_namespace: String,
+        secondary_namespace: String,
+        kv_store: Arc<DynStore>,
+        logger: L,
+    ) -> Self {
+        debug_assert!(objects
+            .iter()
+            .all(|details| matches!(details.kind, PaymentKind::Onchain { .. })));
+        Self(DataStore::new(
+            objects,
+            cache_policy,
+            primary_namespace,
+            secondary_namespace,
+            kv_store,
+            logger,
+        ))
+    }
+
+    pub(crate) async fn get(&self, id: &PaymentId) -> Result<Option<PaymentDetails>, Error> {
+        self.0.get(id).await
+    }
+
+    pub(crate) async fn get_classified(
+        &self,
+        id: &PaymentId,
+    ) -> Result<Option<PaymentDetails>, DataStoreReadError> {
+        self.0.get_classified(id).await
+    }
+
+    pub(crate) async fn list_page(
+        &self,
+        page_token: Option<lightning::util::persist::PageToken>,
+    ) -> Result<DataStorePage<PaymentDetails>, Error> {
+        self.0.list_page(page_token).await
+    }
+
+    pub(crate) async fn insert_or_update(&self, details: PaymentDetails) -> Result<bool, Error> {
+        debug_assert!(matches!(details.kind, PaymentKind::Onchain { .. }));
+        self.0.insert_or_update(details).await
+    }
+
+    pub(crate) async fn mutate<F>(
+        &self,
+        id: &PaymentId,
+        f: F,
+    ) -> Result<Option<PaymentDetails>, Error>
+    where
+        F: FnOnce(Option<&PaymentDetails>) -> Option<PaymentDetails>,
+    {
+        self.0
+            .mutate(id, |existing| {
+                f(existing).map(|details| {
+                    debug_assert!(matches!(details.kind, PaymentKind::Onchain { .. }));
+                    details
+                })
+            })
+            .await
+    }
+
+    pub(crate) async fn remove(&self, id: &PaymentId) -> Result<(), Error> {
+        self.0.remove(id).await
+    }
+
+    pub(crate) async fn write_lock(
+        &self,
+    ) -> DataStoreWriteGuard<'_, PaymentDetails, L, KeepLeastRecentlyUsed> {
+        self.0.write_lock().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert(&self, details: PaymentDetails) -> Result<(), Error> {
+        debug_assert!(matches!(details.kind, PaymentKind::Onchain { .. }));
+        self.0.insert(details).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn update(
+        &self,
+        update: PaymentDetailsUpdate,
+    ) -> Result<DataStoreUpdateResult, Error> {
+        self.0.update(update).await
     }
 }
 
@@ -2010,7 +2245,8 @@ mod bounded_cache_tests {
     use crate::data_store::{DataStore, DataStoreUpdateResult, KeepLeastRecentlyUsed};
     use crate::io::test_utils::InMemoryStore;
     use crate::io::{
-        PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+        LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+        LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
     };
     use crate::types::{DynStore, DynStoreWrapper};
 
@@ -2021,8 +2257,8 @@ mod bounded_cache_tests {
         DataStore::new(
             Vec::new(),
             KeepLeastRecentlyUsed::new(NonZeroUsize::new(capacity).unwrap()),
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
             kv_store,
             Arc::new(TestLogger::new()),
         )
@@ -2297,8 +2533,8 @@ mod bounded_cache_tests {
         let store = PaymentStore::new(
             Vec::new(),
             KeepLeastRecentlyUsed::new(NonZeroUsize::new(8).unwrap()),
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
             kv_store,
             Arc::new(TestLogger::new()),
         );
@@ -2317,19 +2553,6 @@ mod bounded_cache_tests {
             store.update(no_claim_update).await.unwrap(),
             DataStoreUpdateResult::Updated
         );
-        assert_eq!(
-            store
-                .get_stored(&succeeded_inbound.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .emitted_claim_ids,
-            vec![claim_1, claim_2]
-        );
-
-        let mut merge_details = succeeded_inbound.clone();
-        merge_details.amount_msat = Some(8_888);
-        assert!(store.insert_or_update(merge_details).await.unwrap());
         assert_eq!(
             store
                 .get_stored(&succeeded_inbound.id)

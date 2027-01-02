@@ -47,8 +47,9 @@ use crate::chain::ChainSource;
 use crate::config::{
     default_user_config, may_announce_channel, AnnounceError, Config, EsploraSyncConfig, TorConfig,
     ZeroFeeCommitmentsPolicy, CHANNEL_TX_FACTS_CACHE_CAPACITY, CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT,
-    DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME, DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY,
-    PAYMENT_CACHE_WARMUP_COUNT, RGS_SYNC_TIMEOUT_SECS,
+    DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME, DEFAULT_LOG_LEVEL, ONCHAIN_TX_CACHE_CAPACITY,
+    ONCHAIN_TX_CACHE_WARMUP_COUNT, PAYMENT_CACHE_CAPACITY, PAYMENT_CACHE_WARMUP_COUNT,
+    RGS_SYNC_TIMEOUT_SECS,
 };
 use crate::connection::ConnectionManager;
 use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed};
@@ -71,15 +72,17 @@ use crate::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
 use crate::io::{
     BatchKVStore, CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
     CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE,
+    LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+    LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
     ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE,
-    ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE,
-    PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+    ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE, ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE,
+    ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE,
 };
 use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::liquidity::{LiquiditySourceBuilder, LspConfig};
 use crate::logger::{log_error, LdkLogger, LogLevel, LogWriter, Logger};
 use crate::message_handler::NodeCustomMessageHandler;
-use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
+use crate::payment::hash_index::PaymentHashIndex;
 use crate::payment::reservation::{
     ReservationIndex, Reservations, OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE,
     OUTBOUND_RESERVATIONS_SECONDARY_NAMESPACE,
@@ -95,7 +98,7 @@ use crate::tx_broadcaster::TransactionBroadcaster;
 use crate::types::{
     AsyncPersister, ChainMonitor, ChannelManager, ChannelTxFactsStore, DynStore, DynStoreRef,
     DynStoreWrapper, GossipSync, Graph, KeysManager, MessageRouter, OnchainPaymentTracker,
-    OnionMessenger, PaymentStore, PeerManager, TombstoneStore,
+    OnchainTxStore, OnionMessenger, PaymentStore, PeerManager, TombstoneStore,
 };
 use crate::wallet::close_bump::{CloseBumpConfig, CloseBumpExecutor};
 use crate::wallet::input_owners::{InputOwnersStore, NodeFundingView};
@@ -1213,6 +1216,7 @@ fn build_with_store_internal(
     let logger_ref = Arc::clone(&logger);
     let (
         payment_store_res,
+        onchain_tx_store_res,
         node_metris_res,
         payment_tracker_res,
         channel_tx_facts_store_res,
@@ -1222,9 +1226,16 @@ fn build_with_store_internal(
         tokio::join!(
             read_n_objects(
                 &*kv_store_ref,
-                PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-                PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+                LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE,
+                LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE,
                 PAYMENT_CACHE_WARMUP_COUNT,
+                Arc::clone(&logger_ref),
+            ),
+            read_n_objects(
+                &*kv_store_ref,
+                ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE,
+                ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE,
+                ONCHAIN_TX_CACHE_WARMUP_COUNT,
                 Arc::clone(&logger_ref),
             ),
             read_node_metrics(&*kv_store_ref, Arc::clone(&logger_ref)),
@@ -1271,13 +1282,32 @@ fn build_with_store_internal(
             // payment is the last one to be evicted rather than the first.
             payments.into_iter().rev().collect(),
             KeepLeastRecentlyUsed::new(PAYMENT_CACHE_CAPACITY),
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+            LIGHTNING_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+            LIGHTNING_PAYMENT_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
             Arc::clone(&kv_store),
             Arc::clone(&logger),
         )),
         Err(e) => {
             log_error!(logger, "Failed to read payment data from store: {}", e);
+            return Err(BuildError::ReadFailed);
+        }
+    };
+
+    let onchain_tx_store = match onchain_tx_store_res {
+        Ok(records) => Arc::new(OnchainTxStore::new(
+            records.into_iter().rev().collect(),
+            KeepLeastRecentlyUsed::new(ONCHAIN_TX_CACHE_CAPACITY),
+            ONCHAIN_TX_RECORDS_PRIMARY_NAMESPACE.to_string(),
+            ONCHAIN_TX_RECORDS_SECONDARY_NAMESPACE.to_string(),
+            Arc::clone(&kv_store),
+            Arc::clone(&logger),
+        )),
+        Err(e) => {
+            log_error!(
+                logger,
+                "Failed to read on-chain transaction records from store: {}",
+                e
+            );
             return Err(BuildError::ReadFailed);
         }
     };
@@ -1310,7 +1340,7 @@ fn build_with_store_internal(
         }
     };
 
-    let inbound_payment_hash_index = Arc::new(InboundPaymentHashIndex::new(
+    let payment_hash_index = Arc::new(PaymentHashIndex::new(
         Arc::clone(&kv_store),
         PAYMENT_CACHE_CAPACITY,
         Arc::clone(&logger),
@@ -1607,7 +1637,7 @@ fn build_with_store_internal(
         Arc::clone(&tx_broadcaster),
         Arc::clone(&fee_estimator),
         Arc::clone(&chain_source),
-        Arc::clone(&payment_store),
+        Arc::clone(&onchain_tx_store),
         Arc::clone(&runtime),
         Arc::clone(&config),
         Arc::clone(&logger),
@@ -2116,8 +2146,6 @@ fn build_with_store_internal(
             .push(Arc::downgrade(&event_sink) as Weak<dyn Any + Send + Sync>);
     }
 
-    runtime.block_on(inbound_payment_hash_index.backfill_if_needed(&payment_store))?;
-
     let close_bump_executor = Arc::new(CloseBumpExecutor::new(
         Arc::clone(&wallet),
         Arc::clone(&tx_broadcaster),
@@ -2128,6 +2156,7 @@ fn build_with_store_internal(
 
     let reservations = Arc::new(Reservations::new(
         Arc::clone(&payment_store),
+        Arc::clone(&payment_hash_index),
         Arc::clone(&tombstones),
         reservation_index,
         Arc::clone(&event_sink),
@@ -2185,10 +2214,11 @@ fn build_with_store_internal(
         scorer,
         peer_store,
         payment_store,
+        onchain_tx_store,
         tombstones,
         reservations,
         reservations_reconciled: std::sync::atomic::AtomicBool::new(false),
-        inbound_payment_hash_index,
+        payment_hash_index,
         is_running,
         lifecycle,
         fail_stop,

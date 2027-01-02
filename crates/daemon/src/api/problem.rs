@@ -1736,7 +1736,7 @@ fn pay_problem(error: &PayError) -> WalletProblem {
         },
         PayError::Expired { .. } => WalletProblem::InvoiceExpired,
         PayError::FailStopped { .. } => WalletProblem::FailStopped,
-        PayError::Kv(_) | PayError::RecordFailed { .. } => WalletProblem::RecordFailed,
+        PayError::RecordFailed { .. } => WalletProblem::RecordFailed,
         PayError::NoChannel { .. } => WalletProblem::NoChannel,
         PayError::NoSnapshot { source, .. } => WalletProblem::NoSnapshot {
             bound_exceeded: matches!(source, NodeError::GossipUpdateBoundExceeded(_)),
@@ -2768,13 +2768,15 @@ mod tests {
     #[test]
     fn every_invoice_entry_error_maps_to_its_problem_type() {
         let kv_corrupt = tender_node::KvError::CorruptRecord {
-            secondary: "invoices".to_string(),
-            key: HASH.to_string(),
+            primary: "tender",
+            secondary: "invoices",
+            key: HASH.to_string().into(),
             source: tender_node::RecordDecodeError::Empty,
         };
         let kv_invalid = tender_node::KvError::CorruptRecord {
-            secondary: "invoices".to_string(),
-            key: HASH.to_string(),
+            primary: "tender",
+            secondary: "invoices",
+            key: HASH.to_string().into(),
             source: tender_node::RecordDecodeError::UnreadableValue("bad decrypt".to_string()),
         };
         for (error, status, kind) in [
@@ -3375,35 +3377,6 @@ mod tests {
     }
 
     #[test]
-    fn a_send_record_with_an_unsupported_version_is_500_naming_record_and_version() {
-        let key = "01".repeat(32);
-        let details = Problem::from(PayError::Kv(tender_node::KvError::CorruptRecord {
-            secondary: "sends".to_string(),
-            key: key.clone(),
-            source: tender_node::RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
-        }))
-        .details();
-        assert_eq!(details.status, 500);
-        assert_eq!(details.kind, "/problems/record-failed");
-        assert!(
-            details
-                .causes
-                .iter()
-                .any(|cause| cause.contains(&format!("tender/sends/{key}"))),
-            "{:?}",
-            details.causes
-        );
-        assert!(
-            details
-                .causes
-                .iter()
-                .any(|cause| cause.contains("version 2")),
-            "{:?}",
-            details.causes
-        );
-    }
-
-    #[test]
     fn an_in_flight_inbound_claim_answers_503() {
         let details = Problem::from(InvoiceError::ClaimInProgress {
             payment_hash: tender_node::PaymentHash([7; 32]),
@@ -3417,8 +3390,9 @@ mod tests {
     fn an_invoice_record_with_an_unsupported_version_is_500_naming_record_and_version() {
         let key = "07".repeat(32);
         let details = Problem::from(InvoiceError::Kv(tender_node::KvError::CorruptRecord {
-            secondary: "invoices".to_string(),
-            key: key.clone(),
+            primary: "tender",
+            secondary: "invoices",
+            key: key.clone().into(),
             source: tender_node::RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
         }))
         .details();

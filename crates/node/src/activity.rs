@@ -24,8 +24,8 @@ use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
 use tender_ldk_engine::lightning::ln::types::ChannelId;
 use tender_ldk_engine::lightning_types::payment::PaymentHash;
 use tender_ldk_engine::payment::{
-    ConfirmationStatus, FailureProvenance, OnchainTxStatus, PaymentDirection, PaymentKind,
-    PaymentRecord, PaymentStatus, TransactionType, UnspentOutput,
+    ConfirmationStatus, FailureProvenance, OnchainTxStatus, PaymentDetails, PaymentDirection,
+    PaymentKind, PaymentRecord, PaymentStatus, TransactionType, UnspentOutput,
 };
 use tender_ldk_engine::{
     BalanceDetails, ChannelDetails, Event, LightningBalance, Node, NodeError, OnchainSyncedTx,
@@ -65,6 +65,10 @@ pub(crate) trait ActivitySource {
     fn list_balances(&self) -> BalanceDetails;
     fn list_channels(&self) -> Vec<ChannelDetails>;
     fn list_unspent(&self) -> Vec<UnspentOutput>;
+    fn onchain_tx_record(
+        &self,
+        payment_id: &PaymentId,
+    ) -> Result<Option<PaymentDetails>, NodeError>;
     fn payment_record(&self, payment_id: &PaymentId) -> Result<Option<PaymentRecord>, NodeError>;
     fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus>;
     fn tx_status_fetch(&self, txid: &Txid) -> TxStatusFetch {
@@ -96,6 +100,13 @@ impl ActivitySource for Node {
 
     fn list_unspent(&self) -> Vec<UnspentOutput> {
         self.onchain_payment().list_unspent()
+    }
+
+    fn onchain_tx_record(
+        &self,
+        payment_id: &PaymentId,
+    ) -> Result<Option<PaymentDetails>, NodeError> {
+        self.onchain_tx_record(payment_id)
     }
 
     fn payment_record(&self, payment_id: &PaymentId) -> Result<Option<PaymentRecord>, NodeError> {
@@ -1587,18 +1598,22 @@ fn build_onchain_deposit_entry(
     existing_created_at: Option<u64>,
     now_secs: u64,
 ) -> Result<DepositBuildOutcome, NodeError> {
-    let record = match read_payment_record_lenient(source, &payment_id)? {
-        PaymentRecordLookup::Corrupt => return Ok(DepositBuildOutcome::Corrupt),
-        PaymentRecordLookup::Missing => return Ok(DepositBuildOutcome::Skip),
-        PaymentRecordLookup::Found(record) => record,
+    let record = match source.onchain_tx_record(&payment_id) {
+        Err(NodeError::CorruptPaymentRecord) => {
+            log::warn!("passing over corrupt on-chain record {payment_id} for activity feed");
+            return Ok(DepositBuildOutcome::Corrupt);
+        }
+        Err(err) => return Err(err),
+        Ok(None) => return Ok(DepositBuildOutcome::Skip),
+        Ok(Some(record)) => record,
     };
-    let PaymentKind::Onchain { txid, .. } = record.details.kind else {
+    let PaymentKind::Onchain { txid, .. } = record.kind else {
         return Ok(DepositBuildOutcome::Skip);
     };
     let delta = source.tx_wallet_delta(&txid);
     let amount = delta
         .map(|d| Msat::from(Sat(d.received_sats.saturating_sub(d.sent_sats))))
-        .or_else(|| record.details.amount_msat.map(Msat));
+        .or_else(|| record.amount_msat.map(Msat));
     let Some(amount) = amount else {
         return Ok(DepositBuildOutcome::Corrupt);
     };
@@ -2726,6 +2741,7 @@ enum NodeEventSnapshot {
         balances: BalanceDetails,
         best_height: u32,
         channels: Vec<ChannelDetails>,
+        onchain_records: HashMap<PaymentId, Result<Option<PaymentDetails>, NodeError>>,
         payment_records: HashMap<PaymentId, Result<Option<PaymentRecord>, NodeError>>,
         tx_deltas: BTreeMap<Txid, Option<WalletTxDelta>>,
         tx_statuses: BTreeMap<Txid, Option<OnchainTxStatus>>,
@@ -2776,6 +2792,18 @@ impl ActivitySource for SnapshotSource {
         match &self.0 {
             NodeEventSnapshot::OnchainWalletSynced { unspent, .. } => unspent.clone(),
             _ => Vec::new(),
+        }
+    }
+
+    fn onchain_tx_record(
+        &self,
+        payment_id: &PaymentId,
+    ) -> Result<Option<PaymentDetails>, NodeError> {
+        match &self.0 {
+            NodeEventSnapshot::OnchainWalletSynced {
+                onchain_records, ..
+            } => onchain_records.get(payment_id).cloned().unwrap_or(Ok(None)),
+            _ => Ok(None),
         }
     }
 
@@ -2877,7 +2905,7 @@ async fn snapshot_for_event_async(
             let unspent = onchain.list_unspent();
             let balances = node.list_balances();
             let channels = node.list_channels();
-            let mut payment_records = HashMap::new();
+            let mut onchain_records = HashMap::new();
             let mut tx_deltas = BTreeMap::new();
             let mut tx_statuses = BTreeMap::new();
 
@@ -2925,22 +2953,23 @@ async fn snapshot_for_event_async(
                 }
             }
             for pid in deposit_pids {
-                if payment_records.contains_key(&pid) {
+                if onchain_records.contains_key(&pid) {
                     continue;
                 }
-                let res = node.payment_record_async(&pid).await;
+                let res = node.onchain_tx_record_async(&pid).await;
                 if let Ok(Some(ref rec)) = res
-                    && let PaymentKind::Onchain { txid, .. } = rec.details.kind
+                    && let PaymentKind::Onchain { txid, .. } = rec.kind
                 {
                     fetch_tx(txid);
                 }
-                payment_records.insert(pid, res);
+                onchain_records.insert(pid, res);
             }
             NodeEventSnapshot::OnchainWalletSynced {
                 balances,
                 best_height,
                 channels,
-                payment_records,
+                onchain_records,
+                payment_records: HashMap::new(),
                 tx_deltas,
                 tx_statuses,
                 unspent,
@@ -3107,9 +3136,9 @@ pub(crate) enum BaselineSeedError {
 
 struct OnchainSeedSnapshot {
     best_height: u32,
-    corrupt_payment_records: bool,
+    corrupt_onchain_records: bool,
     deposit_payment_ids: BTreeSet<[u8; 32]>,
-    payment_records: HashMap<PaymentId, Result<Option<PaymentRecord>, NodeError>>,
+    onchain_records: HashMap<PaymentId, Result<Option<PaymentDetails>, NodeError>>,
     tx_deltas: BTreeMap<Txid, Option<WalletTxDelta>>,
     tx_statuses: BTreeMap<Txid, Option<OnchainTxStatus>>,
     unspent: Vec<UnspentOutput>,
@@ -3140,11 +3169,18 @@ impl ActivitySource for OnchainSeedSnapshot {
         self.unspent.clone()
     }
 
-    fn payment_record(&self, payment_id: &PaymentId) -> Result<Option<PaymentRecord>, NodeError> {
-        self.payment_records
+    fn onchain_tx_record(
+        &self,
+        payment_id: &PaymentId,
+    ) -> Result<Option<PaymentDetails>, NodeError> {
+        self.onchain_records
             .get(payment_id)
             .cloned()
             .unwrap_or(Ok(None))
+    }
+
+    fn payment_record(&self, _payment_id: &PaymentId) -> Result<Option<PaymentRecord>, NodeError> {
+        Ok(None)
     }
 
     fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
@@ -3238,32 +3274,32 @@ fn snapshot_onchain_for_baseline(
         .map(|output| output.outpoint.txid)
         .collect();
 
-    let mut corrupt_payment_records = false;
+    let mut corrupt_onchain_records = false;
     let mut deposit_payment_ids = BTreeSet::new();
-    let mut payment_records = HashMap::new();
+    let mut onchain_records = HashMap::new();
     let mut unmatched_txids = BTreeSet::new();
     for txid in unconfirmed_external_txids {
         let pid = PaymentId(txid.to_byte_array());
-        match node.payment_record(&pid) {
+        match node.onchain_tx_record(&pid) {
             Ok(Some(record)) => {
-                if record.details.direction == PaymentDirection::Inbound
+                if record.direction == PaymentDirection::Inbound
                     && let PaymentKind::Onchain {
                         txid: auth_txid,
                         tx_type: None,
                         ..
-                    } = record.details.kind
+                    } = record.kind
                 {
-                    deposit_payment_ids.insert(record.details.id.0);
+                    deposit_payment_ids.insert(record.id.0);
                     fetch_tx(auth_txid);
-                    payment_records.insert(record.details.id, Ok(Some(record)));
+                    onchain_records.insert(record.id, Ok(Some(record)));
                 }
             }
             Ok(None) => {
                 unmatched_txids.insert(txid);
             }
             Err(NodeError::CorruptPaymentRecord) => {
-                log::warn!("passing over corrupt payment record {pid} before activity baseline");
-                corrupt_payment_records = true;
+                log::warn!("passing over corrupt on-chain record {pid} before activity baseline");
+                corrupt_onchain_records = true;
             }
             Err(err) => return Err(BaselineSeedError::Node(err)),
         }
@@ -3273,7 +3309,7 @@ fn snapshot_onchain_for_baseline(
         let mut page_token = None;
         loop {
             let page = node
-                .list_payments(page_token)
+                .list_onchain_tx_records(page_token)
                 .map_err(BaselineSeedError::Node)?;
             for details in page.payments {
                 if details.direction == PaymentDirection::Inbound
@@ -3286,13 +3322,7 @@ fn snapshot_onchain_for_baseline(
                 {
                     deposit_payment_ids.insert(details.id.0);
                     fetch_tx(txid);
-                    payment_records.insert(
-                        details.id,
-                        Ok(Some(PaymentRecord {
-                            details,
-                            failure: None,
-                        })),
-                    );
+                    onchain_records.insert(details.id, Ok(Some(details)));
                 }
             }
             match page.next_page_token {
@@ -3304,9 +3334,9 @@ fn snapshot_onchain_for_baseline(
 
     Ok(OnchainSeedSnapshot {
         best_height,
-        corrupt_payment_records,
+        corrupt_onchain_records,
         deposit_payment_ids,
-        payment_records,
+        onchain_records,
         tx_deltas,
         tx_statuses,
         unspent,
@@ -3390,7 +3420,7 @@ async fn seed_unfinalized_for_baseline_with(
         .flat_map(|(_, _, candidates)| candidates.iter().map(|candidate| candidate.txid))
         .collect();
     let snapshot = source.onchain_seed_snapshot(splice_txids).await?;
-    if snapshot.corrupt_payment_records {
+    if snapshot.corrupt_onchain_records {
         activity.mark_corrupt().await;
     }
     for (ldk_uid, contribution, candidates) in signed_to_seed {
@@ -3620,10 +3650,10 @@ pub(crate) fn join_live_entries(
                 status,
                 txid,
             } => {
-                if let Ok(Some(record)) = source.payment_record(payment_id)
+                if let Ok(Some(record)) = source.onchain_tx_record(payment_id)
                     && let PaymentKind::Onchain {
                         txid: auth_txid, ..
-                    } = record.details.kind
+                    } = record.kind
                 {
                     *txid = auth_txid;
                 }
@@ -3687,6 +3717,7 @@ fn snapshot_for_page(source: &impl ActivitySource, entries: &[ActivityEntry]) ->
     let unspent = source.list_unspent();
     let channels = source.list_channels();
     let balances = source.list_balances();
+    let mut onchain_records = HashMap::new();
     let mut payment_records = HashMap::new();
     let mut tx_deltas = BTreeMap::new();
     let mut tx_statuses = BTreeMap::new();
@@ -3716,15 +3747,15 @@ fn snapshot_for_page(source: &impl ActivitySource, entries: &[ActivityEntry]) ->
                 payment_id, txid, ..
             } => {
                 fetch_tx(txid);
-                let rec = source.payment_record(&payment_id);
+                let rec = source.onchain_tx_record(&payment_id);
                 if let Ok(Some(ref r)) = rec
                     && let PaymentKind::Onchain {
                         txid: auth_txid, ..
-                    } = r.details.kind
+                    } = r.kind
                 {
                     fetch_tx(auth_txid);
                 }
-                payment_records.insert(payment_id, rec);
+                onchain_records.insert(payment_id, rec);
             }
             _ => {}
         }
@@ -3738,6 +3769,7 @@ fn snapshot_for_page(source: &impl ActivitySource, entries: &[ActivityEntry]) ->
         balances,
         best_height,
         channels,
+        onchain_records,
         payment_records,
         tx_deltas,
         tx_statuses,
@@ -3863,7 +3895,7 @@ mod tests {
         KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
         PaginatedListResponse,
     };
-    use tender_ldk_engine::payment::{Channel as LdkChannel, ConfirmationStatus, PaymentDetails};
+    use tender_ldk_engine::payment::Channel as LdkChannel;
     use tender_ldk_engine::{UserChannelId, WalletTxDelta};
 
     use super::*;
@@ -3920,6 +3952,16 @@ mod tests {
         }
     }
 
+    fn onchain_record(
+        id: PaymentId,
+        kind: PaymentKind,
+        amount_msat: Option<u64>,
+        direction: PaymentDirection,
+        status: PaymentStatus,
+    ) -> PaymentDetails {
+        payment_record(id, kind, amount_msat, None, direction, status).details
+    }
+
     fn payment_record(
         id: PaymentId,
         kind: PaymentKind,
@@ -3947,6 +3989,7 @@ mod tests {
         balances: Option<BalanceDetails>,
         best_height: u32,
         channels: Vec<ChannelDetails>,
+        onchain_records: HashMap<PaymentId, Result<Option<PaymentDetails>, NodeError>>,
         payment_records: HashMap<PaymentId, Result<Option<PaymentRecord>, NodeError>>,
         payment_record_calls: Cell<usize>,
         tx_deltas: BTreeMap<Txid, WalletTxDelta>,
@@ -3978,6 +4021,16 @@ mod tests {
 
         fn list_unspent(&self) -> Vec<UnspentOutput> {
             self.unspent.clone()
+        }
+
+        fn onchain_tx_record(
+            &self,
+            payment_id: &PaymentId,
+        ) -> Result<Option<PaymentDetails>, NodeError> {
+            self.onchain_records
+                .get(payment_id)
+                .cloned()
+                .unwrap_or(Ok(None))
         }
 
         fn payment_record(
@@ -4056,9 +4109,9 @@ mod tests {
             best_height: 110,
             ..MockSource::default()
         };
-        source.payment_records.insert(
+        source.onchain_records.insert(
             pid,
-            Ok(Some(payment_record(
+            Ok(Some(onchain_record(
                 pid,
                 PaymentKind::Onchain {
                     txid: auth_tx,
@@ -4070,7 +4123,6 @@ mod tests {
                     tx_type: None,
                 },
                 Some(50_000_000),
-                None,
                 PaymentDirection::Inbound,
                 PaymentStatus::Succeeded,
             ))),
@@ -6024,9 +6076,9 @@ mod tests {
         {
             std::future::ready(Ok(OnchainSeedSnapshot {
                 best_height: 110,
-                corrupt_payment_records: false,
+                corrupt_onchain_records: false,
                 deposit_payment_ids: BTreeSet::new(),
-                payment_records: HashMap::new(),
+                onchain_records: HashMap::new(),
                 tx_deltas: BTreeMap::new(),
                 tx_statuses: BTreeMap::new(),
                 unspent: Vec::new(),
@@ -6064,9 +6116,9 @@ mod tests {
                 .collect();
             std::future::ready(Ok(OnchainSeedSnapshot {
                 best_height: 110,
-                corrupt_payment_records: false,
+                corrupt_onchain_records: false,
                 deposit_payment_ids: BTreeSet::new(),
-                payment_records: HashMap::new(),
+                onchain_records: HashMap::new(),
                 tx_deltas: BTreeMap::new(),
                 tx_statuses,
                 unspent: Vec::new(),
@@ -6570,6 +6622,7 @@ mod tests {
                 balances: empty_balances(),
                 best_height: 110,
                 channels: Vec::new(),
+                onchain_records: HashMap::new(),
                 payment_records: HashMap::new(),
                 tx_deltas: BTreeMap::new(),
                 tx_statuses: BTreeMap::new(),
@@ -6836,9 +6889,9 @@ mod tests {
                 let snap = self.onchain_snapshot.as_ref().unwrap();
                 std::future::ready(Ok(OnchainSeedSnapshot {
                     best_height: snap.best_height,
-                    corrupt_payment_records: snap.corrupt_payment_records,
+                    corrupt_onchain_records: snap.corrupt_onchain_records,
                     deposit_payment_ids: snap.deposit_payment_ids.clone(),
-                    payment_records: snap.payment_records.clone(),
+                    onchain_records: snap.onchain_records.clone(),
                     tx_deltas: snap.tx_deltas.clone(),
                     tx_statuses: snap.tx_statuses.clone(),
                     unspent: snap.unspent.clone(),
@@ -6893,7 +6946,7 @@ mod tests {
             .tx_deltas
             .insert(open_tx, delta(10_500, 0, Some(500), true));
 
-        let deposit_record = payment_record(
+        let deposit_record = onchain_record(
             deposit_pid,
             PaymentKind::Onchain {
                 txid: deposit_tx,
@@ -6901,7 +6954,6 @@ mod tests {
                 tx_type: None,
             },
             Some(25_000_000),
-            None,
             PaymentDirection::Inbound,
             PaymentStatus::Pending,
         );
@@ -6909,9 +6961,9 @@ mod tests {
             fail_onchain: false,
             onchain_snapshot: Some(OnchainSeedSnapshot {
                 best_height: 110,
-                corrupt_payment_records: false,
+                corrupt_onchain_records: false,
                 deposit_payment_ids: BTreeSet::from([deposit_pid.0]),
-                payment_records: HashMap::from([(deposit_pid, Ok(Some(deposit_record.clone())))]),
+                onchain_records: HashMap::from([(deposit_pid, Ok(Some(deposit_record.clone())))]),
                 tx_deltas: BTreeMap::from([
                     (splice_tx, Some(delta(20_000, 0, Some(1_000), true))),
                     (deposit_tx, Some(delta(0, 25_000, None, true))),
@@ -7009,7 +7061,7 @@ mod tests {
                 ..MockSource::default()
             };
             confirmed_source
-                .payment_records
+                .onchain_records
                 .insert(deposit_pid, Ok(Some(deposit_record)));
             confirmed_source
                 .tx_deltas
@@ -7893,9 +7945,9 @@ mod tests {
             ],
             ..MockSource::default()
         };
-        source.payment_records.insert(
+        source.onchain_records.insert(
             pruned_pid,
-            Ok(Some(payment_record(
+            Ok(Some(onchain_record(
                 pruned_pid,
                 PaymentKind::Onchain {
                     txid: pruned_txid,
@@ -7907,14 +7959,13 @@ mod tests {
                     tx_type: None,
                 },
                 Some(15_000_000),
-                None,
                 PaymentDirection::Inbound,
                 PaymentStatus::Succeeded,
             ))),
         );
-        source.payment_records.insert(
+        source.onchain_records.insert(
             finalized_pid,
-            Ok(Some(payment_record(
+            Ok(Some(onchain_record(
                 finalized_pid,
                 PaymentKind::Onchain {
                     txid: finalized_txid,
@@ -7926,7 +7977,6 @@ mod tests {
                     tx_type: None,
                 },
                 Some(12_000_000),
-                None,
                 PaymentDirection::Inbound,
                 PaymentStatus::Succeeded,
             ))),

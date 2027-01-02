@@ -62,6 +62,10 @@ pub(crate) const PAYMENT_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(1000).
 // may displace those entries.
 pub(crate) const PAYMENT_CACHE_WARMUP_COUNT: NonZeroUsize = NonZeroUsize::new(50).unwrap();
 
+// Bounded LRU capacity and startup warmup for BDK on-chain transaction records (`onchain_tx_records`).
+pub(crate) const ONCHAIN_TX_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(128).unwrap();
+pub(crate) const ONCHAIN_TX_CACHE_WARMUP_COUNT: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
 // The number of channel transaction provenance records we keep in memory.
 //
 // A record is written when a channel produces a transaction and read back when the wallet meets

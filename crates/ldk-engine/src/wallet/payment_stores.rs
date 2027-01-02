@@ -17,12 +17,10 @@ use lightning::ln::channelmanager::PaymentId;
 use crate::data_store::{
     DataStoreReadError, DataStoreWriteGuard, KeepAllEntries, KeepLeastRecentlyUsed, UpdatableObject,
 };
-use crate::fail_stop::FailStopCell;
 use crate::io::BatchKVStore;
 use crate::logger::{log_error, LdkLogger, Logger};
-use crate::payment::store::StoredPaymentDetails;
 use crate::payment::{PaymentDetails, PaymentKind, PaymentStatus, TransactionType};
-use crate::types::{OnchainPaymentTracker, PaymentStore, TombstoneStore};
+use crate::types::{OnchainPaymentTracker, OnchainTxStore};
 use crate::wallet::payment_tracker::TrackedOnchainPayment;
 use crate::Error;
 
@@ -41,7 +39,7 @@ use crate::Error;
 /// lock; a caller whose write depends on what it read takes the lock first and reads through the
 /// guard.
 pub(super) struct PaymentStores {
-    payment_store: Arc<PaymentStore>,
+    onchain_tx_store: Arc<OnchainTxStore>,
     payment_tracker: Arc<OnchainPaymentTracker>,
     update_lock: tokio::sync::Mutex<()>,
 }
@@ -56,11 +54,11 @@ pub(super) struct PaymentStoresGuard<'a> {
 
 impl PaymentStores {
     pub(super) fn new(
-        payment_store: Arc<PaymentStore>,
+        onchain_tx_store: Arc<OnchainTxStore>,
         payment_tracker: Arc<OnchainPaymentTracker>,
     ) -> Self {
         Self {
-            payment_store,
+            onchain_tx_store,
             payment_tracker,
             update_lock: tokio::sync::Mutex::new(()),
         }
@@ -76,7 +74,7 @@ impl PaymentStores {
 
     /// The payment record stored under `id`, if any.
     pub(super) async fn payment(&self, id: &PaymentId) -> Result<Option<PaymentDetails>, Error> {
-        self.payment_store.get(id).await
+        self.onchain_tx_store.get(id).await
     }
 
     /// Like [`Self::payment`], telling a corrupt record apart from a failed read.
@@ -84,7 +82,7 @@ impl PaymentStores {
         &self,
         id: &PaymentId,
     ) -> Result<Option<PaymentDetails>, DataStoreReadError> {
-        self.payment_store.get_classified(id).await
+        self.onchain_tx_store.get_classified(id).await
     }
 
     /// The tracker entry stored under `id`, if any.
@@ -106,9 +104,10 @@ impl PaymentStores {
 
 #[cfg(test)]
 impl PaymentStores {
-    /// The payment store itself, for tests to set up and inspect records around the wallet's API.
-    pub(super) fn payment_store(&self) -> &PaymentStore {
-        &self.payment_store
+    /// The on-chain transaction store itself, for tests to set up and inspect records around the
+    /// wallet's API.
+    pub(super) fn payment_store(&self) -> &OnchainTxStore {
+        &self.onchain_tx_store
     }
 
     /// The payment tracker itself, for tests to set up and inspect entries around the
@@ -133,26 +132,12 @@ impl PaymentStoresGuard<'_> {
         &self,
         details: PaymentDetails,
     ) -> Result<bool, Error> {
-        self.stores.payment_store.insert_or_update(details).await
+        self.stores.onchain_tx_store.insert_or_update(details).await
     }
 
     /// Removes the payment record stored under `id`, if any.
     pub(super) async fn remove_payment(&self, id: &PaymentId) -> Result<(), Error> {
-        self.stores.payment_store.remove(id).await
-    }
-
-    /// Removes the payment record stored under `id`, if any, as
-    /// [`PaymentStore::remove_leaving_tombstone`] does.
-    pub(super) async fn remove_payment_leaving_tombstone(
-        &self,
-        id: &PaymentId,
-        tombstones: &TombstoneStore,
-        fail_stop: &FailStopCell,
-    ) -> Result<(), Error> {
-        self.stores
-            .payment_store
-            .remove_leaving_tombstone(id, tombstones, fail_stop)
-            .await
+        self.stores.onchain_tx_store.remove(id).await
     }
 
     /// Transforms the payment record stored under `id` through `f` and persists the result, all
@@ -166,7 +151,7 @@ impl PaymentStoresGuard<'_> {
     where
         F: FnOnce(Option<&PaymentDetails>) -> Option<PaymentDetails>,
     {
-        self.stores.payment_store.mutate(id, f).await
+        self.stores.onchain_tx_store.mutate(id, f).await
     }
 
     /// Removes the tracker entry stored under `id`, if any.
@@ -199,12 +184,12 @@ impl PaymentStoresGuard<'_> {
         conflicting_txids: Vec<Txid>,
         remove_stray: Option<PaymentId>,
     ) -> Result<(), Error> {
-        // Lock order: `PaymentStores.update_lock` (held by caller) -> `payment_store` -> `payment_tracker`.
-        let payment_guard = self.stores.payment_store.write_lock().await;
+        debug_assert!(matches!(payment.kind, PaymentKind::Onchain { .. }));
+        // Lock order: `PaymentStores.update_lock` (held by caller) -> `onchain_tx_store` -> `payment_tracker`.
+        let payment_guard = self.stores.onchain_tx_store.write_lock().await;
         let tracker_guard = self.stores.payment_tracker.write_lock().await;
 
         let id = payment.id;
-        let incoming = StoredPaymentDetails::new_unemitted(payment);
         let existing_payment = payment_guard
             .lookup(&id)
             .await
@@ -212,18 +197,18 @@ impl PaymentStoresGuard<'_> {
         let (payment_to_write, effective_payment) = match existing_payment {
             Some(existing) => {
                 let mut updated = existing.clone();
-                if updated.update(incoming.to_update()) {
+                if updated.update(payment.to_update()) {
                     (Some(updated.clone()), updated)
                 } else {
                     (None, existing)
                 }
             }
-            None => (Some(incoming.clone()), incoming),
+            None => (Some(payment.clone()), payment),
         };
 
         let tracked_to_write =
-            if track_pending && effective_payment.details.status == PaymentStatus::Pending {
-                match &effective_payment.details.kind {
+            if track_pending && effective_payment.status == PaymentStatus::Pending {
+                match &effective_payment.kind {
                     PaymentKind::Onchain { txid, tx_type, .. } => {
                         let channels = match tx_type {
                             Some(TransactionType::InteractiveFunding { channels }) => &channels[..],
@@ -269,12 +254,8 @@ impl PaymentStoresGuard<'_> {
         }
 
         struct InvalidateOnDrop<'a> {
-            payment_guard: &'a DataStoreWriteGuard<
-                'a,
-                StoredPaymentDetails,
-                Arc<Logger>,
-                KeepLeastRecentlyUsed,
-            >,
+            payment_guard:
+                &'a DataStoreWriteGuard<'a, PaymentDetails, Arc<Logger>, KeepLeastRecentlyUsed>,
             tracker_guard:
                 &'a DataStoreWriteGuard<'a, TrackedOnchainPayment, Arc<Logger>, KeepAllEntries>,
             payment_ids: Vec<PaymentId>,

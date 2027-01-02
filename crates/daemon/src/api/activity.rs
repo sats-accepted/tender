@@ -15,7 +15,8 @@ use tender_api::{
 use tender_node::{
     ActivityArithmeticError, ActivityCursor, ActivityEntry, ActivityKind, ActivityPage,
     ActivityPageEntry, ActivityStatus, CheckpointSummary, CloseActivityStatus, ClosingType,
-    OnchainActivityStatus, OnchainSendActivityStatus, Priced, SendFailure, SpliceInActivityStatus,
+    OnchainActivityStatus, OnchainSendActivityStatus, PaymentId, Priced, SendFailure,
+    SpliceInActivityStatus,
 };
 
 use super::Served;
@@ -56,8 +57,17 @@ fn send_failure_wire(reason: SendFailure) -> Failure {
     }
 }
 
+/// Why the wire cannot carry an entry the wallet read.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub(super) enum EntryWireError {
+    #[error(transparent)]
+    Arithmetic(#[from] ActivityArithmeticError),
+    #[error("Lightning send {payment_id} has no payment hash yet")]
+    NoPaymentHash { payment_id: PaymentId },
+}
+
 #[expect(clippy::too_many_lines, reason = "one arm per kind of entry")]
-fn kind_wire(kind: &ActivityKind) -> Result<WireKind, ActivityArithmeticError> {
+fn kind_wire(kind: &ActivityKind) -> Result<WireKind, EntryWireError> {
     Ok(match kind {
         ActivityKind::AnchorBump {
             channel_id,
@@ -111,12 +121,17 @@ fn kind_wire(kind: &ActivityKind) -> Result<WireKind, ActivityArithmeticError> {
             failure,
             fee,
             payment_hash,
+            payment_id,
             status: _,
         } => WireKind::LnSend {
             amount_msat: MsatString(*amount),
             failure: failure.map(send_failure_wire),
             fee_msat: fee.map(MsatString),
-            payment_hash: payment_hash.to_string(),
+            payment_hash: payment_hash
+                .ok_or(EntryWireError::NoPaymentHash {
+                    payment_id: *payment_id,
+                })?
+                .to_string(),
         },
         ActivityKind::OnchainDeposit {
             amount,
@@ -183,7 +198,7 @@ fn kind_wire(kind: &ActivityKind) -> Result<WireKind, ActivityArithmeticError> {
     })
 }
 
-fn entry_wire(entry: &ActivityEntry) -> Result<WireEntry, ActivityArithmeticError> {
+fn entry_wire(entry: &ActivityEntry) -> Result<WireEntry, EntryWireError> {
     Ok(WireEntry {
         id: entry.id().to_string(),
         created_at: rfc3339(Duration::from_secs(entry.created_at_secs)),
@@ -254,7 +269,8 @@ pub(super) async fn list(
 mod tests {
     use serde_json::{Value, json};
     use tender_node::{
-        ActivityEntryError, ActivityId, CursorError, Msat, PaymentHash, PaymentId, SignedMsat,
+        ActivityEntryError, ActivityId, CursorError, LnSendActivityStatus, Msat, PaymentHash,
+        SignedMsat,
     };
 
     use super::super::query::QueryError;
@@ -390,6 +406,44 @@ mod tests {
             assert_eq!(item["problem"]["status"], 500);
         }
         assert_eq!(encoded["entries"][2]["kind"], "ln_receive");
+    }
+
+    #[test]
+    fn a_send_without_a_hash_is_a_problem_and_never_shows_its_id_as_one() {
+        let send = |payment_hash| ActivityEntry {
+            created_at_secs: 0,
+            finalized: false,
+            kind: ActivityKind::LnSend {
+                amount: Msat(1_000),
+                failure: None,
+                fee: None,
+                payment_hash,
+                payment_id: PaymentId([0xb1; 32]),
+                status: LnSendActivityStatus::Pending,
+            },
+        };
+        assert_eq!(
+            entry_wire(&send(None)),
+            Err(EntryWireError::NoPaymentHash {
+                payment_id: PaymentId([0xb1; 32]),
+            })
+        );
+        let encoded = read(ActivityPage {
+            entries: vec![
+                ActivityPageEntry::Entry(send(None)),
+                ActivityPageEntry::Entry(send(Some(PaymentHash([7; 32])))),
+            ],
+            checkpoint: None,
+            next: None,
+        });
+        let id = format!("ls_{}", "b1".repeat(32));
+        let problem = &encoded["entries"][0];
+        assert_eq!(problem["id"], id);
+        assert_eq!(problem["problem"]["type"], "/problems/activity-unreadable");
+        assert_eq!(problem["problem"]["status"], 500);
+        assert_eq!(problem.get("payment_hash"), None);
+        assert_eq!(encoded["entries"][1]["id"], id);
+        assert_eq!(encoded["entries"][1]["payment_hash"], "07".repeat(32));
     }
 
     #[test]

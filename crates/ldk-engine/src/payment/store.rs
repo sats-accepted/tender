@@ -1582,7 +1582,8 @@ impl PaymentKind {
         }
     }
 
-    pub(crate) fn payment_hash(&self) -> Option<PaymentHash> {
+    /// The payment's hash; `None` on chain, and for a BOLT 12 send that has no invoice yet.
+    pub fn payment_hash(&self) -> Option<PaymentHash> {
         match self {
             Self::Bolt11 { hash, .. } | Self::Spontaneous { hash, .. } => Some(*hash),
             Self::Bolt12Offer { hash, .. } | Self::Bolt12Refund { hash, .. } => *hash,

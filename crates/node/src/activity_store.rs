@@ -37,7 +37,9 @@ use crate::kv::{
     KvStore, PRIMARY, kv_io, payment_hash_key, put_op, remove_op,
 };
 
-pub(crate) const ACTIVITY_RECORD_VERSION: u8 = 1;
+/// Of `checkpoint` and `close_txs_*`.
+const ACTIVITY_META_VERSION: u8 = 1;
+pub(crate) const ACTIVITY_RECORD_VERSION: u8 = 2;
 const _: () = assert!(2 * PRUNE_BATCH < MAX_BATCH_OPS);
 const INDEX_SCAN_STOP_WAIT: Duration = Duration::from_secs(2);
 const SCAN_READ_CONCURRENCY: usize = 8;
@@ -118,6 +120,7 @@ pub enum ActivityTagField {
     OnchainAmountOption,
     OnchainSendStatus,
     OpeningBalanceOption,
+    PaymentHashOption,
     SettledAtHeightOption,
     SpliceInStatus,
     TxidOption,
@@ -145,6 +148,7 @@ impl fmt::Display for ActivityTagField {
             Self::OnchainAmountOption => "onchain_amount_option",
             Self::OnchainSendStatus => "onchain_send_status",
             Self::OpeningBalanceOption => "opening_balance_option",
+            Self::PaymentHashOption => "payment_hash_option",
             Self::SettledAtHeightOption => "settled_at_height_option",
             Self::SpliceInStatus => "splice_in_status",
             Self::TxidOption => "txid_option",
@@ -506,18 +510,19 @@ fn decode_onchain_status(
     }
 }
 
-fn check_version(bytes: &[u8]) -> Result<Reader<'_>, ActivityDecodeError> {
+fn check_version(bytes: &[u8], known: u8) -> Result<(u8, Reader<'_>), ActivityDecodeError> {
     let (&version, rest) = bytes.split_first().ok_or(ActivityDecodeError::Empty)?;
-    if version == 0 || version > ACTIVITY_RECORD_VERSION {
+    if version == 0 || version > known {
         return Err(ActivityDecodeError::UnsupportedVersion {
             found: version,
-            known: ACTIVITY_RECORD_VERSION,
+            known,
         });
     }
-    Ok(Reader {
+    let reader = Reader {
         bytes: rest,
         total_len: bytes.len(),
-    })
+    };
+    Ok((version, reader))
 }
 
 pub(crate) fn encode_activity_entry(entry: &ActivityEntry) -> Vec<u8> {
@@ -593,8 +598,17 @@ fn encode_activity_kind(out: &mut Vec<u8>, kind: &ActivityKind) {
             failure,
             fee,
             payment_hash,
+            payment_id,
             status,
-        } => encode_ln_send(out, *amount, *failure, *fee, *payment_hash, *status),
+        } => encode_ln_send(
+            out,
+            *amount,
+            *failure,
+            *fee,
+            *payment_hash,
+            *payment_id,
+            *status,
+        ),
         ActivityKind::OnchainDeposit {
             amount,
             confirmations,
@@ -723,7 +737,8 @@ fn encode_ln_send(
     amount: Msat,
     failure: Option<SendFailure>,
     fee: Option<Msat>,
-    payment_hash: PaymentHash,
+    payment_hash: Option<PaymentHash>,
+    payment_id: PaymentId,
     status: LnSendActivityStatus,
 ) {
     out.extend_from_slice(&amount.0.to_be_bytes());
@@ -733,7 +748,10 @@ fn encode_ln_send(
     push_option(out, fee, |buf, cost| {
         buf.extend_from_slice(&cost.0.to_be_bytes());
     });
-    out.extend_from_slice(&payment_hash.0);
+    push_option(out, payment_hash, |buf, hash| {
+        buf.extend_from_slice(&hash.0);
+    });
+    out.extend_from_slice(&payment_id.0);
     out.push(match status {
         LnSendActivityStatus::Failed => 0,
         LnSendActivityStatus::Pending => 1,
@@ -908,7 +926,10 @@ fn decode_onchain_send(reader: &mut Reader<'_>) -> Result<ActivityKind, Activity
     })
 }
 
-fn decode_ln_send(reader: &mut Reader<'_>) -> Result<ActivityKind, ActivityDecodeError> {
+fn decode_ln_send(
+    version: u8,
+    reader: &mut Reader<'_>,
+) -> Result<ActivityKind, ActivityDecodeError> {
     let amount = reader.read_msat()?;
     let failure = reader.read_option(ActivityTagField::FailureOption, |r| {
         let code = r.read_string()?;
@@ -916,7 +937,16 @@ fn decode_ln_send(reader: &mut Reader<'_>) -> Result<ActivityKind, ActivityDecod
             .map_err(ActivityDecodeError::UnknownSendFailure)
     })?;
     let fee = reader.read_option(ActivityTagField::FeeOption, Reader::read_msat)?;
-    let payment_hash = PaymentHash(reader.read_array::<32>()?);
+    let (payment_hash, payment_id) = if version == 1 {
+        // Version 1 kept only the hash, which was also the id of every send it could record.
+        let bytes = reader.read_array::<32>()?;
+        (Some(PaymentHash(bytes)), PaymentId(bytes))
+    } else {
+        let hash = reader.read_option(ActivityTagField::PaymentHashOption, |r| {
+            r.read_array::<32>().map(PaymentHash)
+        })?;
+        (hash, PaymentId(reader.read_array::<32>()?))
+    };
     let status = match reader.read_u8()? {
         0 => LnSendActivityStatus::Failed,
         1 => LnSendActivityStatus::Pending,
@@ -933,6 +963,7 @@ fn decode_ln_send(reader: &mut Reader<'_>) -> Result<ActivityKind, ActivityDecod
         failure,
         fee,
         payment_hash,
+        payment_id,
         status,
     })
 }
@@ -959,12 +990,12 @@ fn decode_splice_in(reader: &mut Reader<'_>) -> Result<ActivityKind, ActivityDec
     })
 }
 
-/// Strictly decodes a version 1 [`ActivityEntry`], checking its key and invariants.
+/// Strictly decodes an [`ActivityEntry`] of any version up to this build's, checking its key and invariants.
 pub(crate) fn decode_activity_entry(
     expected_id: ActivityId,
     bytes: &[u8],
 ) -> Result<ActivityEntry, ActivityDecodeError> {
-    let mut reader = check_version(bytes)?;
+    let (version, mut reader) = check_version(bytes, ACTIVITY_RECORD_VERSION)?;
     let kind_tag = reader.read_u8()?;
     let created_at_secs = reader.read_u64()?;
     let finalized = reader.read_bool(ActivityTagField::Finalized)?;
@@ -986,7 +1017,7 @@ pub(crate) fn decode_activity_entry(
             payment_hash: PaymentHash(reader.read_array::<32>()?),
             payment_id: PaymentId(reader.read_array::<32>()?),
         },
-        3 => decode_ln_send(&mut reader)?,
+        3 => decode_ln_send(version, &mut reader)?,
         4 => ActivityKind::OnchainDeposit {
             amount: reader.read_msat()?,
             confirmations: reader.read_u32()?,
@@ -1029,7 +1060,7 @@ pub(crate) fn decode_activity_entry(
 
 pub(crate) fn encode_activity_meta(meta: &ActivityMeta) -> Vec<u8> {
     let mut out = Vec::with_capacity(58 + meta.pending_delete.len().saturating_mul(92));
-    out.push(ACTIVITY_RECORD_VERSION);
+    out.push(ACTIVITY_META_VERSION);
     push_option(&mut out, meta.opening_balance, |buf, balance| {
         buf.extend_from_slice(&balance.0.to_be_bytes());
     });
@@ -1046,7 +1077,7 @@ pub(crate) fn encode_activity_meta(meta: &ActivityMeta) -> Vec<u8> {
 
 /// Strictly decodes a version 1 [`ActivityMeta`].
 pub(crate) fn decode_activity_meta(bytes: &[u8]) -> Result<ActivityMeta, ActivityDecodeError> {
-    let mut reader = check_version(bytes)?;
+    let (_, mut reader) = check_version(bytes, ACTIVITY_META_VERSION)?;
     let opening_balance = reader.read_option(ActivityTagField::OpeningBalanceOption, |r| {
         r.read_i128().map(SignedMsat)
     })?;
@@ -1382,7 +1413,7 @@ pub(crate) fn close_txs_key_for_test(channel_id: ChannelId) -> String {
 
 fn encode_channel_close_txs(close_txs: &ChannelCloseTxs) -> Vec<u8> {
     let mut out = Vec::with_capacity(47 + close_txs.txs.len().saturating_mul(58));
-    out.push(ACTIVITY_RECORD_VERSION);
+    out.push(ACTIVITY_META_VERSION);
     push_option(&mut out, close_txs.close_txid, |buf, txid| {
         buf.extend_from_slice(txid.as_byte_array());
     });
@@ -1402,7 +1433,7 @@ fn encode_channel_close_txs(close_txs: &ChannelCloseTxs) -> Vec<u8> {
 }
 
 fn decode_channel_close_txs(bytes: &[u8]) -> Result<ChannelCloseTxs, ActivityDecodeError> {
-    let mut reader = check_version(bytes)?;
+    let (_, mut reader) = check_version(bytes, ACTIVITY_META_VERSION)?;
     let close_txid = reader.read_option(ActivityTagField::TxidOption, Reader::read_txid)?;
     let settled_at_height =
         reader.read_option(ActivityTagField::SettledAtHeightOption, Reader::read_u32)?;
@@ -3496,7 +3527,7 @@ mod tests {
 
     #[test]
     fn reading_an_undecryptable_entry_is_a_corrupt_entry() {
-        let id = ActivityId::LnSend(payment_hash(1));
+        let id = ActivityId::LnSend(payment_id(1));
         let kv = crate::kv::kv_failing_reads(
             std::sync::Arc::new(crate::kv::Memory::default()),
             ACTIVITY_SECONDARY,
@@ -3663,7 +3694,8 @@ mod tests {
                     amount: Msat(10_000),
                     failure: None,
                     fee: None,
-                    payment_hash: payment_hash(59),
+                    payment_hash: Some(payment_hash(59)),
+                    payment_id: payment_id(59),
                     status: LnSendActivityStatus::Pending,
                 },
             },
@@ -3674,7 +3706,8 @@ mod tests {
                     amount: Msat(10_000),
                     failure: None,
                     fee: Some(Msat(250)),
-                    payment_hash: payment_hash(60),
+                    payment_hash: Some(payment_hash(60)),
+                    payment_id: payment_id(60),
                     status: LnSendActivityStatus::Settled,
                 },
             },
@@ -3703,7 +3736,8 @@ mod tests {
                     amount: Msat(10_000),
                     failure: Some(failure),
                     fee: None,
-                    payment_hash: payment_hash(tag),
+                    payment_hash: Some(payment_hash(tag)),
+                    payment_id: payment_id(tag),
                     status: LnSendActivityStatus::Failed,
                 },
             });
@@ -3795,7 +3829,7 @@ mod tests {
 
         let mut pending_delete = BTreeMap::new();
         pending_delete.insert(ActivityId::LnReceive(payment_id(1)), SignedMsat(50_000));
-        pending_delete.insert(ActivityId::LnSend(payment_hash(2)), SignedMsat(-10_250));
+        pending_delete.insert(ActivityId::LnSend(payment_id(2)), SignedMsat(-10_250));
         pending_delete.insert(ActivityId::ChannelClose(channel_id(3)), SignedMsat(-2_000));
         pending_delete.insert(ActivityId::Unattributed(UnattributedId(4)), SignedMsat(77));
         let pending = ActivityMeta {
@@ -3811,6 +3845,109 @@ mod tests {
         );
     }
 
+    /// A send as version 1 wrote it: one field for both its hash and its id.
+    fn version_1_send(hash: PaymentHash) -> Vec<u8> {
+        let mut bytes = vec![1, 3];
+        bytes.extend_from_slice(&60_u64.to_be_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&10_000_u64.to_be_bytes());
+        bytes.push(0);
+        bytes.push(1);
+        bytes.extend_from_slice(&250_u64.to_be_bytes());
+        bytes.extend_from_slice(&hash.0);
+        bytes.push(2);
+        bytes
+    }
+
+    fn settled_send(payment_hash: Option<PaymentHash>, payment_id: PaymentId) -> ActivityEntry {
+        ActivityEntry {
+            created_at_secs: 60,
+            finalized: true,
+            kind: ActivityKind::LnSend {
+                amount: Msat(10_000),
+                failure: None,
+                fee: Some(Msat(250)),
+                payment_hash,
+                payment_id,
+                status: LnSendActivityStatus::Settled,
+            },
+        }
+    }
+
+    #[test]
+    fn a_version_1_send_reads_beside_version_2_sends_and_is_not_rewritten() {
+        let old = settled_send(Some(payment_hash(0x11)), payment_id(0x11));
+        let old_bytes = version_1_send(payment_hash(0x11));
+        let bolt12 = settled_send(Some(payment_hash(0x12)), payment_id(0x13));
+        let unhashed = settled_send(None, payment_id(0x14));
+        let kv = KvStore::in_memory();
+        block_on(async {
+            for (entry, bytes) in [
+                (&old, old_bytes.clone()),
+                (&bolt12, encode_activity_entry(&bolt12)),
+                (&unhashed, encode_activity_entry(&unhashed)),
+            ] {
+                kv.write(PRIMARY, ACTIVITY_SECONDARY, &entry.id().to_string(), bytes)
+                    .await
+                    .unwrap();
+            }
+            let store = ActivityStore::new(kv.clone());
+            store.run_index_scan().await.unwrap();
+            for entry in [&old, &bolt12, &unhashed] {
+                assert_eq!(
+                    store.read_entry(entry.id()).await.unwrap().as_ref(),
+                    Some(entry)
+                );
+            }
+            let key = old.id().to_string();
+            assert_eq!(key, format!("ls_{}", "11".repeat(32)));
+            assert_eq!(
+                kv.read_optional(PRIMARY, ACTIVITY_SECONDARY, &key)
+                    .await
+                    .unwrap(),
+                Some(old_bytes)
+            );
+        });
+        assert_eq!(encode_activity_entry(&old)[0], 2);
+    }
+
+    #[test]
+    fn a_send_with_an_invalid_hash_flag_is_refused() {
+        let entry = settled_send(None, payment_id(0x15));
+        let mut bytes = encode_activity_entry(&entry);
+        let flag = bytes.len() - 34;
+        assert_eq!(bytes[flag], 0);
+        bytes[flag] = 2;
+        assert_eq!(
+            decode_activity_entry(entry.id(), &bytes),
+            Err(ActivityDecodeError::InvalidTag {
+                field: ActivityTagField::PaymentHashOption,
+                tag: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn activity_metadata_stays_at_version_1() {
+        let close_txs = ChannelCloseTxs {
+            close_txid: None,
+            settled_at_height: Some(7),
+            txs: BTreeMap::new(),
+        };
+        let meta = ActivityMeta::default();
+        let meta_bytes = encode_activity_meta(&meta);
+        let close_bytes = encode_channel_close_txs(&close_txs);
+        assert_eq!((meta_bytes[0], close_bytes[0]), (1, 1));
+        assert_eq!(decode_activity_meta(&meta_bytes), Ok(meta));
+        assert_eq!(decode_channel_close_txs(&close_bytes), Ok(close_txs));
+        let newer = ActivityDecodeError::UnsupportedVersion { found: 2, known: 1 };
+        for mut bytes in [meta_bytes, close_bytes] {
+            bytes[0] = 2;
+            assert_eq!(decode_activity_meta(&bytes), Err(newer.clone()));
+            assert_eq!(decode_channel_close_txs(&bytes), Err(newer.clone()));
+        }
+    }
+
     #[test]
     fn entry_decoder_rejects_corrupt_bytes_and_invalid_invariants() {
         let lr = lr_entry(1, 50_000);
@@ -3820,14 +3957,14 @@ mod tests {
             decode_activity_entry(lr.id(), &[]),
             Err(ActivityDecodeError::Empty)
         );
-        for bad_version in [0_u8, 2_u8] {
+        for bad_version in [0_u8, 3_u8] {
             let mut bytes = valid_lr.clone();
             bytes[0] = bad_version;
             assert_eq!(
                 decode_activity_entry(lr.id(), &bytes),
                 Err(ActivityDecodeError::UnsupportedVersion {
                     found: bad_version,
-                    known: 1,
+                    known: 2,
                 })
             );
         }
@@ -3876,15 +4013,16 @@ mod tests {
                 amount: Msat(1_000),
                 failure: None,
                 fee: None,
-                payment_hash: payment_hash(9),
+                payment_hash: Some(payment_hash(9)),
+                payment_id: payment_id(9),
                 status: LnSendActivityStatus::Pending,
             },
         });
         finalized_pending[10] = 1;
         assert_eq!(
-            decode_activity_entry(ActivityId::LnSend(payment_hash(9)), &finalized_pending),
+            decode_activity_entry(ActivityId::LnSend(payment_id(9)), &finalized_pending),
             Err(ActivityDecodeError::FinalizedPending {
-                id: ActivityId::LnSend(payment_hash(9)),
+                id: ActivityId::LnSend(payment_id(9)),
             })
         );
 
@@ -3909,7 +4047,7 @@ mod tests {
         unknown_failure.extend_from_slice(&[0x11; 32]);
         unknown_failure.push(0);
         assert!(matches!(
-            decode_activity_entry(ActivityId::LnSend(PaymentHash([0x11; 32])), &unknown_failure),
+            decode_activity_entry(ActivityId::LnSend(PaymentId([0x11; 32])), &unknown_failure),
             Err(ActivityDecodeError::UnknownSendFailure(NotSendFailure(code))) if code == "bogus"
         ));
     }
@@ -4597,7 +4735,8 @@ mod tests {
                     amount: Msat(10_000),
                     failure: Some(SendFailure::RouteNotFound),
                     fee: None,
-                    payment_hash: ls_hash,
+                    payment_hash: Some(ls_hash),
+                    payment_id: PaymentId(ls_hash.0),
                     status: LnSendActivityStatus::Failed,
                 },
             };
@@ -4608,7 +4747,8 @@ mod tests {
                     amount: Msat(10_000),
                     failure: None,
                     fee: Some(Msat(250)),
-                    payment_hash: ls_hash,
+                    payment_hash: Some(ls_hash),
+                    payment_id: PaymentId(ls_hash.0),
                     status: LnSendActivityStatus::Settled,
                 },
             };
@@ -4689,7 +4829,8 @@ mod tests {
                     amount: Msat(2_000),
                     failure: None,
                     fee: Some(Msat(100)),
-                    payment_hash: ls_hash,
+                    payment_hash: Some(ls_hash),
+                    payment_id: PaymentId(ls_hash.0),
                     status: LnSendActivityStatus::Settled,
                 },
             };
@@ -4700,7 +4841,8 @@ mod tests {
                     amount: Msat(2_000),
                     failure: None,
                     fee: Some(Msat(300)),
-                    payment_hash: ls_hash,
+                    payment_hash: Some(ls_hash),
+                    payment_id: PaymentId(ls_hash.0),
                     status: LnSendActivityStatus::Settled,
                 },
             };
@@ -4917,14 +5059,14 @@ mod tests {
                         if id == corrupt_entry.id()
                             && matches!(
                                 *source,
-                                CorruptRowError::Decode(ActivityDecodeError::UnsupportedVersion { found: 9, known: 1 })
+                                CorruptRowError::Decode(ActivityDecodeError::UnsupportedVersion { found: 9, known: 2 })
                             )
                 ));
                 assert!(matches!(
                     store.upsert_entry(corrupt_entry.clone()).await.unwrap(),
                     UpsertOutcome::PassedOverCorrupt {
                         id,
-                        source: CorruptRowError::Decode(ActivityDecodeError::UnsupportedVersion { found: 9, known: 1 }),
+                        source: CorruptRowError::Decode(ActivityDecodeError::UnsupportedVersion { found: 9, known: 2 }),
                     } if id == corrupt_entry.id()
                 ));
                 assert_eq!(
@@ -4965,7 +5107,8 @@ mod tests {
                             amount: Msat(1_000),
                             failure: None,
                             fee: None,
-                            payment_hash: PaymentHash(raw),
+                            payment_hash: Some(PaymentHash(raw)),
+                            payment_id: PaymentId(raw),
                             status: LnSendActivityStatus::Pending,
                         },
                     };
@@ -5000,7 +5143,8 @@ mod tests {
                     amount: Msat(5_000),
                     failure: Some(SendFailure::RouteNotFound),
                     fee: None,
-                    payment_hash: ls_hash,
+                    payment_hash: Some(ls_hash),
+                    payment_id: PaymentId(ls_hash.0),
                     status: LnSendActivityStatus::Failed,
                 },
             };
@@ -5011,7 +5155,8 @@ mod tests {
                     amount: Msat(5_000),
                     failure: None,
                     fee: Some(Msat(100)),
-                    payment_hash: ls_hash,
+                    payment_hash: Some(ls_hash),
+                    payment_id: PaymentId(ls_hash.0),
                     status: LnSendActivityStatus::Settled,
                 },
             };

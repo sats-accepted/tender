@@ -4297,6 +4297,77 @@ mod tests {
     }
 
     #[test]
+    fn a_send_that_failed_before_it_had_a_hash_fails_its_feed_entry() {
+        use tender_core::activity::{
+            ActivityEntry, ActivityId, ActivityKind, LnSendActivityStatus, SendFailure,
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let kv = KvStore::in_memory();
+        let mut builder =
+            tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
+                network: tender_ldk_engine::bitcoin::Network::Regtest,
+                ..tender_ldk_engine::config::Config::default()
+            });
+        builder.set_log_facade_logger();
+        builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+        let node = builder
+            .build_with_store(
+                crate::Mnemonic::from_entropy(&[7; 16]).unwrap().entropy(),
+                PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
+            )
+            .unwrap();
+        let harness = DirectHarness::new(handle, Arc::new(node), kv, MaxActivityEntries::default());
+        let payment_id = PaymentId([0xa1; 32]);
+        let send = |failure, status| ActivityEntry {
+            created_at_secs: 60,
+            finalized: false,
+            kind: ActivityKind::LnSend {
+                amount: Msat(5_000),
+                failure,
+                fee: None,
+                payment_hash: None,
+                payment_id,
+                status,
+            },
+        };
+        let event = Event::PaymentFailed {
+            payment_id,
+            payment_hash: None,
+            reason: Some(PaymentFailureReason::InvoiceRequestExpired),
+        };
+        handle.block_on(async {
+            harness
+                .activity
+                .upsert_entry(send(None, LnSendActivityStatus::Pending))
+                .await
+                .unwrap();
+            harness
+                .sink
+                .on_event(&event, EventDelivery::Live)
+                .await
+                .unwrap()
+                .release();
+            assert_eq!(
+                harness
+                    .activity
+                    .read_entry(ActivityId::LnSend(payment_id))
+                    .await
+                    .unwrap(),
+                Some(send(
+                    Some(SendFailure::InvoiceRequestExpired),
+                    LnSendActivityStatus::Failed
+                ))
+            );
+        });
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "ends the sink with a permanent error, then follows one receive through both phases"
@@ -5304,7 +5375,8 @@ mod tests {
                         amount: Msat(5_000),
                         failure: None,
                         fee: None,
-                        payment_hash: PaymentHash([0xfe; 32]),
+                        payment_hash: Some(PaymentHash([0xfe; 32])),
+                        payment_id: PaymentId([0xfe; 32]),
                         status: LnSendActivityStatus::Pending,
                     },
                 })
@@ -5796,7 +5868,7 @@ mod tests {
             } if payment_hash == live_hash
         ));
         let row1 = handle
-            .block_on(activity1.read_entry(ActivityId::LnSend(live_hash)))
+            .block_on(activity1.read_entry(ActivityId::LnSend(PaymentId(live_hash.0))))
             .unwrap()
             .expect("live rollback wrote failed ls_ entry");
         assert!(matches!(
@@ -5861,7 +5933,7 @@ mod tests {
                 Vec::<String>::new()
             );
             let row2 = activity2
-                .read_entry(ActivityId::LnSend(live_hash))
+                .read_entry(ActivityId::LnSend(PaymentId(live_hash.0)))
                 .await
                 .unwrap()
                 .expect("startup reconcile wrote failed ls_ entry");

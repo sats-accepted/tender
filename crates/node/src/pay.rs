@@ -1445,7 +1445,8 @@ async fn record_handed_over(
 ) {
     if let Err(err) = activity::record_ln_send_handed_over_locked(
         activity,
-        payment_hash,
+        payment_id,
+        Some(payment_hash),
         amount,
         activity::unix_now_secs(),
         || async {
@@ -3096,7 +3097,7 @@ mod tests {
             assert!(rollback_res.unwrap().is_err());
 
             let pending = activity
-                .read_entry(ActivityId::LnSend(accepted_hash))
+                .read_entry(ActivityId::LnSend(PaymentId(accepted_hash.0)))
                 .await
                 .unwrap()
                 .expect("accepted send recorded");
@@ -3108,7 +3109,7 @@ mod tests {
                 }
             ));
             let failed = activity
-                .read_entry(ActivityId::LnSend(rollback_hash))
+                .read_entry(ActivityId::LnSend(PaymentId(rollback_hash.0)))
                 .await
                 .unwrap()
                 .expect("rolled-back send recorded");

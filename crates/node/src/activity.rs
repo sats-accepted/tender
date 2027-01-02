@@ -919,14 +919,26 @@ enum LnSendPendingMode {
     Initial,
 }
 
+/// The payment hash an `ls_` entry already holds.
+const fn recorded_hash(existing: Option<&ActivityEntry>) -> Option<PaymentHash> {
+    match existing {
+        Some(ActivityEntry {
+            kind: ActivityKind::LnSend { payment_hash, .. },
+            ..
+        }) => *payment_hash,
+        _ => None,
+    }
+}
+
 async fn record_ln_send_pending(
     activity: &ActivityStore,
-    payment_hash: PaymentHash,
+    payment_id: PaymentId,
+    payment_hash: Option<PaymentHash>,
     amount: Msat,
     mode: LnSendPendingMode,
     now_secs: u64,
 ) -> Result<(), ActivityStoreError> {
-    let id = ActivityId::LnSend(payment_hash);
+    let id = ActivityId::LnSend(payment_id);
     let _ = activity
         .modify_entry(id, |existing| {
             let created_at_secs = match existing.as_ref() {
@@ -953,7 +965,8 @@ async fn record_ln_send_pending(
                     amount,
                     failure: None,
                     fee: None,
-                    payment_hash,
+                    payment_hash: payment_hash.or_else(|| recorded_hash(existing.as_ref())),
+                    payment_id,
                     status: LnSendActivityStatus::Pending,
                 },
             })
@@ -966,7 +979,8 @@ async fn record_ln_send_pending(
 /// accepted a send. A success is left to its event, which carries the fee.
 pub(crate) async fn record_ln_send_handed_over_locked<F>(
     activity: &ActivityStore,
-    payment_hash: PaymentHash,
+    payment_id: PaymentId,
+    payment_hash: Option<PaymentHash>,
     amount: Msat,
     now_secs: u64,
     read_record: impl FnOnce() -> F,
@@ -976,12 +990,21 @@ where
 {
     let _guard = activity.lock_ln_send().await;
     let record = read_record().await;
-    record_ln_send_after_handover(activity, payment_hash, amount, record.as_ref(), now_secs).await
+    record_ln_send_after_handover(
+        activity,
+        payment_id,
+        payment_hash,
+        amount,
+        record.as_ref(),
+        now_secs,
+    )
+    .await
 }
 
 async fn record_ln_send_after_handover(
     activity: &ActivityStore,
-    payment_hash: PaymentHash,
+    payment_id: PaymentId,
+    payment_hash: Option<PaymentHash>,
     amount: Msat,
     record: Option<&PaymentRecord>,
     now_secs: u64,
@@ -998,6 +1021,7 @@ async fn record_ln_send_after_handover(
                 };
                 return record_ln_send_failed(
                     activity,
+                    payment_id,
                     payment_hash,
                     Some(effective_amount),
                     reason,
@@ -1011,17 +1035,26 @@ async fn record_ln_send_after_handover(
         // Nothing shows what attempt a row on file belongs to.
         None => LnSendPendingMode::Initial,
     };
-    record_ln_send_pending(activity, payment_hash, effective_amount, mode, now_secs).await
+    record_ln_send_pending(
+        activity,
+        payment_id,
+        payment_hash,
+        effective_amount,
+        mode,
+        now_secs,
+    )
+    .await
 }
 
 pub(crate) async fn record_ln_send_successful(
     activity: &ActivityStore,
-    payment_hash: PaymentHash,
+    payment_id: PaymentId,
+    payment_hash: Option<PaymentHash>,
     amount: Option<Msat>,
     fee: Option<Msat>,
     now_secs: u64,
 ) -> Result<(), ActivityStoreError> {
-    let id = ActivityId::LnSend(payment_hash);
+    let id = ActivityId::LnSend(payment_id);
     let mut missing_amount = false;
     let _ = activity
         .modify_entry(id, |existing| {
@@ -1046,16 +1079,15 @@ pub(crate) async fn record_ln_send_successful(
                     amount,
                     failure: None,
                     fee,
-                    payment_hash,
+                    payment_hash: payment_hash.or_else(|| recorded_hash(existing.as_ref())),
+                    payment_id,
                     status: LnSendActivityStatus::Settled,
                 },
             })
         })
         .await?;
     if missing_amount {
-        log::warn!(
-            "ln_send {payment_hash} succeeded with no recorded amount; suspending reconcile"
-        );
+        log::warn!("ln_send {payment_id} succeeded with no recorded amount; suspending reconcile");
         activity.mark_corrupt().await;
     }
     Ok(())
@@ -1063,12 +1095,13 @@ pub(crate) async fn record_ln_send_successful(
 
 pub(crate) async fn record_ln_send_failed(
     activity: &ActivityStore,
-    payment_hash: PaymentHash,
+    payment_id: PaymentId,
+    payment_hash: Option<PaymentHash>,
     amount: Option<Msat>,
     reason: Option<PaymentFailureReason>,
     now_secs: u64,
 ) -> Result<(), ActivityStoreError> {
-    let id = ActivityId::LnSend(payment_hash);
+    let id = ActivityId::LnSend(payment_id);
     let failure = SendFailure::from(reason);
     let _ = activity
         .modify_entry(id, |existing| {
@@ -1102,7 +1135,8 @@ pub(crate) async fn record_ln_send_failed(
                     amount,
                     failure: Some(failure),
                     fee: None,
-                    payment_hash,
+                    payment_hash: payment_hash.or_else(|| recorded_hash(existing.as_ref())),
+                    payment_id,
                     status: LnSendActivityStatus::Failed,
                 },
             })
@@ -2589,7 +2623,7 @@ async fn handle_node_event_with_live(
         }
         Event::PaymentFailed {
             payment_id,
-            payment_hash: Some(payment_hash),
+            payment_hash,
             reason,
         } => {
             handle_payment_failed(
@@ -2661,7 +2695,15 @@ async fn handle_node_event_with_live(
                 PaymentRecordLookup::Missing => (None, None),
             };
             let fee = fee_paid_msat.map(Msat).or(record_fee);
-            record_ln_send_successful(activity, *payment_hash, amount, fee, now_secs).await?;
+            record_ln_send_successful(
+                activity,
+                *payment_id,
+                Some(*payment_hash),
+                amount,
+                fee,
+                now_secs,
+            )
+            .await?;
         }
         _ => {}
     }
@@ -2672,7 +2714,7 @@ async fn handle_payment_failed(
     activity: &ActivityStore,
     source: &impl ActivitySource,
     payment_id: &PaymentId,
-    payment_hash: PaymentHash,
+    payment_hash: Option<PaymentHash>,
     reason: Option<PaymentFailureReason>,
     now_secs: u64,
 ) -> Result<(), ActivityHookError> {
@@ -2695,7 +2737,15 @@ async fn handle_payment_failed(
             }
             PaymentRecordLookup::Missing => (None, reason),
         };
-    record_ln_send_failed(activity, payment_hash, amount, effective_reason, now_secs).await?;
+    record_ln_send_failed(
+        activity,
+        *payment_id,
+        payment_hash,
+        amount,
+        effective_reason,
+        now_secs,
+    )
+    .await?;
     Ok(())
 }
 
@@ -3031,12 +3081,8 @@ pub(crate) async fn handle_node_event(
         )
         .await;
     }
-    if let Event::PaymentFailed {
-        payment_id,
-        payment_hash: Some(_),
-        ..
-    }
-    | Event::PaymentSuccessful { payment_id, .. } = event
+    if let Event::PaymentFailed { payment_id, .. } | Event::PaymentSuccessful { payment_id, .. } =
+        event
     {
         let payment_id = *payment_id;
         handle_ln_send_event_locked(kv, activity, event, now_secs, || async move {
@@ -3614,9 +3660,11 @@ pub(crate) fn join_live_entries(
                 failure,
                 fee,
                 payment_hash,
+                payment_id,
                 status,
             } if *status == LnSendActivityStatus::Pending => {
-                if let Ok(Some(record)) = source.payment_record(&PaymentId(payment_hash.0)) {
+                if let Ok(Some(record)) = source.payment_record(payment_id) {
+                    *payment_hash = payment_hash.or_else(|| record.details.kind.payment_hash());
                     match record.details.status {
                         PaymentStatus::Succeeded => {
                             *status = LnSendActivityStatus::Settled;
@@ -3736,12 +3784,11 @@ fn snapshot_for_page(source: &impl ActivitySource, entries: &[ActivityEntry]) ->
                 txid: Some(txid), ..
             } => fetch_tx(txid),
             ActivityKind::LnSend {
-                payment_hash,
+                payment_id,
                 status: LnSendActivityStatus::Pending,
                 ..
             } => {
-                let pid = PaymentId(payment_hash.0);
-                payment_records.insert(pid, source.payment_record(&pid));
+                payment_records.insert(payment_id, source.payment_record(&payment_id));
             }
             ActivityKind::OnchainDeposit {
                 payment_id, txid, ..
@@ -4205,7 +4252,8 @@ mod tests {
             wait_scan(&activity).await;
             record_ln_send_pending(
                 &activity,
-                hash,
+                PaymentId(hash.0),
+                Some(hash),
                 Msat(20_000),
                 LnSendPendingMode::Initial,
                 10,
@@ -4214,7 +4262,8 @@ mod tests {
             .unwrap();
             record_ln_send_failed(
                 &activity,
-                hash,
+                PaymentId(hash.0),
+                Some(hash),
                 Some(Msat(20_000)),
                 Some(PaymentFailureReason::RouteNotFound),
                 11,
@@ -4222,7 +4271,7 @@ mod tests {
             .await
             .unwrap();
             let failed = activity
-                .read_entry(ActivityId::LnSend(hash))
+                .read_entry(ActivityId::LnSend(PaymentId(hash.0)))
                 .await
                 .unwrap()
                 .unwrap();
@@ -4231,7 +4280,8 @@ mod tests {
 
             record_ln_send_pending(
                 &activity,
-                hash,
+                PaymentId(hash.0),
+                Some(hash),
                 Msat(20_000),
                 LnSendPendingMode::Initial,
                 12,
@@ -4239,7 +4289,7 @@ mod tests {
             .await
             .unwrap();
             let still_failed = activity
-                .read_entry(ActivityId::LnSend(hash))
+                .read_entry(ActivityId::LnSend(PaymentId(hash.0)))
                 .await
                 .unwrap()
                 .unwrap();
@@ -4247,7 +4297,8 @@ mod tests {
 
             record_ln_send_pending(
                 &activity,
-                hash,
+                PaymentId(hash.0),
+                Some(hash),
                 Msat(20_000),
                 LnSendPendingMode::AllowRetryOfFailed,
                 12,
@@ -4255,7 +4306,7 @@ mod tests {
             .await
             .unwrap();
             let retried = activity
-                .read_entry(ActivityId::LnSend(hash))
+                .read_entry(ActivityId::LnSend(PaymentId(hash.0)))
                 .await
                 .unwrap()
                 .unwrap();
@@ -4274,7 +4325,8 @@ mod tests {
 
             record_ln_send_pending(
                 &activity,
-                hash,
+                PaymentId(hash.0),
+                Some(hash),
                 Msat(20_000),
                 LnSendPendingMode::AllowRetryOfFailed,
                 14,
@@ -4283,7 +4335,8 @@ mod tests {
             .unwrap();
             record_ln_send_failed(
                 &activity,
-                hash,
+                PaymentId(hash.0),
+                Some(hash),
                 Some(Msat(20_000)),
                 Some(PaymentFailureReason::RetriesExhausted),
                 15,
@@ -4291,7 +4344,7 @@ mod tests {
             .await
             .unwrap();
             let settled = activity
-                .read_entry(ActivityId::LnSend(hash))
+                .read_entry(ActivityId::LnSend(PaymentId(hash.0)))
                 .await
                 .unwrap()
                 .unwrap();
@@ -4324,7 +4377,8 @@ mod tests {
             wait_scan(&activity).await;
             record_ln_send_pending(
                 &activity,
-                hash,
+                PaymentId(hash.0),
+                Some(hash),
                 Msat(20_000),
                 LnSendPendingMode::Initial,
                 10,
@@ -4341,7 +4395,7 @@ mod tests {
             .await
             .unwrap();
             let entry = activity
-                .read_entry(ActivityId::LnSend(hash))
+                .read_entry(ActivityId::LnSend(PaymentId(hash.0)))
                 .await
                 .unwrap()
                 .unwrap();
@@ -4379,7 +4433,7 @@ mod tests {
         Option<Msat>,
     )> {
         activity
-            .read_entry(ActivityId::LnSend(hash))
+            .read_entry(ActivityId::LnSend(PaymentId(hash.0)))
             .await
             .unwrap()
             .map(|entry| match entry.kind {
@@ -4392,6 +4446,113 @@ mod tests {
                 } => (status, failure, amount, fee),
                 other => panic!("not a send: {other:?}"),
             })
+    }
+
+    #[test]
+    fn a_send_keyed_by_its_id_learns_its_hash_and_keeps_it() {
+        let (_, _, activity) = make_store();
+        let payment_id = PaymentId([0x71; 32]);
+        let hash = PaymentHash([0x72; 32]);
+        let id = ActivityId::LnSend(payment_id);
+        let source = MockSource::default();
+        let failed = |payment_hash| Event::PaymentFailed {
+            payment_id,
+            payment_hash,
+            reason: Some(PaymentFailureReason::InvoiceRequestExpired),
+        };
+        let succeeded = Event::PaymentSuccessful {
+            payment_id,
+            payment_hash: hash,
+            payment_preimage: None,
+            fee_paid_msat: Some(5),
+            bolt12_invoice: None,
+        };
+        block_on(async {
+            wait_scan(&activity).await;
+            record_ln_send_pending(
+                &activity,
+                payment_id,
+                None,
+                Msat(20_000),
+                LnSendPendingMode::Initial,
+                10,
+            )
+            .await
+            .unwrap();
+            for (event, status, expected) in [
+                (failed(None), LnSendActivityStatus::Failed, None),
+                (failed(Some(hash)), LnSendActivityStatus::Failed, Some(hash)),
+                (failed(None), LnSendActivityStatus::Failed, Some(hash)),
+                (succeeded, LnSendActivityStatus::Settled, Some(hash)),
+            ] {
+                handle_node_event_with(&KvStore::in_memory(), &activity, &source, &event, 11)
+                    .await
+                    .unwrap();
+                let entry = activity.read_entry(id).await.unwrap().unwrap();
+                assert!(
+                    matches!(
+                        entry.kind,
+                        ActivityKind::LnSend { payment_hash, payment_id: found, status: now, .. }
+                            if (payment_hash, found, now) == (expected, payment_id, status)
+                    ),
+                    "{event:?}: {entry:?}"
+                );
+            }
+            assert_eq!(
+                activity
+                    .read_entry(ActivityId::LnSend(PaymentId(hash.0)))
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn a_pending_send_is_joined_by_its_id_and_shows_the_hash_its_record_has() {
+        let payment_id = PaymentId([0x73; 32]);
+        let hash = PaymentHash([0x74; 32]);
+        let mut source = MockSource::default();
+        source.payment_records.insert(
+            payment_id,
+            Ok(Some(payment_record(
+                payment_id,
+                ln_send_kind(hash),
+                Some(20_000),
+                None,
+                PaymentDirection::Outbound,
+                PaymentStatus::Pending,
+            ))),
+        );
+        let entry = ActivityEntry {
+            created_at_secs: 1,
+            finalized: false,
+            kind: ActivityKind::LnSend {
+                amount: Msat(20_000),
+                failure: None,
+                fee: None,
+                payment_hash: None,
+                payment_id,
+                status: LnSendActivityStatus::Pending,
+            },
+        };
+        let snapshot = SnapshotSource(snapshot_for_page(&source, std::slice::from_ref(&entry)));
+        let mut entries = [ActivityPageEntry::Entry(entry)];
+        join_live_entries(&mut entries, &snapshot, &BTreeMap::new());
+        assert!(
+            matches!(
+                &entries[0],
+                ActivityPageEntry::Entry(ActivityEntry {
+                    kind: ActivityKind::LnSend {
+                        payment_hash: Some(found),
+                        status: LnSendActivityStatus::Pending,
+                        ..
+                    },
+                    ..
+                }) if *found == hash
+            ),
+            "{entries:?}"
+        );
     }
 
     #[test]
@@ -4434,7 +4595,8 @@ mod tests {
                 if had_row {
                     record_ln_send_failed(
                         &activity,
-                        hash,
+                        PaymentId(hash.0),
+                        Some(hash),
                         Some(Msat(20_000)),
                         Some(PaymentFailureReason::RouteNotFound),
                         10,
@@ -4443,9 +4605,16 @@ mod tests {
                     .unwrap();
                 }
                 let record = status.map(|status| ln_send_record(hash, status));
-                record_ln_send_after_handover(&activity, hash, Msat(20_000), record.as_ref(), 11)
-                    .await
-                    .unwrap();
+                record_ln_send_after_handover(
+                    &activity,
+                    PaymentId(hash.0),
+                    Some(hash),
+                    Msat(20_000),
+                    record.as_ref(),
+                    11,
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     ln_send_row(&activity, hash).await,
                     expected,
@@ -4502,11 +4671,18 @@ mod tests {
             .await
             .unwrap(),
             Writer::Sender => {
-                record_ln_send_handed_over_locked(activity, hash, Msat(20_000), 20, || async {
-                    let record = read();
-                    wait().await;
-                    Some(record)
-                })
+                record_ln_send_handed_over_locked(
+                    activity,
+                    PaymentId(hash.0),
+                    Some(hash),
+                    Msat(20_000),
+                    20,
+                    || async {
+                        let record = read();
+                        wait().await;
+                        Some(record)
+                    },
+                )
                 .await
                 .unwrap();
             }
@@ -4519,13 +4695,7 @@ mod tests {
 
         let hash = PaymentHash([64; 32]);
         let failed_event = ln_send_failed_event(hash);
-        let succeeded_event = Event::PaymentSuccessful {
-            payment_id: PaymentId(hash.0),
-            payment_hash: hash,
-            payment_preimage: None,
-            fee_paid_msat: Some(500),
-            bolt12_invoice: None,
-        };
+        let succeeded_event = ln_send_succeeded_event(hash);
         // The first writer reads the store as `before`; it is `after` once the other one reads.
         for (first, second, event, before, after) in [
             (
@@ -4564,9 +4734,16 @@ mod tests {
             let reads = Cell::new(0);
             block_on(async {
                 wait_scan(&activity).await;
-                record_ln_send_failed(&activity, hash, Some(Msat(20_000)), None, 10)
-                    .await
-                    .unwrap();
+                record_ln_send_failed(
+                    &activity,
+                    PaymentId(hash.0),
+                    Some(hash),
+                    Some(Msat(20_000)),
+                    None,
+                    10,
+                )
+                .await
+                .unwrap();
                 let (release, gate) = tokio::sync::oneshot::channel();
                 tokio::join!(
                     biased;
@@ -4681,12 +4858,20 @@ mod tests {
             block_on(async {
                 wait_scan(&activity).await;
                 let record = retry_record(retry_status);
-                record_ln_send_after_handover(&activity, hash, retry_amount, Some(&record), 20)
-                    .await
-                    .unwrap();
                 record_ln_send_after_handover(
                     &activity,
-                    hash,
+                    PaymentId(hash.0),
+                    Some(hash),
+                    retry_amount,
+                    Some(&record),
+                    20,
+                )
+                .await
+                .unwrap();
+                record_ln_send_after_handover(
+                    &activity,
+                    PaymentId(hash.0),
+                    Some(hash),
                     stale_amount,
                     stale_sees_record.then_some(&record),
                     10,
@@ -4716,6 +4901,16 @@ mod tests {
             payment_id: PaymentId(hash.0),
             payment_hash: Some(hash),
             reason: Some(PaymentFailureReason::RouteNotFound),
+        }
+    }
+
+    fn ln_send_succeeded_event(hash: PaymentHash) -> Event {
+        Event::PaymentSuccessful {
+            payment_id: PaymentId(hash.0),
+            payment_hash: hash,
+            payment_preimage: None,
+            fee_paid_msat: Some(500),
+            bolt12_invoice: None,
         }
     }
 
@@ -7776,7 +7971,8 @@ mod tests {
                         amount: Msat(2_000),
                         failure: None,
                         fee: None,
-                        payment_hash: PaymentHash([0xfd; 32]),
+                        payment_hash: Some(PaymentHash([0xfd; 32])),
+                        payment_id: PaymentId([0xfd; 32]),
                         status: LnSendActivityStatus::Pending,
                     },
                 })

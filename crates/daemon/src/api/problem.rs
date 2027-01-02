@@ -23,14 +23,16 @@ use tender_core::report::chain;
 use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::bitcoin::Txid;
 use tender_node::{
-    ActivityArithmeticError, ActivityEntryError, ActivityPageError, ActivityPageNext, AddressError,
-    BalanceError, Bolt11SendAllError, BumpOnchainError, BumpOnchainReason, ChannelsError,
-    CloseError, Found, InvoiceEntryError, InvoiceError, InvoicesError, LnurlError, LnurlSendError,
-    Method, NameHint, NodeError, OnchainRefused, OnchainSendError, OnchainSendId,
-    OnchainSendReason, OnchainSendState, PageNext, ParseInvoiceError, PayError, PaymentHash,
-    RateRefused, ReceiveError, RecoverError, RoutingFeeError, ScanError, SendAllError, SettleError,
+    ActivityEntryError, ActivityPageError, ActivityPageNext, AddressError, BalanceError,
+    Bolt11SendAllError, BumpOnchainError, BumpOnchainReason, ChannelsError, CloseError, Found,
+    InvoiceEntryError, InvoiceError, InvoicesError, LnurlError, LnurlSendError, Method, NameHint,
+    NodeError, OnchainRefused, OnchainSendError, OnchainSendId, OnchainSendReason,
+    OnchainSendState, PageNext, ParseInvoiceError, PayError, PaymentHash, RateRefused,
+    ReceiveError, RecoverError, RoutingFeeError, ScanError, SendAllError, SettleError,
     SignedSplice, UnlockedSplice,
 };
+
+use super::activity::EntryWireError;
 
 /// Maps the library's failure kind to its HTTP status.
 fn status_for(kind: ErrorKind) -> StatusCode {
@@ -1408,8 +1410,8 @@ impl IntoResponse for Problem {
     }
 }
 
-impl From<ActivityArithmeticError> for Problem {
-    fn from(error: ActivityArithmeticError) -> Self {
+impl From<EntryWireError> for Problem {
+    fn from(error: EntryWireError) -> Self {
         Self::wallet(
             WalletProblem::ActivityUnreadable,
             ErrorKind::Internal,

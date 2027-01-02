@@ -261,7 +261,7 @@ pub enum ActivityId {
     AnchorBump(Txid),
     ChannelClose(ChannelId),
     LnReceive(PaymentId),
-    LnSend(PaymentHash),
+    LnSend(PaymentId),
     OnchainDeposit(PaymentId),
     OnchainSend(OnchainSendId),
     SpliceIn(UserSpliceId),
@@ -292,7 +292,7 @@ impl ActivityId {
             }
             Self::ChannelClose(id) => (1, id.0),
             Self::LnReceive(id) => (2, id.0),
-            Self::LnSend(hash) => (3, hash.0),
+            Self::LnSend(id) => (3, id.0),
             Self::OnchainDeposit(id) => (4, id.0),
             Self::OnchainSend(id) => (5, id.0),
             Self::SpliceIn(id) => {
@@ -334,8 +334,9 @@ impl fmt::Display for ActivityId {
         match self {
             Self::AnchorBump(txid) => write!(f, "{txid}"),
             Self::ChannelClose(id) => fmt_lower(f, &id.0),
-            Self::LnReceive(id) | Self::OnchainDeposit(id) => fmt_lower(f, &id.0),
-            Self::LnSend(hash) => fmt_lower(f, &hash.0),
+            Self::LnReceive(id) | Self::LnSend(id) | Self::OnchainDeposit(id) => {
+                fmt_lower(f, &id.0)
+            }
             Self::OnchainSend(id) => fmt::Display::fmt(id, f),
             Self::SpliceIn(id) => fmt::Display::fmt(id, f),
             Self::Unattributed(id) => fmt::Display::fmt(id, f),
@@ -363,7 +364,7 @@ impl FromStr for ActivityId {
                 decode_fixed_lower_hex::<32>(s, hex).map(|bytes| Self::LnReceive(PaymentId(bytes)))
             }
             "ls" => {
-                decode_fixed_lower_hex::<32>(s, hex).map(|bytes| Self::LnSend(PaymentHash(bytes)))
+                decode_fixed_lower_hex::<32>(s, hex).map(|bytes| Self::LnSend(PaymentId(bytes)))
             }
             "od" => decode_fixed_lower_hex::<32>(s, hex)
                 .map(|bytes| Self::OnchainDeposit(PaymentId(bytes))),
@@ -590,7 +591,9 @@ pub enum ActivityKind {
         amount: Msat,
         failure: Option<SendFailure>,
         fee: Option<Msat>,
-        payment_hash: PaymentHash,
+        /// `None` until a BOLT 12 send has its invoice.
+        payment_hash: Option<PaymentHash>,
+        payment_id: PaymentId,
         status: LnSendActivityStatus,
     },
     OnchainDeposit {
@@ -632,7 +635,7 @@ impl ActivityKind {
             Self::AnchorBump { txid, .. } => ActivityId::AnchorBump(*txid),
             Self::ChannelClose { channel_id, .. } => ActivityId::ChannelClose(*channel_id),
             Self::LnReceive { payment_id, .. } => ActivityId::LnReceive(*payment_id),
-            Self::LnSend { payment_hash, .. } => ActivityId::LnSend(*payment_hash),
+            Self::LnSend { payment_id, .. } => ActivityId::LnSend(*payment_id),
             Self::OnchainDeposit { payment_id, .. } => ActivityId::OnchainDeposit(*payment_id),
             Self::OnchainSend { id, .. } => ActivityId::OnchainSend(*id),
             Self::SpliceIn { user_splice_id, .. } => ActivityId::SpliceIn(*user_splice_id),
@@ -1595,7 +1598,8 @@ mod tests {
                 amount: Msat(amount_msat),
                 failure: None,
                 fee: fee.map(Msat),
-                payment_hash: payment_hash(id_byte),
+                payment_hash: Some(payment_hash(id_byte)),
+                payment_id: payment_id(id_byte),
                 status,
             },
         }
@@ -1645,7 +1649,7 @@ mod tests {
             ActivityId::AnchorBump(txid(0x11)),
             ActivityId::ChannelClose(channel_id(0x22)),
             ActivityId::LnReceive(payment_id(0x33)),
-            ActivityId::LnSend(payment_hash(0x44)),
+            ActivityId::LnSend(payment_id(0x44)),
             ActivityId::OnchainDeposit(payment_id(0x55)),
             ActivityId::OnchainSend(send_id(0x66)),
             ActivityId::SpliceIn(UserSpliceId(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210)),
@@ -2477,7 +2481,7 @@ mod tests {
         };
         let phase1_meta = legacy_phase1_meta(&phase2_meta, &folded_ids, &mixed);
         assert_eq!(folded_ids.len(), PRUNE_BATCH);
-        assert!(!folded_ids.contains(&ActivityId::LnSend(payment_hash(200))));
+        assert!(!folded_ids.contains(&ActivityId::LnSend(payment_id(200))));
         assert_eq!(folded_delta, SignedMsat(50_000));
         assert_eq!(phase1_meta.checkpoint_balance, SignedMsat(50_000));
         assert_eq!(phase1_meta.checkpoint_count, 50);
@@ -2814,7 +2818,8 @@ mod tests {
                             amount: Msat(amount),
                             failure: None,
                             fee: Some(Msat(fee)),
-                            payment_hash: PaymentHash(unique_id(seq).0),
+                            payment_hash: Some(PaymentHash(unique_id(seq).0)),
+                            payment_id: unique_id(seq),
                             status,
                         },
                     }
@@ -3199,7 +3204,8 @@ mod tests {
                                 amount: Msat(1_000 + seq),
                                 failure: None,
                                 fee: None,
-                                payment_hash: PaymentHash(unique_id(seq).0),
+                                payment_hash: Some(PaymentHash(unique_id(seq).0)),
+                                payment_id: unique_id(seq),
                                 status: LnSendActivityStatus::Pending,
                             },
                         }

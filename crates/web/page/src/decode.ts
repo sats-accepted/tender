@@ -21,6 +21,7 @@ import type {
   CloseMode,
   ClosedChannel,
   CloseFundingNeeded,
+  ClosingHold,
   Commitments,
   Failure,
   FeePriority,
@@ -82,11 +83,13 @@ export type DecodeKind =
   | "EventWithUnexpectedClose"
   | "EventWithUnexpectedFailure"
   | "EventWithUnexpectedHeld"
+  | "FeeEstimateNotOverLimit"
   | "HalfAFunding"
   | "HalfSignedSplice"
   | "InvalidBumpId"
   | "InvalidFeeRate"
   | "InvalidFeeShare"
+  | "LockedClosingWithHold"
   | "LspFeeNotBelowAmount"
   | "MadeEnded"
   | "MadeWithoutAmount"
@@ -320,6 +323,47 @@ function feeOverShare(fields: Fields, at: string): { fee: Msat; maxShare: ShareP
   };
 }
 
+function closingHold(value: unknown, at: string): ClosingHold {
+  const fields = object(value, at);
+  const reason = string(present(fields, "reason", at), `${at}.reason`);
+  switch (reason) {
+    case "fee_over_limit": {
+      const estimate = rate(
+        present(fields, "estimate_sat_per_vb", at),
+        `${at}.estimate_sat_per_vb`,
+        "closing",
+        "estimate_sat_per_vb",
+      );
+      const limit = rate(
+        present(fields, "limit_sat_per_vb", at),
+        `${at}.limit_sat_per_vb`,
+        "closing",
+        "limit_sat_per_vb",
+      );
+      if (estimate <= limit) {
+        throw new DecodeError(
+          "FeeEstimateNotOverLimit",
+          `pending closing part has estimate (${estimate} sat/vB) not above limit (${limit} sat/vB)`,
+        );
+      }
+      return { reason, estimate, limit };
+    }
+    case "fee_over_share":
+      return {
+        reason,
+        fee: msat(present(fields, "fee_msat", at), `${at}.fee_msat`),
+        maxShare: share(present(fields, "max_share_percent", at), `${at}.max_share_percent`),
+      };
+    case "uneconomic":
+      return {
+        reason,
+        fee: msat(present(fields, "fee_msat", at), `${at}.fee_msat`),
+      };
+    default:
+      throw malformed(`${at}.reason`, "a reason of a closing hold");
+  }
+}
+
 function pendingPart(value: unknown, at: string): PendingPart {
   const fields = object(value, at);
   const amount = msat(present(fields, "amount_msat", at), `${at}.amount_msat`);
@@ -344,7 +388,19 @@ function pendingPart(value: unknown, at: string): PendingPart {
       if (channel === "") {
         throw new DecodeError("EmptyPendingChannelId", "pending closing part has an empty channel ID");
       }
-      return { reason, amount, channel, unlockHeight: optional(fields, "unlock_height", u32, at) };
+      const unlockHeight = optional(fields, "unlock_height", u32, at);
+      const held = optional(fields, "held", closingHold, at);
+      if (unlockHeight !== null && held !== null) {
+        throw new DecodeError(
+          "LockedClosingWithHold",
+          `pending closing part has both unlock_height (${unlockHeight}) and a sweep hold`,
+        );
+      }
+      const unlocks =
+        unlockHeight === null
+          ? { kind: "released" as const, held }
+          : { kind: "at_height" as const, height: unlockHeight };
+      return { reason, amount, channel, unlocks };
     }
     case "fee_over_limit":
       return { reason, amount, ...feeOverLimit(fields, at) };

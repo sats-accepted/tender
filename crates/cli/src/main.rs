@@ -32,7 +32,7 @@ use tender_core::balance::{
     CloseFundingNeeded, DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, PendingPart, SignedSplice,
     freshness,
 };
-use tender_core::closing::Unlocks;
+use tender_core::closing::{ClosingHold, Unlocks};
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::fee_rate::{FeePriority, SatPerKvb, SatPerVb};
 use tender_core::invoice::Paid;
@@ -2061,9 +2061,24 @@ fn described_pending(part: &PendingPart<String>) -> String {
             Unlocks::AtHeight(height) => {
                 format!("{amount} closing (channel {channel}, unlocks at block {height})")
             }
-            Unlocks::Released { held: _ } => {
+            Unlocks::Released { held: None } => {
                 format!("{amount} closing (channel {channel}, released)")
             }
+            Unlocks::Released {
+                held: Some(ClosingHold::FeeOverLimit { estimate, limit }),
+            } => format!(
+                "{amount} closing (channel {channel}, released, sweep held: estimate {estimate}, limit {limit})"
+            ),
+            Unlocks::Released {
+                held: Some(ClosingHold::FeeOverShare { fee, max_share }),
+            } => format!(
+                "{amount} closing (channel {channel}, released, sweep held: single-output fee {fee} over {max_share} limit)"
+            ),
+            Unlocks::Released {
+                held: Some(ClosingHold::Uneconomic { fee }),
+            } => format!(
+                "{amount} closing (channel {channel}, released, sweep held: uneconomic, single-output fee {fee})"
+            ),
         },
         PendingPart::FeeOverLimit {
             amount,
@@ -2726,18 +2741,51 @@ mod tests {
             }),
             "69000 msat below_fee (2 sat/vB)"
         );
-        let closing = |unlocks| PendingPart::Closing {
-            amount: Msat(40_000_000),
+        let closing = |amount, unlocks| PendingPart::Closing {
+            amount: Msat(amount),
             channel: "cc".to_string(),
             unlocks,
         };
         assert_eq!(
-            described_pending(&closing(Unlocks::AtHeight(144))),
+            described_pending(&closing(40_000_000, Unlocks::AtHeight(144))),
             "40000000 msat closing (channel cc, unlocks at block 144)"
         );
         assert_eq!(
-            described_pending(&closing(Unlocks::Released { held: None })),
+            described_pending(&closing(40_000_000, Unlocks::Released { held: None })),
             "40000000 msat closing (channel cc, released)"
+        );
+        assert_eq!(
+            described_pending(&closing(
+                40_000_000,
+                Unlocks::Released {
+                    held: Some(ClosingHold::FeeOverLimit {
+                        estimate: SatPerVb::new(50).unwrap(),
+                        limit: tender_core::fee_rate::MaxSweepFeeRate::default(),
+                    }),
+                }
+            )),
+            "40000000 msat closing (channel cc, released, sweep held: estimate 50 sat/vB, limit 25 sat/vB)"
+        );
+        assert_eq!(
+            described_pending(&closing(
+                4_000_000,
+                Unlocks::Released {
+                    held: Some(ClosingHold::FeeOverShare {
+                        fee: Msat(3_019_000),
+                        max_share: tender_core::closing::MaxSweepFeeShare::default(),
+                    }),
+                }
+            )),
+            "4000000 msat closing (channel cc, released, sweep held: single-output fee 3019000 msat over 30% limit)"
+        );
+        assert_eq!(
+            described_pending(&closing(
+                400_000,
+                Unlocks::Released {
+                    held: Some(ClosingHold::Uneconomic { fee: Msat(111_000) }),
+                }
+            )),
+            "400000 msat closing (channel cc, released, sweep held: uneconomic, single-output fee 111000 msat)"
         );
         assert_eq!(
             described_pending(&PendingPart::FeeOverLimit {

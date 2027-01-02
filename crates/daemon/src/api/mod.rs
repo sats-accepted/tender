@@ -25,11 +25,12 @@ use axum::routing::get;
 use axum::{Json, Router};
 use tender_api::time::rfc3339;
 use tender_api::{
-    Balance, CloseFundingNeeded, MsatString, Node, PendingPart as WirePendingPart, ProblemDetails,
+    Balance, CloseFundingNeeded, ClosingHold as WireClosingHold, MsatString, Node,
+    PendingPart as WirePendingPart, ProblemDetails,
 };
 use tender_node::bitcoin::Txid;
 use tender_node::{
-    BalanceReport, ChannelId, PaymentHash, PendingPart, SignedSplice, Unlocks, Wallet,
+    BalanceReport, ChannelId, ClosingHold, PaymentHash, PendingPart, SignedSplice, Unlocks, Wallet,
 };
 use tokio::sync::{mpsc, watch};
 use utoipa::OpenApi;
@@ -82,6 +83,22 @@ async fn node(State(served): State<Served>) -> Json<Node> {
     })
 }
 
+fn closing_hold_wire(hold: ClosingHold) -> WireClosingHold {
+    match hold {
+        ClosingHold::FeeOverLimit { estimate, limit } => WireClosingHold::FeeOverLimit {
+            estimate_sat_per_vb: estimate.get(),
+            limit_sat_per_vb: limit.0.get(),
+        },
+        ClosingHold::FeeOverShare { fee, max_share } => WireClosingHold::FeeOverShare {
+            fee_msat: MsatString(fee),
+            max_share_percent: max_share.percent(),
+        },
+        ClosingHold::Uneconomic { fee } => WireClosingHold::Uneconomic {
+            fee_msat: MsatString(fee),
+        },
+    }
+}
+
 fn pending_part_wire(part: &PendingPart<Txid, ChannelId, PaymentHash>) -> WirePendingPart {
     match *part {
         PendingPart::BelowDust {
@@ -101,14 +118,18 @@ fn pending_part_wire(part: &PendingPart<Txid, ChannelId, PaymentHash>) -> WirePe
             amount,
             channel,
             unlocks,
-        } => WirePendingPart::Closing {
-            amount_msat: MsatString(amount),
-            channel_id: channel.to_string(),
-            unlock_height: match unlocks {
-                Unlocks::AtHeight(height) => Some(height),
-                Unlocks::Released { held: _ } => None,
-            },
-        },
+        } => {
+            let (unlock_height, held) = match unlocks {
+                Unlocks::AtHeight(height) => (Some(height), None),
+                Unlocks::Released { held } => (None, held.map(closing_hold_wire)),
+            };
+            WirePendingPart::Closing {
+                amount_msat: MsatString(amount),
+                channel_id: channel.to_string(),
+                unlock_height,
+                held,
+            }
+        }
         PendingPart::FeeOverLimit {
             amount,
             estimate,
@@ -408,6 +429,7 @@ mod tests {
         for name in [
             "CloseChannelRequest",
             "CloseChannelResponse",
+            "ClosingHold",
             "CloseFundingNeeded",
             "CloseMode",
         ] {
@@ -602,16 +624,48 @@ mod tests {
     }
 
     #[test]
-    fn balance_wire_maps_active_pending_parts() {
-        use tender_node::Msat;
-        use tender_node::bitcoin::hashes::Hash as _;
+    fn balance_wire_maps_closing_holds() {
+        use tender_node::{MaxSweepFeeRate, MaxSweepFeeShare, Msat, SatPerVb};
 
-        let txid = Txid::from_byte_array([0x12; 32]);
-        let tx = txid.to_string();
         let msat = |v| MsatString(Msat(v));
-        for (unlocks, unlock_height) in [
-            (Unlocks::AtHeight(144), Some(144)),
-            (Unlocks::Released { held: None }, None),
+        for (unlocks, unlock_height, held) in [
+            (Unlocks::AtHeight(144), Some(144), None),
+            (Unlocks::Released { held: None }, None, None),
+            (
+                Unlocks::Released {
+                    held: Some(ClosingHold::FeeOverLimit {
+                        estimate: SatPerVb::new(50).unwrap(),
+                        limit: MaxSweepFeeRate::default(),
+                    }),
+                },
+                None,
+                Some(WireClosingHold::FeeOverLimit {
+                    estimate_sat_per_vb: 50,
+                    limit_sat_per_vb: 25,
+                }),
+            ),
+            (
+                Unlocks::Released {
+                    held: Some(ClosingHold::FeeOverShare {
+                        fee: Msat(3_019_000),
+                        max_share: MaxSweepFeeShare::default(),
+                    }),
+                },
+                None,
+                Some(WireClosingHold::FeeOverShare {
+                    fee_msat: msat(3_019_000),
+                    max_share_percent: 30,
+                }),
+            ),
+            (
+                Unlocks::Released {
+                    held: Some(ClosingHold::Uneconomic { fee: Msat(111_000) }),
+                },
+                None,
+                Some(WireClosingHold::Uneconomic {
+                    fee_msat: msat(111_000),
+                }),
+            ),
         ] {
             check_pending_part_wire(
                 PendingPart::Closing {
@@ -623,9 +677,20 @@ mod tests {
                     amount_msat: msat(10_000),
                     channel_id: "cc".repeat(32),
                     unlock_height,
+                    held,
                 },
             );
         }
+    }
+
+    #[test]
+    fn balance_wire_maps_active_pending_parts() {
+        use tender_node::Msat;
+        use tender_node::bitcoin::hashes::Hash as _;
+
+        let txid = Txid::from_byte_array([0x12; 32]);
+        let tx = txid.to_string();
+        let msat = |v| MsatString(Msat(v));
         check_pending_part_wire(
             PendingPart::IncomingPayment {
                 amount: Msat(10_000),

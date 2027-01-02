@@ -269,6 +269,26 @@ pub struct Address {
     pub qr: String,
 }
 
+/// Why a released closed-channel output is currently held from automatic sweeping (spec 03, The
+/// balance). When several released outputs of one channel are held, `fee_msat` is the largest
+/// standalone fee of any single held output on that channel.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ClosingHold {
+    FeeOverLimit {
+        estimate_sat_per_vb: u64,
+        limit_sat_per_vb: u64,
+    },
+    FeeOverShare {
+        fee_msat: MsatString,
+        max_share_percent: u8,
+    },
+    Uneconomic {
+        fee_msat: MsatString,
+    },
+}
+
 /// One part of `pending_msat`, tagged by its `reason` (spec 01, The API; spec 03, The balance).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -288,6 +308,10 @@ pub enum PendingPart {
         channel_id: String,
         /// The block that releases the funds, as LDK expects; null once they are.
         unlock_height: Option<u32>,
+        /// Present when `unlock_height` is null and the sweeper holds the output under policy or
+        /// economics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<ClosingHold>,
     },
     FeeOverLimit {
         amount_msat: MsatString,
@@ -1248,6 +1272,7 @@ mod tests {
                 amount_msat: msat(40_000_000),
                 channel_id: "cc".repeat(32),
                 unlock_height: Some(144),
+                held: None,
             },
             serde_json::json!({"reason": "closing", "amount_msat": "40000000", "channel_id": "cc".repeat(32), "unlock_height": 144}),
         );
@@ -1256,8 +1281,62 @@ mod tests {
                 amount_msat: msat(40_000_000),
                 channel_id: "cc".repeat(32),
                 unlock_height: None,
+                held: None,
             },
             serde_json::json!({"reason": "closing", "amount_msat": "40000000", "channel_id": "cc".repeat(32), "unlock_height": null}),
+        );
+        check(
+            PendingPart::Closing {
+                amount_msat: msat(40_000_000),
+                channel_id: "cc".repeat(32),
+                unlock_height: None,
+                held: Some(ClosingHold::FeeOverLimit {
+                    estimate_sat_per_vb: 50,
+                    limit_sat_per_vb: 25,
+                }),
+            },
+            serde_json::json!({
+                "reason": "closing",
+                "amount_msat": "40000000",
+                "channel_id": "cc".repeat(32),
+                "unlock_height": null,
+                "held": {"reason": "fee_over_limit", "estimate_sat_per_vb": 50, "limit_sat_per_vb": 25}
+            }),
+        );
+        check(
+            PendingPart::Closing {
+                amount_msat: msat(4_000_000),
+                channel_id: "cc".repeat(32),
+                unlock_height: None,
+                held: Some(ClosingHold::FeeOverShare {
+                    fee_msat: msat(3_019_000),
+                    max_share_percent: 30,
+                }),
+            },
+            serde_json::json!({
+                "reason": "closing",
+                "amount_msat": "4000000",
+                "channel_id": "cc".repeat(32),
+                "unlock_height": null,
+                "held": {"reason": "fee_over_share", "fee_msat": "3019000", "max_share_percent": 30}
+            }),
+        );
+        check(
+            PendingPart::Closing {
+                amount_msat: msat(400_000),
+                channel_id: "cc".repeat(32),
+                unlock_height: None,
+                held: Some(ClosingHold::Uneconomic {
+                    fee_msat: msat(111_000),
+                }),
+            },
+            serde_json::json!({
+                "reason": "closing",
+                "amount_msat": "400000",
+                "channel_id": "cc".repeat(32),
+                "unlock_height": null,
+                "held": {"reason": "uneconomic", "fee_msat": "111000"}
+            }),
         );
         check(
             PendingPart::FeeOverLimit {

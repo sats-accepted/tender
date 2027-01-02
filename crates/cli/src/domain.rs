@@ -17,9 +17,9 @@ use tender_api::{
 use tender_core::activity::{ActivityId, ActivityIdError, SignedMsat};
 use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{CloseFundingNeeded, PendingPart, SignedSplice};
-use tender_core::closing::Unlocks;
+use tender_core::closing::{ClosingHold, MaxSweepFeeShare, Unlocks};
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_core::fee_rate::{MaxSpliceInFeeRate, SatPerKvb, SatPerVb};
+use tender_core::fee_rate::{MaxSpliceInFeeRate, MaxSweepFeeRate, SatPerKvb, SatPerVb};
 use tender_core::invoice::Paid;
 use tender_core::lnurl::LnurlTarget;
 use tender_core::onchain_send::FeeSelection;
@@ -74,6 +74,8 @@ pub enum InvalidResponse {
     EventWithUnexpectedFailure { kind: &'static str, path: String },
     #[error("event {kind} for {path} carries an unexpected held part")]
     EventWithUnexpectedHeld { kind: &'static str, path: String },
+    #[error("pending closing part has estimate ({estimate}) not above limit ({limit})")]
+    FeeEstimateNotOverLimit { estimate: SatPerVb, limit: SatPerVb },
     #[error("channel {channel_id} names a funding txid or vout without the other")]
     HalfAFunding { channel_id: String },
     #[error("pending splicing part names a txid or confirmations without the other")]
@@ -92,6 +94,8 @@ pub enum InvalidResponse {
         path: String,
         payment_hash: Option<String>,
     },
+    #[error("pending closing part has both unlock_height ({unlock_height}) and a sweep hold")]
+    LockedClosingWithHold { unlock_height: u32 },
     #[error("invoice {payment_hash} names an LSP fee of {lsp_fee}, not below its amount {amount}")]
     LspFeeNotBelowAmount {
         payment_hash: String,
@@ -433,6 +437,45 @@ fn close_funding_from_wire(
     })
 }
 
+fn closing_hold_from_wire(hold: wire::ClosingHold) -> Result<ClosingHold, InvalidResponse> {
+    let rate = |value, field| {
+        SatPerVb::new(value).map_err(|_| InvalidResponse::InvalidFeeRate {
+            field,
+            reason: "closing",
+        })
+    };
+    match hold {
+        wire::ClosingHold::FeeOverLimit {
+            estimate_sat_per_vb,
+            limit_sat_per_vb,
+        } => {
+            let estimate = rate(estimate_sat_per_vb, "estimate_sat_per_vb")?;
+            let limit = rate(limit_sat_per_vb, "limit_sat_per_vb")?;
+            if estimate <= limit {
+                return Err(InvalidResponse::FeeEstimateNotOverLimit { estimate, limit });
+            }
+            Ok(ClosingHold::FeeOverLimit {
+                estimate,
+                limit: MaxSweepFeeRate(limit),
+            })
+        }
+        wire::ClosingHold::FeeOverShare {
+            fee_msat,
+            max_share_percent,
+        } => Ok(ClosingHold::FeeOverShare {
+            fee: fee_msat.0,
+            max_share: MaxSweepFeeShare::new(max_share_percent).map_err(|_| {
+                InvalidResponse::InvalidFeeShare {
+                    percent: max_share_percent,
+                }
+            })?,
+        }),
+        wire::ClosingHold::Uneconomic { fee_msat } => {
+            Ok(ClosingHold::Uneconomic { fee: fee_msat.0 })
+        }
+    }
+}
+
 #[expect(clippy::too_many_lines, reason = "one arm per kind of part")]
 fn pending_part_from_wire(part: wire::PendingPart) -> Result<PendingPart<String>, InvalidResponse> {
     let rate = |value, reason, field| {
@@ -459,14 +502,24 @@ fn pending_part_from_wire(part: wire::PendingPart) -> Result<PendingPart<String>
             amount_msat,
             channel_id,
             unlock_height,
+            held,
         } => {
             if channel_id.is_empty() {
                 return Err(InvalidResponse::EmptyPendingChannelId);
             }
+            let unlocks = match (unlock_height, held) {
+                (Some(unlock_height), Some(_)) => {
+                    return Err(InvalidResponse::LockedClosingWithHold { unlock_height });
+                }
+                (Some(height), None) => Unlocks::AtHeight(height),
+                (None, held) => Unlocks::Released {
+                    held: held.map(closing_hold_from_wire).transpose()?,
+                },
+            };
             Ok(PendingPart::Closing {
                 amount: amount_msat.0,
                 channel: channel_id,
-                unlocks: unlock_height.map_or(Unlocks::Released { held: None }, Unlocks::AtHeight),
+                unlocks,
             })
         }
         wire::PendingPart::FeeOverLimit {
@@ -2361,6 +2414,86 @@ mod tests {
         assert_eq!(
             parse(
                 r#"{"reason":"fee_over_share","amount_msat":"1000","fee_msat":"400","max_share_percent":100}"#
+            ),
+            Err(InvalidResponse::InvalidFeeShare { percent: 100 })
+        );
+    }
+
+    #[test]
+    fn closing_holds_decode_and_reject_impossible_wire_combinations() {
+        let parse = |part: &str| {
+            let raw: wire::Balance = serde_json::from_str(&format!(
+                r#"{{"spendable_msat":"0","pending_msat":"1000","pending":[{part}],"uncounted":false,"synced_at":null}}"#
+            ))
+            .unwrap();
+            Balance::try_from(raw).map(|balance| balance.pending_parts)
+        };
+
+        for (held_json, expected) in [
+            (
+                r#"{"reason":"fee_over_limit","estimate_sat_per_vb":40,"limit_sat_per_vb":25}"#,
+                ClosingHold::FeeOverLimit {
+                    estimate: SatPerVb::new(40).unwrap(),
+                    limit: MaxSweepFeeRate(SatPerVb::new(25).unwrap()),
+                },
+            ),
+            (
+                r#"{"reason":"fee_over_share","fee_msat":"500000","max_share_percent":30}"#,
+                ClosingHold::FeeOverShare {
+                    fee: Msat(500_000),
+                    max_share: MaxSweepFeeShare::new(30).unwrap(),
+                },
+            ),
+            (
+                r#"{"reason":"uneconomic","fee_msat":"1200000"}"#,
+                ClosingHold::Uneconomic {
+                    fee: Msat(1_200_000),
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse(&format!(
+                    r#"{{"reason":"closing","amount_msat":"1000","channel_id":"cc","unlock_height":null,"held":{held_json}}}"#
+                )),
+                Ok(vec![PendingPart::Closing {
+                    amount: Msat(1_000),
+                    channel: "cc".to_string(),
+                    unlocks: Unlocks::Released {
+                        held: Some(expected),
+                    },
+                }])
+            );
+        }
+
+        assert_eq!(
+            parse(
+                r#"{"reason":"closing","amount_msat":"1000","channel_id":"cc","unlock_height":144,"held":{"reason":"uneconomic","fee_msat":"1200000"}}"#
+            ),
+            Err(InvalidResponse::LockedClosingWithHold { unlock_height: 144 })
+        );
+        for (estimate, limit) in [(25_u64, 25_u64), (20, 25)] {
+            assert_eq!(
+                parse(&format!(
+                    r#"{{"reason":"closing","amount_msat":"1000","channel_id":"cc","unlock_height":null,"held":{{"reason":"fee_over_limit","estimate_sat_per_vb":{estimate},"limit_sat_per_vb":{limit}}}}}"#
+                )),
+                Err(InvalidResponse::FeeEstimateNotOverLimit {
+                    estimate: SatPerVb::new(estimate).unwrap(),
+                    limit: SatPerVb::new(limit).unwrap(),
+                })
+            );
+        }
+        assert_eq!(
+            parse(
+                r#"{"reason":"closing","amount_msat":"1000","channel_id":"cc","unlock_height":null,"held":{"reason":"fee_over_limit","estimate_sat_per_vb":0,"limit_sat_per_vb":25}}"#
+            ),
+            Err(InvalidResponse::InvalidFeeRate {
+                field: "estimate_sat_per_vb",
+                reason: "closing",
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"reason":"closing","amount_msat":"1000","channel_id":"cc","unlock_height":null,"held":{"reason":"fee_over_share","fee_msat":"500","max_share_percent":100}}"#
             ),
             Err(InvalidResponse::InvalidFeeShare { percent: 100 })
         );

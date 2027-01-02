@@ -61,10 +61,23 @@ export function pending(part: PendingPart): string {
       return `${amount}: its splice-in would add ${formatted(part.added)}, under the dust limit of ${formatted(part.limit)}`;
     case "below_fee":
       return `${amount}: coins each worth at most their own input fee at ${part.rate} sat/vB`;
-    case "closing":
-      return part.unlockHeight === null
-        ? `${amount}: from closed channel ${part.channel}, released and to be swept on chain`
-        : `${amount}: from closed channel ${part.channel}, locked until block ${part.unlockHeight}`;
+    case "closing": {
+      if (part.unlocks.kind === "at_height") {
+        return `${amount}: from closed channel ${part.channel}, locked until block ${part.unlocks.height}`;
+      }
+      const { held } = part.unlocks;
+      if (held === null) {
+        return `${amount}: from closed channel ${part.channel}, released and to be swept on chain`;
+      }
+      switch (held.reason) {
+        case "fee_over_limit":
+          return `${amount}: still yours, from closed channel ${part.channel}; waiting for lower network fees (estimate ${held.estimate} sat/vB, limit ${held.limit} sat/vB). No action needed; it moves automatically.`;
+        case "fee_over_share":
+          return `${amount}: still yours, from closed channel ${part.channel}; waiting for lower network fees (single-output sweep fee ${formatted(held.fee)} exceeds ${held.maxShare}% limit). No action needed; it moves automatically.`;
+        case "uneconomic":
+          return `${amount}: still yours, from closed channel ${part.channel}; too small to move at current fees (single-output sweep fee ${formatted(held.fee)}). It moves if fees fall enough.`;
+      }
+    }
     case "fee_over_limit":
       return `${amount}: held, as the fee estimate of ${part.estimate} sat/vB is over the limit of ${part.limit} sat/vB`;
     case "fee_over_share":

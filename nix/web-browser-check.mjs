@@ -869,7 +869,7 @@ describe("web page DOM and event wiring", () => {
       await bridge.waitForBalanceCount(2);
       assert.equal(bridge.balanceCount, 2, "expected initial load and stream-open reread before first SSE event");
       await page.waitFor(
-        `document.getElementById("content").textContent.includes("383 sat pending")`,
+        `document.getElementById("content").textContent.includes("44783 sat pending")`,
         "initial balance rendered",
       );
 

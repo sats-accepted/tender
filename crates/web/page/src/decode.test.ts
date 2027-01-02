@@ -40,7 +40,7 @@ test("every fixture tender-api serializes decodes", () => {
   assert.deepEqual(decode.address(fixture("address")), { address: "bcrt1qfixtureaddress", qr: "bitcoin:BCRT1QFIXTUREADDRESS" });
   const [full, first] = (fixture("balance") as unknown[]).map(decode.balance);
   assert.equal(full?.spendable, 18_446_744_073_709_551_615n);
-  assert.equal(full?.parts.length, 13);
+  assert.equal(full?.parts.length, 16);
   assert.deepEqual(full?.closeNeedsCoins, { min: 546_000n, recommended: 1_200_000n, unconfirmed: 0n });
   assert.equal(first?.closeNeedsCoins, null);
   assert.deepEqual(
@@ -48,6 +48,9 @@ test("every fixture tender-api serializes decodes", () => {
     [
       "below_dust",
       "below_fee",
+      "closing",
+      "closing",
+      "closing",
       "closing",
       "closing",
       "fee_over_limit",
@@ -59,6 +62,16 @@ test("every fixture tender-api serializes decodes", () => {
       "splicing",
       "unconfirmed",
       "waiting",
+    ],
+  );
+  assert.deepEqual(
+    full?.parts.flatMap((part) => (part.reason === "closing" ? [part.unlocks] : [])),
+    [
+      { kind: "at_height", height: 144 },
+      { kind: "released", held: null },
+      { kind: "released", held: { reason: "fee_over_limit", estimate: 50, limit: 25 } },
+      { kind: "released", held: { reason: "fee_over_share", fee: 3_019_000n, maxShare: 30 } },
+      { kind: "released", held: { reason: "uneconomic", fee: 111_000n } },
     ],
   );
   assert.deepEqual([first?.syncedAt, first?.onchainSyncedAt], [null, null]);
@@ -180,11 +193,13 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
   EventWithUnexpectedClose: true,
   EventWithUnexpectedFailure: true,
   EventWithUnexpectedHeld: true,
+  FeeEstimateNotOverLimit: true,
   HalfAFunding: true,
   HalfSignedSplice: true,
   InvalidBumpId: true,
   InvalidFeeRate: true,
   InvalidFeeShare: true,
+  LockedClosingWithHold: true,
   LspFeeNotBelowAmount: true,
   MadeEnded: true,
   MadeWithoutAmount: true,
@@ -238,7 +253,7 @@ test("each invariant's fixture is refused with its own error", () => {
     preflight: decode.preflight,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 100);
+  assert.equal(invalid.length, 102);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];

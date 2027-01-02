@@ -12,9 +12,9 @@ use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
     DataDir, EsploraLimits, EsploraUrl, LightningSyncInterval, LogSink, Lsp, MaxCloseFeeRate,
-    MaxOnchainSendFeeRate, MaxSpliceInFeeRate, MaxSpliceInFeeShare, NetworkDir,
-    NetworkGraphCapacity, OnchainSyncInterval, PublicKey, RgsUrl, Settings, SocketAddress,
-    StuckSendAfter, ToSelfDelay,
+    MaxOnchainSendFeeRate, MaxSpliceInFeeRate, MaxSpliceInFeeShare, MaxSweepFeeRate,
+    MaxSweepFeeShare, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, PublicKey, RgsUrl,
+    Settings, SocketAddress, StuckSendAfter, ToSelfDelay,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -160,6 +160,17 @@ pub struct Config {
     /// [default: 30]
     #[arg(long, env = "TENDER_MAX_SPLICE_IN_FEE_PERCENT")]
     max_splice_in_fee_percent: Option<MaxSpliceInFeeShare>,
+    /// The highest on-chain fee rate automatic closed-channel sweeps pay, in whole sat/vB; also
+    /// caps fee bumps of a broadcast sweep. A sweep over the limit waits for fees to fall rather
+    /// than paying; raising the limit takes a restart [default: 25]
+    #[arg(long, env = "TENDER_MAX_SWEEP_FEE_RATE_SAT_PER_VB")]
+    max_sweep_fee_rate_sat_per_vb: Option<MaxSweepFeeRate>,
+    /// The largest share of a new closed-channel sweep's input value its fee may take, in whole
+    /// percent (1..=99); applies only to new sweeps, not fee bumps of a broadcast sweep. A sweep
+    /// over the limit waits for fees to fall rather than paying; raising the limit takes a restart
+    /// [default: 30]
+    #[arg(long, env = "TENDER_MAX_SWEEP_FEE_PERCENT")]
+    max_sweep_fee_percent: Option<MaxSweepFeeShare>,
     /// The highest fee rate the wallet's own force-close and its claims pay, in whole sat/vB
     /// [default: 25]
     #[arg(long, env = "TENDER_MAX_CLOSE_FEE_RATE_SAT_PER_VB")]
@@ -268,8 +279,8 @@ impl Config {
                     .max_onchain_send_fee_rate_sat_per_vb
                     .unwrap_or_default(),
                 max_splice_in_fee_share: self.max_splice_in_fee_percent.unwrap_or_default(),
-                max_sweep_fee_rate: tender_node::MaxSweepFeeRate::default(),
-                max_sweep_fee_share: tender_node::MaxSweepFeeShare::default(),
+                max_sweep_fee_rate: self.max_sweep_fee_rate_sat_per_vb.unwrap_or_default(),
+                max_sweep_fee_share: self.max_sweep_fee_percent.unwrap_or_default(),
                 max_close_fee_rate: self.max_close_fee_rate_sat_per_vb.unwrap_or_default(),
                 allow_close_fee_above_limit: self.allow_close_fee_above_limit,
                 max_activity_entries: tender_node::MaxActivityEntries::default(),
@@ -341,6 +352,8 @@ mod tests {
             "--max-splice-in-fee-rate-sat-per-vb=12",
             "--max-onchain-send-fee-rate-sat-per-vb=9",
             "--max-splice-in-fee-percent=15",
+            "--max-sweep-fee-rate-sat-per-vb=30",
+            "--max-sweep-fee-percent=20",
             "--max-close-fee-rate-sat-per-vb=40",
             "--no-close-fee-above-limit",
             "--stuck-send-after-secs=90",
@@ -382,8 +395,8 @@ mod tests {
                 max_splice_in_fee_rate: "12".parse().unwrap(),
                 max_onchain_send_fee_rate: "9".parse().unwrap(),
                 max_splice_in_fee_share: "15".parse().unwrap(),
-                max_sweep_fee_rate: tender_node::MaxSweepFeeRate::default(),
-                max_sweep_fee_share: tender_node::MaxSweepFeeShare::default(),
+                max_sweep_fee_rate: "30".parse().unwrap(),
+                max_sweep_fee_share: "20".parse().unwrap(),
                 max_close_fee_rate: "40".parse().unwrap(),
                 allow_close_fee_above_limit: false,
                 max_activity_entries: tender_node::MaxActivityEntries::default(),
@@ -712,6 +725,14 @@ mod tests {
             MaxSpliceInFeeShare::default()
         );
         assert_eq!(
+            defaults.settings.max_sweep_fee_rate,
+            MaxSweepFeeRate::default()
+        );
+        assert_eq!(
+            defaults.settings.max_sweep_fee_share,
+            MaxSweepFeeShare::default()
+        );
+        assert_eq!(
             defaults.settings.stuck_send_after,
             StuckSendAfter(Duration::from_secs(60))
         );
@@ -724,6 +745,11 @@ mod tests {
             "--max-splice-in-fee-percent=0",
             "--max-splice-in-fee-percent=100",
             "--max-splice-in-fee-percent=30%",
+            "--max-sweep-fee-rate-sat-per-vb=0",
+            "--max-sweep-fee-rate-sat-per-vb=1.5",
+            "--max-sweep-fee-percent=0",
+            "--max-sweep-fee-percent=100",
+            "--max-sweep-fee-percent=30%",
             "--stuck-send-after-secs=1.5",
         ] {
             let mut args = required();
@@ -739,6 +765,8 @@ mod tests {
 
     const LIMIT_VAR: &str = "TENDER_MAX_CLOSE_FEE_RATE_SAT_PER_VB";
     const ALLOW_VAR: &str = "TENDER_ALLOW_CLOSE_FEE_ABOVE_LIMIT";
+    const SWEEP_RATE_VAR: &str = "TENDER_MAX_SWEEP_FEE_RATE_SAT_PER_VB";
+    const SWEEP_SHARE_VAR: &str = "TENDER_MAX_SWEEP_FEE_PERCENT";
     const CHILD_FLAGS: &str = "TENDERD_TEST_FLAGS";
     const LIGHTNING_VAR: &str = "TENDER_LIGHTNING_SYNC_INTERVAL_SECS";
 
@@ -778,6 +806,8 @@ mod tests {
             .args(["--ignored", "--nocapture"])
             .env_remove(LIMIT_VAR)
             .env_remove(ALLOW_VAR)
+            .env_remove(SWEEP_RATE_VAR)
+            .env_remove(SWEEP_SHARE_VAR)
             .env_remove(LIGHTNING_VAR)
             .envs(vars.iter().copied())
             .env(CHILD_FLAGS, flags)
@@ -882,5 +912,65 @@ mod tests {
             removed.get_env(),
             Some("TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB".as_ref())
         );
+    }
+
+    fn sweep_fee_settings(flags: &[&str]) -> Result<(String, String), ErrorKind> {
+        let mut args = required();
+        args.extend(flags.iter().map(ToString::to_string));
+        args.push("--socket=/run/tenderd.sock".to_string());
+        let config = parsed(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            .map_err(|error| error.kind())?;
+        let settings = config.daemon(None).unwrap().settings;
+        Ok((
+            settings.max_sweep_fee_rate.to_string(),
+            settings.max_sweep_fee_share.to_string(),
+        ))
+    }
+
+    #[test]
+    #[ignore = "run by sweep_fee_settings_under in a process of its own"]
+    fn print_sweep_fee_settings() {
+        use std::io::Write;
+
+        let flags = std::env::var(CHILD_FLAGS).unwrap_or_default();
+        let flags: Vec<&str> = flags.split_whitespace().collect();
+        let settings = sweep_fee_settings(&flags);
+        writeln!(std::io::stdout(), "sweep fee: {settings:?}").unwrap();
+    }
+
+    fn sweep_fee_settings_under(vars: &[(&str, &str)], flags: &str) -> String {
+        printed_under("print_sweep_fee_settings", "sweep fee: ", vars, flags)
+    }
+
+    #[test]
+    fn sweep_fee_variables_set_and_validate_limits() {
+        assert_eq!(
+            sweep_fee_settings_under(&[], ""),
+            r#"Ok(("25 sat/vB", "30%"))"#
+        );
+        assert_eq!(
+            sweep_fee_settings_under(&[(SWEEP_RATE_VAR, "40"), (SWEEP_SHARE_VAR, "15")], ""),
+            r#"Ok(("40 sat/vB", "15%"))"#
+        );
+        assert_eq!(
+            sweep_fee_settings_under(
+                &[(SWEEP_RATE_VAR, "40"), (SWEEP_SHARE_VAR, "15")],
+                "--max-sweep-fee-rate-sat-per-vb=50 --max-sweep-fee-percent=20",
+            ),
+            r#"Ok(("50 sat/vB", "20%"))"#
+        );
+        for var in [
+            (SWEEP_RATE_VAR, "0"),
+            (SWEEP_RATE_VAR, "1.5"),
+            (SWEEP_SHARE_VAR, "0"),
+            (SWEEP_SHARE_VAR, "100"),
+            (SWEEP_SHARE_VAR, "30%"),
+        ] {
+            assert_eq!(
+                sweep_fee_settings_under(&[var], ""),
+                "Err(ValueValidation)",
+                "{var:?}"
+            );
+        }
     }
 }

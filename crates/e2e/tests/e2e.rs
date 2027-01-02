@@ -1346,6 +1346,7 @@ fn assert_the_close_confirms(
             )),
             channel_id: channel.channel_id,
             unlock_height: Some(confirmed + TO_SELF_DELAY - 1),
+            held: None,
         }]
     );
     Ok(())

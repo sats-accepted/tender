@@ -35,6 +35,15 @@ export interface SignedSplice {
   readonly confirmations: number;
 }
 
+export type ClosingHold =
+  | { readonly reason: "fee_over_limit"; readonly estimate: SatPerVb; readonly limit: SatPerVb }
+  | { readonly reason: "fee_over_share"; readonly fee: Msat; readonly maxShare: SharePercent }
+  | { readonly reason: "uneconomic"; readonly fee: Msat };
+
+export type ClosingUnlocks =
+  | { readonly kind: "at_height"; readonly height: number }
+  | { readonly kind: "released"; readonly held: ClosingHold | null };
+
 export type PendingPart =
   | { readonly reason: "below_dust"; readonly amount: Msat; readonly added: Msat; readonly limit: Msat }
   | { readonly reason: "below_fee"; readonly amount: Msat; readonly rate: SatPerVb }
@@ -42,8 +51,7 @@ export type PendingPart =
       readonly reason: "closing";
       readonly amount: Msat;
       readonly channel: string;
-      /** The block that releases the funds, as LDK expects; null once they are. */
-      readonly unlockHeight: number | null;
+      readonly unlocks: ClosingUnlocks;
     }
   | {
       readonly reason: "fee_over_limit";

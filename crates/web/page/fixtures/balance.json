@@ -1,7 +1,7 @@
 [
   {
     "spendable_msat": "18446744073709551615",
-    "pending_msat": "383000",
+    "pending_msat": "44783000",
     "pending": [
       {
         "reason": "below_dust",
@@ -25,6 +25,38 @@
         "amount_msat": "4000",
         "channel_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "unlock_height": null
+      },
+      {
+        "reason": "closing",
+        "amount_msat": "40000000",
+        "channel_id": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+        "unlock_height": null,
+        "held": {
+          "reason": "fee_over_limit",
+          "estimate_sat_per_vb": 50,
+          "limit_sat_per_vb": 25
+        }
+      },
+      {
+        "reason": "closing",
+        "amount_msat": "4000000",
+        "channel_id": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+        "unlock_height": null,
+        "held": {
+          "reason": "fee_over_share",
+          "fee_msat": "3019000",
+          "max_share_percent": 30
+        }
+      },
+      {
+        "reason": "closing",
+        "amount_msat": "400000",
+        "channel_id": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+        "unlock_height": null,
+        "held": {
+          "reason": "uneconomic",
+          "fee_msat": "111000"
+        }
       },
       {
         "reason": "fee_over_limit",

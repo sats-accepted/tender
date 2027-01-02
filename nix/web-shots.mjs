@@ -123,7 +123,8 @@ const server = createServer((req, res) => {
 
 const STATES = [
   ["session", "/?open=0"],
-  ["balance", "/?open=1#/balance"],
+  // Taller on mobile, so the held-sweep closing parts stay in the shot.
+  ["balance", "/?open=1#/balance", { mobile: "390,1500" }],
   ["receive", "/?open=1#/receive"],
   ["send", "/?open=1#/send"],
   ["address", "/?open=1#/address"],

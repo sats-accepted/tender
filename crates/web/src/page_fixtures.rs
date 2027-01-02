@@ -12,14 +12,15 @@ use tender_api::{
     ActivityCheckpoint, ActivityCloseState, ActivityClosingType, ActivityEntry, ActivityKind,
     ActivityPage, ActivityPageItem, ActivitySpliceState, ActivityStatus, ActivityTxState, Address,
     Balance, Changed, Channel, ChannelState, Channels, CloseChannelResponse, CloseFundingNeeded,
-    CloseMode, Commitments, EVENT_CHANNEL_CLOSED, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID,
-    EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED, EVENT_NAMES, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
-    EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
-    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED,
-    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED,
-    EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee,
-    FeePriority, HeldPart, Invoice, InvoiceState, Lagged, LeftOutCoins, LnurlInvoice, MsatString,
-    Node, OnchainPayment, OnchainPaymentPreflight, OnchainPaymentSource, OnchainPaymentState,
+    CloseMode, ClosingHold, Commitments, EVENT_CHANNEL_CLOSED, EVENT_INVOICE_EXPIRED,
+    EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED, EVENT_NAMES,
+    EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+    EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
+    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
+    EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
+    EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, FeePriority, HeldPart, Invoice,
+    InvoiceState, Lagged, LeftOutCoins, LnurlInvoice, MsatString, Node, OnchainPayment,
+    OnchainPaymentPreflight, OnchainPaymentSource, OnchainPaymentState,
     OnchainPaymentTierPreflight, OnchainTierOutcome, OnchainTierQuote, OnchainTierSource, Payment,
     PaymentPreflight, PaymentState, PendingPart, PreflightAttempt, PreflightFit, ProblemDetails,
     RoutingFeeEstimate, SignedMsatString,
@@ -74,8 +75,51 @@ fn covers<T>(samples: &[T], arm: fn(&T) -> usize, arms: usize) {
     assert_eq!(reached, (0..arms).collect::<Vec<_>>());
 }
 
+fn closing_pending_parts() -> [PendingPart; 5] {
+    [
+        PendingPart::Closing {
+            amount_msat: msat(3_000),
+            channel_id: hash("cc"),
+            unlock_height: Some(144),
+            held: None,
+        },
+        PendingPart::Closing {
+            amount_msat: msat(4_000),
+            channel_id: hash("dd"),
+            unlock_height: None,
+            held: None,
+        },
+        PendingPart::Closing {
+            amount_msat: msat(40_000_000),
+            channel_id: hash("d1"),
+            unlock_height: None,
+            held: Some(ClosingHold::FeeOverLimit {
+                estimate_sat_per_vb: 50,
+                limit_sat_per_vb: 25,
+            }),
+        },
+        PendingPart::Closing {
+            amount_msat: msat(4_000_000),
+            channel_id: hash("d2"),
+            unlock_height: None,
+            held: Some(ClosingHold::FeeOverShare {
+                fee_msat: msat(3_019_000),
+                max_share_percent: 30,
+            }),
+        },
+        PendingPart::Closing {
+            amount_msat: msat(400_000),
+            channel_id: hash("d3"),
+            unlock_height: None,
+            held: Some(ClosingHold::Uneconomic {
+                fee_msat: msat(111_000),
+            }),
+        },
+    ]
+}
+
 fn pending_parts() -> Vec<PendingPart> {
-    let parts = vec![
+    let mut parts = vec![
         PendingPart::BelowDust {
             amount_msat: msat(1_000),
             added_msat: msat(2_000),
@@ -85,16 +129,9 @@ fn pending_parts() -> Vec<PendingPart> {
             amount_msat: msat(5_000),
             fee_rate_sat_per_vb: 2,
         },
-        PendingPart::Closing {
-            amount_msat: msat(3_000),
-            channel_id: hash("cc"),
-            unlock_height: Some(144),
-        },
-        PendingPart::Closing {
-            amount_msat: msat(4_000),
-            channel_id: hash("dd"),
-            unlock_height: None,
-        },
+    ];
+    parts.extend(closing_pending_parts());
+    parts.extend([
         PendingPart::FeeOverLimit {
             amount_msat: msat(100_000),
             estimate_sat_per_vb: 60,
@@ -133,7 +170,7 @@ fn pending_parts() -> Vec<PendingPart> {
         PendingPart::Waiting {
             amount_msat: msat(12_000),
         },
-    ];
+    ]);
     covers(
         &parts,
         |part| match part {
@@ -150,6 +187,24 @@ fn pending_parts() -> Vec<PendingPart> {
             PendingPart::Waiting { .. } => 10,
         },
         11,
+    );
+    let closing_holds: Vec<ClosingHold> = parts
+        .iter()
+        .filter_map(|part| match *part {
+            PendingPart::Closing {
+                held: Some(hold), ..
+            } => Some(hold),
+            _ => None,
+        })
+        .collect();
+    covers(
+        &closing_holds,
+        |hold| match hold {
+            ClosingHold::FeeOverLimit { .. } => 0,
+            ClosingHold::FeeOverShare { .. } => 1,
+            ClosingHold::Uneconomic { .. } => 2,
+        },
+        3,
     );
     parts
 }
@@ -1401,6 +1456,20 @@ fn invalid_balances() -> Vec<Value> {
         }),
         edited("InvalidFeeShare", &|b| {
             b["pending"][share]["max_share_percent"] = json!(100);
+        }),
+        edited("LockedClosingWithHold", &|b| {
+            b["pending"][closing]["held"] = json!({
+                "reason": "uneconomic",
+                "fee_msat": "111000"
+            });
+        }),
+        edited("FeeEstimateNotOverLimit", &|b| {
+            b["pending"][closing]["unlock_height"] = Value::Null;
+            b["pending"][closing]["held"] = json!({
+                "reason": "fee_over_limit",
+                "estimate_sat_per_vb": 25,
+                "limit_sat_per_vb": 25
+            });
         }),
         edited("Malformed", &|b| b["spendable_msat"] = json!(" 12")),
         edited("Malformed", &|b| {

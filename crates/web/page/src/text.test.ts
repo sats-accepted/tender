@@ -33,8 +33,41 @@ test("each pending part says its amount and why it is not spendable yet", () => 
   const parts: [PendingPart, string][] = [
     [{ reason: "below_dust", amount: sat(766), added: sat(545), limit: sat(546) }, "766 sat: its splice-in would add 545 sat, under the dust limit of 546 sat"],
     [{ reason: "below_fee", amount: sat(69), rate: 2 as SatPerVb }, "69 sat: coins each worth at most their own input fee at 2 sat/vB"],
-    [{ reason: "closing", amount: sat(8), channel: "cc", unlockHeight: 144 }, "8 sat: from closed channel cc, locked until block 144"],
-    [{ reason: "closing", amount: sat(8), channel: "cc", unlockHeight: null }, "8 sat: from closed channel cc, released and to be swept on chain"],
+    [
+      { reason: "closing", amount: sat(8), channel: "cc", unlocks: { kind: "at_height", height: 144 } },
+      "8 sat: from closed channel cc, locked until block 144",
+    ],
+    [
+      { reason: "closing", amount: sat(8), channel: "cc", unlocks: { kind: "released", held: null } },
+      "8 sat: from closed channel cc, released and to be swept on chain",
+    ],
+    [
+      {
+        reason: "closing",
+        amount: sat(40_000),
+        channel: "cc",
+        unlocks: { kind: "released", held: { reason: "fee_over_limit", estimate: 40 as SatPerVb, limit: 25 as SatPerVb } },
+      },
+      "40000 sat: still yours, from closed channel cc; waiting for lower network fees (estimate 40 sat/vB, limit 25 sat/vB). No action needed; it moves automatically.",
+    ],
+    [
+      {
+        reason: "closing",
+        amount: sat(4_000),
+        channel: "cc",
+        unlocks: { kind: "released", held: { reason: "fee_over_share", fee: sat(1_500), maxShare: 30 as SharePercent } },
+      },
+      "4000 sat: still yours, from closed channel cc; waiting for lower network fees (single-output sweep fee 1500 sat exceeds 30% limit). No action needed; it moves automatically.",
+    ],
+    [
+      {
+        reason: "closing",
+        amount: sat(400),
+        channel: "cc",
+        unlocks: { kind: "released", held: { reason: "uneconomic", fee: sat(500) } },
+      },
+      "400 sat: still yours, from closed channel cc; too small to move at current fees (single-output sweep fee 500 sat). It moves if fees fall enough.",
+    ],
     [
       { reason: "fee_over_limit", amount: sat(100), estimate: 26 as SatPerVb, limit: 25 as SatPerVb },
       "100 sat: held, as the fee estimate of 26 sat/vB is over the limit of 25 sat/vB",

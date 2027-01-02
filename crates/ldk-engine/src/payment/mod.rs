@@ -9,8 +9,10 @@
 
 pub(crate) mod attempt;
 mod bolt11;
+pub(crate) mod hash_index;
 pub(crate) mod inbound_hash_index;
 mod metadata;
+pub mod migration;
 mod onchain;
 pub(crate) mod reservation;
 pub(crate) mod store;
@@ -18,6 +20,7 @@ pub(crate) mod tombstone;
 pub(crate) mod validate;
 
 pub use bolt11::Bolt11Payment;
+pub use hash_index::PaymentHashLookup;
 pub use inbound_hash_index::{InboundPaymentBatchItem, InboundPaymentLookup};
 pub(crate) use metadata::PaymentMetadata;
 pub use onchain::{

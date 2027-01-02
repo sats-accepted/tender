@@ -222,16 +222,13 @@ fn write_payment_details_tlv<W: lightning::util::ser::Writer>(
 fn read_payment_details_tlv<R: lightning::io::Read>(
     reader: &mut R,
 ) -> Result<StoredPaymentDetails, DecodeError> {
-    let unix_time_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::from_secs(0))
-        .as_secs();
     _init_and_read_len_prefixed_tlv_fields!(reader, {
         (0, id, required), // Used to be `hash`
         (2, preimage, required),
         (3, kind_opt, option),
         (4, secret, required),
-        (5, latest_update_timestamp, (default_value, unix_time_secs)),
+        // Not the clock: a resumed migration must encode the same bytes again.
+        (5, latest_update_timestamp, (default_value, 0u64)),
         (6, amount_msat, required),
         (7, fee_paid_msat, option),
         (8, direction, required),
@@ -1347,6 +1344,14 @@ impl PaymentKind {
             | Self::Bolt12Offer { .. }
             | Self::Bolt12Refund { .. }
             | Self::Spontaneous { .. } => true,
+        }
+    }
+
+    pub(crate) fn payment_hash(&self) -> Option<PaymentHash> {
+        match self {
+            Self::Bolt11 { hash, .. } | Self::Spontaneous { hash, .. } => Some(*hash),
+            Self::Bolt12Offer { hash, .. } | Self::Bolt12Refund { hash, .. } => *hash,
+            Self::Onchain { .. } => None,
         }
     }
 }

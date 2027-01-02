@@ -2373,4 +2373,82 @@ mod batch_tests {
             put(&store, MANAGER, b"still-open").await.unwrap();
         }
     }
+
+    #[tokio::test]
+    async fn write_batch_unpins_schema_and_migration_and_reopens_cleanly() {
+        let server = MockVss::start();
+        let cell = MemoryCell::new(&server);
+        let schema: Path = ("tender", "", "schema_version");
+        let migration: Path = ("tender", "", "migration");
+
+        // Seed v6 + active migration marker, then drop and reopen so both keys are pinned.
+        {
+            let store = start(&server, Some(&cell));
+            put(&store, schema, b"v6").await.unwrap();
+            put(&store, migration, b"m6to7").await.unwrap();
+            store.release_if_quiescent(true).await.unwrap();
+        }
+
+        {
+            let store = restart(&server, Some(&cell));
+            assert_eq!(get(&store, schema).await.unwrap(), b"v6");
+            assert_eq!(get(&store, migration).await.unwrap(), b"m6to7");
+
+            let puts_before = server.count("/putObjects");
+            let seq_before = cell.seq();
+            BatchKVStore::write_batch(
+                &store,
+                vec![batch_put(schema, b"v7"), batch_remove(migration)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(server.count("/putObjects"), puts_before + 1);
+            assert_eq!(cell.seq(), seq_before + 1);
+
+            // Immediate same-session reads must observe unpinned post-batch state.
+            assert_eq!(get(&store, schema).await.unwrap(), b"v7");
+            let err = get(&store, migration).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::NotFound);
+            store.release_if_quiescent(true).await.unwrap();
+        }
+
+        // Reopen with the same FreshnessCell and verify manifest + pinned keys agree.
+        let reopened = restart(&server, Some(&cell));
+        assert_eq!(get(&reopened, schema).await.unwrap(), b"v7");
+        let err = get(&reopened, migration).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn non_money_onchain_tx_records_batch_preserves_order_with_zero_cell_churn() {
+        let server = MockVss::start();
+        let cell = MemoryCell::new(&server);
+        let store = start(&server, Some(&cell));
+
+        let seq_before = cell.seq();
+        let puts_before = server.count("/putObjects");
+        let ops = vec![
+            batch_put(("onchain_tx_records", "", "z_tx"), b"tx3"),
+            batch_put(("onchain_tx_records", "", "a_tx"), b"tx1"),
+            batch_put(("onchain_tx_records", "", "m_tx"), b"tx2"),
+        ];
+        BatchKVStore::write_batch(&store, ops).await.unwrap();
+
+        assert_eq!(cell.seq(), seq_before);
+        let all_puts = puts(&server);
+        assert_eq!(all_puts.len(), puts_before + 1);
+        let items: Vec<&str> = all_puts[puts_before]
+            .transaction_items
+            .iter()
+            .map(|kv| kv.key.as_str())
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                name(&store, ("onchain_tx_records", "", "z_tx")),
+                name(&store, ("onchain_tx_records", "", "a_tx")),
+                name(&store, ("onchain_tx_records", "", "m_tx")),
+            ]
+        );
+    }
 }

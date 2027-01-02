@@ -987,7 +987,10 @@ checked on the date in External evidence.
     so the event reports `Other` after a restart and for later parts of a
     refused multi-part payment, `crates/ldk-engine/src/event.rs:362`), `PaymentReceived` replay deduplication (`emitted_claim_ids`
     at fork TLV `1_000_001`), `inbound_payment_by_hash` /
-    `inbound_payments_by_hash`, `Error::CorruptPaymentRecord`, outbound
+    `inbound_payments_by_hash` / `payment_by_hash` over one payment-hash
+    index, on-chain transaction records in a namespace of their own
+    (`Node::{onchain_tx_record, list_onchain_tx_records}`),
+    `Error::CorruptPaymentRecord`, outbound
     double-pay reservation with tombstones, attempt numbers/failure reasons
     (fork TLVs `1_000_003`/`1_000_005`), `Node::payment_record`, and
     fail-stop (`NodeError::FailStopped`, `Builder::set_fail_stop_handler`,

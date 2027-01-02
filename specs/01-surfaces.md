@@ -31,9 +31,7 @@ the invoice and the reason but not the attempt, so one applied late can lay an
 earlier attempt's reason over a later one's. An invoice is the other way round.
 LDK Node's store has no record for an invoice until a payment to it is
 claimable, and none for a first payment refused for its fee (External
-evidence). The wallet therefore keeps an invoice's reason in its own records. A
-send that older code failed has no reason in its record, and the wallet keeps
-the reason its event gave.
+evidence). The wallet therefore keeps an invoice's reason in its own records.
 
 **Rejected, until a remote client exists: TCP with a credential.** Every client
 in the design runs as the user on the daemon's machine. The mobile app is not a
@@ -111,18 +109,17 @@ detection.
   (including for `StopError::NotQuiescent`).
 - A call a host has given up on can leave a write running: a receive's buy and
   record, a Lightning send's hand-over to LDK Node and its activity entry, a
-  send or fee bump on chain, the removal of an earlier send's failure before a
-  retry, or a recovery's sweep (spec 02). Each runs on a task of its own, because a dropped write of a money
-  record freezes a VSS store's money-state gate (spec 06). Once the node has
-  stopped, `Wallet::stop` waits for them for at most 10 s
-  (`DETACHED_STOP_WAIT`), longer than the 5 s LDK Node gives the LSP to answer
-  a buy (External evidence) and short enough that a stalled store cannot hold a
-  stop indefinitely. If any still runs then, `Wallet::stop` fails with
-  `StopError::DetachedTasksTimedOut`, which counts them and carries the loop's
-  error, if it had one. Those writes go on for as long as the runtime does, so
-  an embedder has no signal that they are done before it builds again on the
-  same store. The daemon exits, which counts as a kill for them (spec 04,
-  Failure modes).
+  send or fee bump on chain, or a recovery's sweep (spec 02). Each runs on a
+  task of its own, because a dropped write of a money record freezes a VSS
+  store's money-state gate (spec 06). Once the node has stopped, `Wallet::stop`
+  waits for them for at most 10 s (`DETACHED_STOP_WAIT`), longer than the 5 s
+  LDK Node gives the LSP to answer a buy (External evidence) and short enough
+  that a stalled store cannot hold a stop indefinitely. If any still runs then,
+  `Wallet::stop` fails with `StopError::DetachedTasksTimedOut`, which counts
+  them and carries the loop's error, if it had one. Those writes go on for as
+  long as the runtime does, so an embedder has no signal that they are done
+  before it builds again on the same store. The daemon exits, which counts as a
+  kill for them (spec 04, Failure modes).
 - A daemon that cannot serve, as when another already answers on its
   socket, still stops the wallet it started, then exits 1. If the stop fails
   too, or a second signal quits it, stderr names both errors.
@@ -245,11 +242,11 @@ detection.
   but the last, and on the last while there is neither an opening balance nor a
   folded entry. An activity record that is corrupt,
   unreadable as `InvalidData`, keyed by something that is not an activity id,
-  or too large to price is that item's `problem`, a `500`
-  `/problems/activity-unreadable`, with its `id` where the key is one, and the
-  rest of the page is served. A page-level failure carries `next` as for
-  `/invoices`: a store failure or a corrupt checkpoint is `500`, and the wallet
-  stopping is `503`.
+  too large to price, or of a send with no payment hash is that item's
+  `problem`, a `500` `/problems/activity-unreadable`, with its `id` where the
+  key is one, and the rest of the page is served. A page-level failure carries
+  `next` as for `/invoices`: a store failure or a corrupt checkpoint is `500`,
+  and the wallet stopping is `503`.
 - `/channels` gives a channel's details, for a client to show on request and to
   check spec 00's One channel rules against. A client shows only `/balance` as
   the balance. A channel's `spendable_msat` and `receivable_msat` are details
@@ -691,15 +688,11 @@ detection.
   attempt the node released at a restart. A read takes the send's amount and
   its reason from that one record, so it never pairs one attempt's amount with
   another's reason, and an event that lands after a retry changes nothing a
-  read shows. For a send older code failed, whose record has no reason, the
-  wallet records the one its failure's event gives, when it handles that event.
-  A read before then finds the send failed with no reason. A retry removes that
-  record before it begins, and one the node refuses as it stops loses it. A
-  send the wallet refuses before the node has it is the request's error and
-  leaves no record. A send the node refuses as LDK takes it is the request's
-  error too, and LDK Node also records it failed, with the reason LDK gives the
-  same condition later (no route, an expired invoice) or none, and raises
-  `payment_failed`.
+  read shows. A send the wallet refuses before the node has it is the request's
+  error and leaves no record. A send the node refuses as LDK takes it is the
+  request's error too, and LDK Node also records it failed, with the reason LDK
+  gives the same condition later (no route, an expired invoice) or none, and
+  raises `payment_failed`.
 - LDK Node records each attempt at a send before LDK sees it, so a send to an
   invoice whose send is pending or succeeded is refused, across restarts and
   while LDK still tracks it, and a failed send is tried again as a new attempt
@@ -771,9 +764,7 @@ detection.
   once more, and if that read still says open, which happens after the clock
   has stepped back, it ends as expired, because the wallet no longer watches
   that deadline. A payment failed back to the invoice while it follows is
-  passed to the caller, and the invoice stays open. A send older code failed,
-  first read between LDK Node marking it failed and the wallet recording why,
-  ends with no reason.
+  passed to the caller, and the invoice stays open.
 
 ### The web bridge
 
@@ -1240,6 +1231,8 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | A send whose record an older version lost, once LDK has pruned its payment | If it succeeded, the balance dropped and no send shows. A retry begins a new send. While LDK still tracks the payment, the retry is refused, or the send recorded succeeded if LDK lists it fulfilled. A send refused as a duplicate at its hand-off whose reservation then fails to clear can reach this case at a later start | If it succeeded, the payee's. A retry that settles pays the payee twice, and only the payee can return the second (External evidence) |
 | A failed record an older version wrote over a succeeded send, once LDK has pruned its payment | A retry begins a new attempt | If it settles, the payee holds both payments (External evidence) |
 | A pending record an older version left, whose success it consumed | The send shows pending forever. A retry is a `409` to it and `tender pay` following it never ends. A new invoice, with a new hash, recovers | Unaffected by the record: the payee has what settled |
+| A build on schema `6` or older stopped with a send's failure still queued, and the send's record has no attempt number | The send reads failed with no reason. A retry begins a new attempt as usual | The wallet's; nothing settled |
+| A send whose payment hash is unknown, as a BOLT 12 send's is until the payee's invoice arrives, is in the activity feed | Its entry is a `problem` of type `/problems/activity-unreadable` with its `id`, and the rest of the page is served. The feed never shows its `PaymentId` as a hash. Once the hash is known the entry reads as any send's | As for any send |
 | A permanent event error occurs in Phase 1 or Phase 2 (spec 04, Failure modes) | Subscriber channels close independently so `/events` answers `503`, while Phase 2 stays alive and inbound receives keep claiming, updating invoices and finalising activity rows (trade-off: live SSE updates stop until restart so receives are never halted by an unrelated corrupt record). The daemon keeps serving reads and receives until a signal stops it, then names the error on stderr and exits 1 | Unaffected |
 | The node fail-stops (a payment-store call on a send's path, or a write of the wallet's lock records, had an unknown outcome; spec 03) | Every send answers `503 fail-stopped`, then the daemon exits 74 (Processes) and every connection drops without a response. A dropped `POST` does not say whether its send reached LDK, so the client reads it after the restart, and a retry finds its record. The restart recovers. A persistent fault crash-loops until the store is fixed (spec 04, Failure modes) | A send LDK never received: the wallet's, with nothing sent. One that settled: the payee's, even if its success failed to record. One unresolved: in its HTLC until it resolves after the restart. A refund awaiting its invoice: the wallet's, until the restarted node fails it again |
 | A send's rollback write fails as LDK refuses it | The node fail-stops (row above). The restart releases the reservation, or finds the send failed, and a client reads it failed. A failed event publish after the write instead answers `500 record-failed` with the send recorded failed. After a panic in the send that the request catches instead, the node runs on, and a retry is a `409` to the stranded reservation until the next start | The wallet's; nothing was sent |
@@ -1270,9 +1263,9 @@ The CLI owns parsing commands, calling the API and rendering what comes back.
 `tender web` owns its loopback listener, its credentials, and what it forwards
 (The web bridge). Neither the bridge nor its page decides a payment.
 
-The wallet's records of invoices, failed sends, splice-ins and sends on chain
-live in the node's store under primary namespace `tender` (spec 04). A restore
-does not need any of them (spec 02, Recovery from the mnemonic alone).
+The wallet's records of invoices, Lightning payments, splice-ins and sends on
+chain live in the node's store under primary namespace `tender` (spec 04). A
+restore does not need any of them (spec 02, Recovery from the mnemonic alone).
 
 The daemon's configuration names the network, the store backend (SQLite or VSS,
 spec 04), its data dir, and the VSS endpoint when using VSS, the chain source,
@@ -1374,9 +1367,9 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   `:664-696`) and attempt-bound LDK failures
   (`crates/ldk-engine/src/event.rs:2914-2960`) write the reason atomically with
   the failure, `Node::payment_record` reads details and failure together
-  (`crates/ldk-engine/src/lib.rs:3619-3625`), and legacy failed records without
+  (`crates/ldk-engine/src/lib.rs:3857`), and legacy failed records without
   an attempt carry `FailureProvenance::Legacy`
-  (`crates/ldk-engine/src/payment/store.rs:401`).
+  (`crates/ldk-engine/src/payment/store.rs:402`).
 - **Inbound BOLT11 records and claims**: `receive_inner` creates no payment
   record (`crates/ldk-engine/src/payment/bolt11.rs:114-141`). A record is
   created only when a payment is claimable (`LdkEvent::PaymentClaimable`,
@@ -1391,16 +1384,16 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
 - **Claim event deduplication**: `PaymentStore` persists
   `emitted_claim_ids: Vec<PaymentId>` at fork-private odd TLV `1_000_001`
   (`crates/ldk-engine/src/payment/store.rs:141, 212, 236, 304`). Under
-  `inbound_payment_hash_index.lock_claim` (shared with `Node::remove_payment`,
-  `crates/ldk-engine/src/lib.rs:3673`, which Tender does not call; removing a
+  `payment_hash_index.lock_claim` (shared with `Node::remove_payment`,
+  `crates/ldk-engine/src/lib.rs:4012`, which Tender does not call; removing a
   payment while a monitor still holds its preimage would let LDK Node replay it
   on the next start), `PaymentClaimed` (`crates/ldk-engine/src/event.rs`) skips
   delivery when an `Inbound` record already contains `claim_id`, calls
   `EventSink::on_event` unlocked once per claim (retaining the returned
   `EventCommit` in `pending_claim_commits` so a retry after a failed
   `payment_store` write reuses it without duplicate delivery), revalidates the
-  `inbound_payments_by_hash` barrier under `lock_claim` before committing
-  `payment_store` with `Succeeded` and `emitted_claim_ids`, and still completes
+  `payment_hashes` barrier under `lock_claim` and commits it in one batch with
+  the payment's `Succeeded` and `emitted_claim_ids`, and still completes
   those engine writes when `EventSink::on_event` returns a permanent error so
   the paid invoice continues to read as paid.
 - **LSPS2 client and LSP quotes**: both timed-out and LSP-refused LSPS2

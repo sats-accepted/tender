@@ -24,17 +24,16 @@ that choice trades:
 
 The daemon offers SQLite (local, default) or VSS (remote).
 
-Wallet records (invoices, send failures, active splice-ins, sends on chain,
+Wallet records (invoices, Lightning payments, active splice-ins, sends on chain,
 activity entries and checkpoint metadata) live in the same `PaginatedKVStore`
 that LDK Node uses, under primary namespace `tender`. One store covers the whole
 wallet: one backup boundary, one single-instance boundary, no `wallet.sqlite`,
 and no unconditional `rusqlite` in `tender-node`. Every wallet record in spec 01
-and spec 03 is small and keyed by one unique ID (`payment_hash`,
-`user_splice_id` or client `id`). No domain change spans two records, and every
-API read is a point lookup by ID. SQLite transactions and indexes are replaced
-by four things: single-key atomic writes on `KVStore`, a small active
-`open_invoices` namespace, an authoritative O(1) `inbound_payments_by_hash`
-index in LDK Node, and `PaginatedKVStore::list_paginated`.
+and spec 03 is small and keyed by one unique ID (`payment_hash`, `PaymentId`,
+`user_splice_id` or client `id`), and every API read is a point lookup by ID.
+SQLite transactions and indexes are replaced by four things: atomic writes of
+one key or one batch, a small active `open_invoices` namespace, an authoritative
+O(1) `payment_hashes` index, and `PaginatedKVStore::list_paginated`.
 
 Rejected:
 
@@ -83,8 +82,17 @@ Rejected:
   invoice read.** Reading all `invoices` on start, or scanning all pages of
   `Node::list_payments` on `GET /invoices/{payment_hash}`, costs O(total
   history) reads. Tender keeps active deadlines in `open_invoices`, and LDK Node
-  provides an authoritative O(1) `inbound_payments_by_hash` index, keeping
-  startup O(open invoices) and every invoice read and expiry check O(1).
+  keeps an authoritative O(1) `payment_hashes` index, keeping startup O(open
+  invoices) and every invoice read and expiry check O(1).
+- **Keying Lightning payments by payment hash.** A BOLT 12 send has no hash
+  until the payee's invoice arrives, and one hash can have both an inbound and
+  an outbound payment. Payments are keyed by `PaymentId`, and the index maps a
+  hash to both.
+- **On-chain transaction records under `tender`.** Every key there advances the
+  freshness manifest (spec 06), so each chain sync and confirmation would write
+  the `FreshnessCell` for records the chain can rebuild.
+- **The settled amount and fee in `invoices`.** A second copy of what `payments`
+  holds can disagree with it.
 - **Manual claim (`manually_handle_unknown_bolt11_payments` +
   `claim_for_id`).** Four reasons:
   - `claim_for_id` and `fail_for_id` look up `payment_id` in `payment_store` and
@@ -195,18 +203,20 @@ Rejected:
 
 - Every wallet record lives under primary namespace `tender`, conforms to
   `KVSTORE_NAMESPACE_KEY_ALPHABET` (max 120 bytes; External evidence), and has a
-  leading 1-byte format version. Each namespace has its own:
+  leading 1-byte format version, except `payments`, whose records are LDK TLV
+  streams. Each namespace has its own:
 
   | Secondary namespace | Key | Value | Lifetime |
   |---|---|---|---|
-  | `""` | `schema_version` | Version byte (`1`), schema version integer (`6`), canonical network name | Permanent |
+  | `""` | `schema_version` | Version byte (`1`), schema version integer (`7`), canonical network name | Permanent |
   | `""` | `migration` | Version byte (`1`), `from_version` and `to_version` integers | Present only while migrating |
-  | `activity` | `<activity_id>` (`ab_`, `cc_`, `lr_`, `ls_`, `od_`, `os_`, `si_`, or `un_` followed by fixed-width lowercase hex) | Version byte (`1`), 1-byte kind tag (`0..=7`), 8-byte big-endian Unix timestamp (seconds), 1-byte finalised flag (`0` or `1`), and kind-specific big-endian binary payload (1-byte `0`/`1` option/bool tags, 8-byte big-endian UTF-8 lengths) | Folded into `checkpoint` once finalised (or failed for `ls_` sends) beyond cap |
+  | `activity` | `<activity_id>` (`ab_`, `cc_`, `lr_`, `ls_`, `od_`, `os_`, `si_`, or `un_` followed by fixed-width lowercase hex) | Version byte (`2`; version `1` remains readable and is not rewritten, and its `ls_` records hold only the payment hash, which is also their `PaymentId`), 1-byte kind tag (`0..=7`), 8-byte big-endian Unix timestamp (seconds), 1-byte finalised flag (`0` or `1`), and kind-specific big-endian binary payload (1-byte `0`/`1` option/bool tags, 8-byte big-endian UTF-8 lengths) | Folded into `checkpoint` once finalised (or failed for `ls_` sends) beyond cap |
   | `activity_meta` | `checkpoint` | Version byte (`1`), optional 16-byte big-endian signed `opening_balance`, 16-byte big-endian signed `checkpoint_balance`, 8-byte big-endian `checkpoint_count`, 8-byte big-endian `updated_at_secs`, 8-byte big-endian `pending_delete` count followed by each entry's 8-byte big-endian key byte length, `<activity_id>` UTF-8 key, and 16-byte big-endian signed folded delta | Permanent once written |
   | `activity_meta` | `close_txs_<channel_id_hex>` (64 lowercase hex) | Version byte (`1`), optional 32-byte raw closing `txid`, optional 4-byte big-endian `settled_at_height`, 8-byte big-endian confirmed tx count followed by each entry's 32-byte raw `txid`, 16-byte big-endian signed claimed msat, optional 8-byte big-endian fee msat, and 1-byte `is_coop_close` flag | Removed when `cc_<channel_id>` is folded into `checkpoint` |
   | `invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian BOLT11 byte length, BOLT11 UTF-8 text, 1-byte failure tag (`0` absent, `1` present), optional UTF-8 latest failed-back reason (reason code, plus withheld and quoted msat for `lsp_overcharged`; spec 01, The API) | Permanent |
   | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`2` for an invoice the wallet bought capacity for, else `1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
-  | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code, written only for a send whose failed record older code wrote (spec 01, Invoices and sends) | Removed on retry |
+  | `payment_hashes` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), then the inbound and the outbound `PaymentId`, each a 1-byte tag (`0` absent, `1` present) followed if present by 32 raw bytes; at least one is present. The inbound one is a BOLT 11 payment's | Permanent, except that an inbound barrier no claim stands behind is cleared (Queries and pagination) |
+  | `payments` | `<payment_id_hex>` (64 lowercase hex) | LDK TLV stream of LDK Node's Lightning payment record: kind, hash, amount, fee, direction, status, attempt, failure reason and the ids of the claims already reported. No version byte | Permanent |
   | `splice_ins` | `<user_splice_id_hex>` (32 lowercase hex) | Version byte (`1` or `2`, written as `2`), 8-byte big-endian fee rate in sat/kWu (`>= 253`), 1-byte contribution tag (`0` absent, `1` present followed by 8-byte big-endian added satoshis and 8-byte big-endian estimated fee satoshis), 1-byte state tag (`0` negotiating, `1` signed). After `1`, version `1` holds one 32-byte raw txid; version `2` holds a 2-byte big-endian count (`>= 1`), then per candidate, oldest first and each txid once, the 32-byte raw txid and a contribution tag as above (spec 03, Records and restarts) | Removed once locked or failed |
   | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`4`; versions `1` to `3` remain readable on upgrade, `1` and `2` with empty bump metadata, and `1` with `next_direct_version = 0`), then with every count/amount/rate integer 8-byte big-endian and every option a 1-byte tag (`0` absent, `1` present): the immutable request (address byte length and UTF-8 text; optional amount in msat, absent for `all`; optional named fee rate in sat/kvB, `>= 100`, followed if present by 1-byte `below_estimate` and if absent by a 1-byte priority, `0` low, `1` medium or `2` high; versions `1` to `3` hold the named rate in sat/vB and no priority, so a request without a rate is medium), the attempt (estimate in sat/kWu, `>= 25`; 1-byte kind: `1` a splice-out followed by its 16-byte big-endian `user_splice_id`, or `2` a direct send followed by its 4-byte big-endian `version`; optional built amount and fee in satoshis), from version `2` a 4-byte big-endian `next_direct_version` (when kind is `2`: exactly `version + 1` while no amount is built, else strictly greater than `version`), the number of splice-out attempts that retries replaced and the 16-byte `user_splice_id` of each, oldest first, 1-byte state (`0` negotiating; `1` failed before signing, followed by the UTF-8 reason code; `2` signed, followed by the number of signed versions, at least 1, and each version, those of one funding oldest first (spec 03, Records and restarts): 32-byte raw txid, optional fee in satoshis and rate in sat/kWu (`>= 25`), absent if LDK no longer listed the round when it was recorded, and from version `3` the number of `bump_splices` and the 16-byte `user_splice_id` of each, optional 4-byte `pending_direct_bump` (exactly `next_direct_version - 1`), and optional 4-byte `latest_direct_bump`). The attempt's rate is the named one, else the estimate, which is that of the request's priority; with a named rate the estimate is the medium one | Permanent (idempotency ledger) |
 
@@ -228,7 +238,8 @@ Rejected:
     - if `migration` or any known secondary namespace under `tender` is
       non-empty, refuse start naming the unexpected data;
     - **detectable `tender`-wipe guard**: if `store.mode` is `ready` or any LDK
-      Node namespace (`manager`, `bdk_wallet`, `payments`, etc.) is non-empty,
+      Node namespace (`manager`, `bdk_wallet`, `onchain_tx_records`, etc.) is
+      non-empty,
       refuse start (`TenderNamespaceMissing`) rather than create an empty
       `tender` namespace. Resuming requires an explicit recovery action that
       acknowledges loss of the `onchain_payments` idempotency ledger (spec 03,
@@ -237,7 +248,7 @@ Rejected:
       `MissingInitializedState` (spec 05) catches wiped VSS keys on an
       initialised store earlier;
     - otherwise the store is genuinely fresh: write `tender / "" /
-      schema_version` (`6`, `network`).
+      schema_version` (`7`, `network`).
 - A wallet record is undecodable if it has version byte `0`, malformed bytes,
   trailing bytes, or a version byte greater than known. Reading that resource
   answers `500` naming the record and version. A collection read carries that
@@ -291,6 +302,26 @@ Rejected:
   version `4` record and passes over it, acknowledging events without updating
   it. Existing records are read as before, so the step from 5 to 6 changes none
   and writes only `schema_version`.
+- Schema 7 moves Lightning payments out of LDK Node's `payments` namespace into
+  `tender / payments`, and its on-chain transaction records into
+  `onchain_tx_records`. `tender / payment_hashes` replaces LDK Node's
+  `inbound_payments_by_hash`, and the reasons in `tender / sends` move into the
+  failed records they belong to. A build on schema 6 would find no payments, and
+  could pay an invoice again. The step from 6 to 7:
+  1. reads and decodes every old record, and holds them in memory, before it
+     writes anything. A payment or an inbound pointer it cannot decode refuses
+     the start and leaves the store on its old schema, because dropping either
+     could pay or claim twice. So does a payment followed by other bytes, or
+     one whose own id is not its key. A `sends` record it cannot decode is
+     logged and passed over, and that send reads failed with no reason;
+  2. writes `migration(6, 7)`, then the on-chain records, the payments and the
+     index in batches of at most 400 operations. Payments are written oldest
+     first, so pagination keeps their order. A resumed step writes only what the
+     store lacks;
+  3. writes `schema_version` (`7`) and removes `migration` in one batch;
+  4. removes the old records, those in `tender / sends` lazily: on VSS, a failed
+     durable removal there would freeze every later money-state write (spec 06).
+     A failure or crash here is not taken up again: nothing reads what is left.
 - A change to the format of an `onchain_payments` record moves `schema_version`
   too, for the same reason: an older build passes over a record it cannot read,
   and acknowledges that send's events without recording them. A new failure
@@ -299,10 +330,11 @@ Rejected:
 
 ### Atomicity, startup repair and crash recovery
 
-- Single-key mutations to `sends` or standalone records use `KVStore::write`
-  or `KVStore::remove`; multi-key transitions across `invoices` /
+- Single-key mutations to standalone records use `KVStore::write` or
+  `KVStore::remove`; multi-key transitions across `invoices` /
   `open_invoices`, `onchain_payments` / `activity`, `splice_ins` / `activity`,
-  `activity` / `activity_meta`, BDK wallet changesets, owned outpoint locks,
+  `activity` / `activity_meta`, `payments` / `payment_hashes`, BDK wallet
+  changesets, owned outpoint locks,
   payment reservations and tombstones, and splice watch updates commit
   atomically through `BatchKVStore::write_batch` (bounded by
   `MAX_BATCH_OPS = 999` per call). Persistence before LDK calls, per-`id`
@@ -383,7 +415,10 @@ Rejected:
     in FIFO order, replays each event idempotently (deriving `lr_` `finalised`
     from `Node::is_claim_committed` so uncommitted legacy receives stay
     unfinalised until LDK replays `PaymentClaimed`), and removes
-    `("", "", "events")` non-lazily only after every event replays cleanly.
+    `("", "", "events")` non-lazily only after every event replays cleanly. A
+    `PaymentFailed` still queued there across the step to schema 7, for a send
+    with no attempt number, leaves that send failed with no reason, because the
+    `tender / sends` record that would have held it is gone.
   - **`open_invoices` repair** lists only `tender / open_invoices`, reads only
     the referenced `tender / invoices/<h>` keys (it never scans all historical
     `invoices` or rebuilds a cache via `list_payments`), and queries
@@ -474,29 +509,52 @@ Rejected:
 
 ### Queries and pagination
 
-- **Inbound payment-hash index and pre-`claim_funds` barrier** (`crates/ldk-engine`).
-  LDK Node persists `inbound_payments_by_hash / <payment_hash_hex> -> 32-byte
-  PaymentId` in its `KVStore`. The index is restored before startup reads and
-  repair, and is serialised with `Node::inbound_payment_by_hash` under a claim
-  lock:
+- **Payment-hash index and pre-`claim_funds` barrier** (`crates/ldk-engine`).
+  `tender / payment_hashes / <payment_hash_hex>` names the inbound and the
+  outbound payment of a hash. Where both change, an entry is written in one
+  batch with the payment record it names, and lookups by hash are serialised
+  with claims under a claim lock:
   - inside `LdkEvent::PaymentClaimable`, rejected payments (invalid TLV,
     outbound collision, overcharge, unknown preimage) fail backwards without
     writing the index, so the invoice stays `open` and retryable. Once checks
     pass, and immediately before `channel_manager.claim_funds(preimage)`, LDK
-    Node durably writes `inbound_payments_by_hash / <payment_hash_hex> ->
-    payment_id`. If that write fails, it returns `Err(ReplayEvent())` without
-    calling `claim_funds`. `LdkEvent::PaymentClaimed` also ensures the index key
-    exists before it marks `payments / <payment_id>` as `Succeeded`.
+    Node durably writes the payment's record and its `inbound` id in the hash's
+    entry, the barrier, in one batch. If that write fails, it returns
+    `Err(ReplayEvent())` without calling `claim_funds`.
+    `LdkEvent::PaymentClaimed` marks the record `Succeeded` and ensures the
+    entry in one batch.
+  - **Which record an inbound payment is.** The one under the event's
+    `PaymentId`, else the one under `PaymentId(payment_hash.0)` if that is
+    inbound, and never the one the index names: a second payment of a paid
+    invoice has its own record and cannot change the first. An event without a
+    `PaymentId` has only `PaymentId(payment_hash.0)`, and is refused if a send
+    holds that id, failed or not. `PaymentClaimed` cannot be refused, as the
+    funds are already claimed: it is logged and leaves the send's record alone,
+    checked before the payment is reported and again before it is written.
+  - **Which send the entry names.** Sends with different `PaymentId`s can share
+    a hash, as when a BOLT 12 recipient reuses one, and the entry names one of
+    them. A later send takes the place of a `Failed` one, and of a `Pending` one
+    unless it has itself failed. It never takes the place of a `Succeeded` one.
+    The step to schema 7 applies the same rule. A BOLT 11 send is refused as a
+    duplicate while the entry names another id's send that is `Pending` or
+    `Succeeded`. An entry that names the send of another hash is corrupt, and is
+    never written over by a send.
+  - **Circular payments.** An inbound payment is refused while the hash's
+    outbound payment is `Pending` or `Succeeded`, checked under the lock that is
+    held through `claim_funds`. A failed send does not block its invoice. A
+    replayed claim that is already recorded is not refused, because its preimage
+    may be out. A manual claim is checked when the payment arrives and again
+    when it is claimed.
   - **Qualifying `Claimed` predicate**: `PaymentKind::Bolt11 { hash, .. }` with
     `hash == payment_hash`, `PaymentDirection::Inbound`, and
     `PaymentStatus::Succeeded` (never `Outbound`, `Pending`, `Failed`, or
     non-Bolt11).
   - **`Node::inbound_payment_by_hash(&payment_hash)` outcomes** (fail closed on
     uncertainty, with no `list_payments` fallback scan):
-    - `Claimed { details: PaymentDetails }`: an index entry or the legacy O(1)
+    - `Claimed { details: PaymentDetails }`: the hash's inbound id or the O(1)
       `PaymentId(payment_hash.0)` probe matches the qualifying predicate. The
       invoice reads `paid`.
-    - `ClaimInProgress { payment_id: Option<PaymentId> }`: `payments /
+    - `ClaimInProgress { payment_id: Option<PaymentId> }`: `tender / payments /
       <payment_id>` has not yet reached qualifying `Succeeded`, and either the
       durable barrier exists (with `Some(payment_id)`) or a pending inbound HTLC
       or claim arrived in `ChannelManager` before a barrier was written
@@ -507,9 +565,12 @@ Rejected:
       barrier behind. In those cases, expiry and repair defer until
       `ChannelManager` authoritatively reconciles current attempts and proves
       that no pending inbound HTLC or queued `PaymentClaimed` remains and that
-      `payments / <payment_id>` is not `Succeeded`.
-    - `None`: there is no barrier and no pending LDK claim, and the legacy probe
-      is absent or non-qualifying. This is an authoritative unclaimed miss.
+      `tender / payments / <payment_id>` is not `Succeeded`. The single lookup
+      that finds this clears the barrier, and a caller that stops waiting does
+      not stop that write: on VSS an abandoned one would freeze every later
+      money-state write (spec 06).
+    - `None`: there is no barrier and no pending LDK claim, and that probe is
+      absent or non-qualifying. This is an authoritative unclaimed miss.
   - **`GET /invoices` (`Wallet::invoices`)** asks for a page's hashes in one
     `Node::inbound_payments_by_hash` call, made only if the page holds a
     readable invoice record. The same outcomes apply to each entry, except:
@@ -521,18 +582,15 @@ Rejected:
     - a store failure fails the whole page, as does an answer that is not one
       item for each hash asked, in order;
     - the entries are not a point-in-time snapshot.
-  - Stores that predate the index run a one-time version-guarded backfill that
-    indexes only qualifying `Claimed` records. Ordinary startups never scan
-    `list_payments`.
+  - Ordinary startups never scan `list_payments`: the step to schema 7 builds
+    the index once.
 - **Point lookups**:
   - `GET /invoices/{payment_hash}`: one `KVStore::read` of `tender / invoices /
     <payment_hash_hex>` and one O(1)
     `Node::inbound_payment_by_hash(&payment_hash)`;
   - `GET /payments/{payment_hash}`: one O(1)
-    `Node::payment_record(&PaymentId(payment_hash.0))`, which holds the send's
-    amount and why its latest attempt failed. Only for a failed record that
-    older code wrote, it also does one `KVStore::read` of `tender / sends /
-    <payment_hash_hex>`;
+    `Node::payment_by_hash(&payment_hash)`, whose outbound record holds the
+    send's amount and why its latest attempt failed;
   - `GET /onchain-payments/{id}`: one `KVStore::read` of `tender /
     onchain_payments / <id_hex>`, plus one of these:
     - for a splice-out with a single attempt, one local `splice_out_rounds` call
@@ -679,7 +737,7 @@ A host that passes a custom `PaginatedKVStore + BatchKVStore` to
 | Store holds newer `schema_version`, `migration` with `to_version > KNOWN`, cross-network `schema_version`, or orphan `tender` keys with no `schema_version` | Start refused naming versions, network or marker | Unaffected; nothing moved |
 | Second local daemon starts on the same data dir and network | Refused before opening store, naming `wallet.lock` | Unaffected; nothing moved |
 | Local data dir is on a network filesystem (NFS) | `WAL` fails closed where shared memory is unsupported; `flock` is emulated with `fcntl` locks, and SQLite locking over NFS is unreliable (External evidence) | At risk if a host bypasses WAL and runs two instances or corrupts SQLite on NFS |
-| LDK Node's record of an on-chain payment is corrupt and that payment's transaction changes state (known limitation) | LDK Node cannot write the change, so it persists no later on-chain sync and retires no lock until the record is repaired; on `bitcoind` RPC the blocks queued in memory meanwhile grow. Its transaction is not evicted from the wallet | The wallet's |
+| LDK Node's `onchain_tx_records` record of an on-chain payment is corrupt, is not among the 32 newest (a later row), and that payment's transaction changes state (known limitation) | LDK Node cannot write the change, so it persists no later on-chain sync and retires no lock until the record is repaired; on `bitcoind` RPC the blocks queued in memory meanwhile grow. Its transaction is not evicted from the wallet | The wallet's |
 | Another program (not Tender) runs LDK Node on a local data dir while Tender does | Nothing refuses it until `SqliteStore` and `FilesystemStoreV2` take the lock upstream (Open questions) | At risk: two nodes overwrite each other's channel state (inference) |
 | Local disk lost with no backup, mnemonic kept | Restore starts a fresh store; seed-only recovery applies (spec 02, Failure modes) | On-chain: wallet's. Channel balance: awaits LSP force-close and static `to_remote` sweep. Pending HTLCs: not wallet's |
 | Crash between writing `open_invoices/<h>` and `invoices/<h>`, or between updating `invoices/<h>` and removing `open_invoices/<h>` | Nothing visible; exclusive startup repair heals before requests are served | Unaffected |
@@ -691,14 +749,18 @@ A host that passes a custom `PaginatedKVStore + BatchKVStore` to
 | Phase 1 `EventSink::on_event` hits a transient KV I/O or node error | Returns `EventSinkError::Transient`: the engine producer backs off (waking immediately on shutdown) and replays without committing engine state or releasing `EventCommit`. A lasting `Transient` error blocks LDK's receive queue until the store recovers or the node stops, and settled-snapshot reconciliation may temporarily record a phantom `Unattributed` row if it observes settled funds ahead of the delayed `lr_` entry | Unaffected (shared-backend row applies if backend is down) |
 | Phase 1 or Phase 2 hits a permanent event error (such as a corrupt payment record) | Subscriber channels close independently so `/events` answers `503` (spec 01), while Phase 2 stays alive to finish pending broadcasts and receive finalisations and inbound receives keep running (trade-off: live SSE stops until restart so payment receiving is not halted by an unrelated permanent error). For `PaymentClaimed`, LDK Node still completes its `Succeeded` and barrier writes so the paid invoice reads as paid | Unaffected |
 | Batch expiry check or `open_invoices/<h>` removal fails in Phase 2 | Zero `InvoiceExpired` emitted. A transient error schedules Phase 2 backoff retry; a permanent error closes `/events` subscribers (`503`) while Phase 2 stays alive for receives and broadcasts. Evaluation or removal errors report `Unhandled::Expiry` naming the unresolved `payment_hashes`; join failure reports `Unhandled::ExpiryUnfinished` naming the full `due` slice. Already-removed items still read `paid`/`expired`. Remaining entries re-evaluate on retry or next startup repair (retaining corrupt, `ClaimInProgress`, and clock-rolled-back `Open`). Subscribers re-read on stream end (spec 01) | Unaffected (shared-backend row applies if backend is down) |
-| Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
-| Single wallet record has version `0`, malformed bytes, or unknown future version | Reading that resource answers `500` naming record and version; collection reads carry that `500` in that entry's `problem` while serving the rest of the page; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
-| An older build opens a store holding `open_invoices` rows of version `2` | It passes them over: no `invoice_expired` for those invoices, and each row stays until its invoice is paid or a newer build expires it | Unaffected; payments to them still claim |
-| An older build opens a store holding `splice_ins` records of version `2` | It passes them over: no `splice_in_confirmed` or `splice_in_failed` for them, `/balance` reads `uncounted`, and its on-chain sync finalises each `si_` entry by the one `txid` the entry names, which may be a candidate that lost. A record of version `1` written before the upgrade names only the last `txid` signed, so if an earlier candidate confirms, the splice-in fails as `conflicted` and its entry finalises so, although the splice succeeded | Unaffected; the splice pays the wallet's own channel whichever candidate confirms |
-| A build on an older schema (`1`, `2`, `3` or `4`) opens a store a newer build has started on | Start refused naming both schema versions, whether or not the store holds a send on chain; there is no way back to the older build | Unaffected; nothing moved |
+| Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `tender / payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
+| Single wallet record has version `0`, malformed bytes, or unknown future version (`payments` and `payment_hashes` have their own rows) | Reading that resource answers `500` naming record and version; collection reads carry that `500` in that entry's `problem` while serving the rest of the page; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
+| A `splice_ins` record of version `1`, which names only the last `txid` signed, is read after an upgrade and an earlier candidate confirms | The splice-in fails as `conflicted` and its `si_` entry finalises so, although the splice succeeded | Unaffected; the splice pays the wallet's own channel whichever candidate confirms |
+| A build on an older schema opens a store a newer build has started on | Start refused naming both schema versions, or the `migration` marker of an unfinished step, whether or not the store holds a payment; there is no way back to the older build | Unaffected; nothing moved |
 | Legacy two-phase activity checkpoint interrupted after Phase 1 wrote `pending_delete` | Next startup or checkpoint attempt deletes remaining `pending_delete` keys in `MAX_BATCH_OPS` chunks and clears `pending_delete` without re-adding `checkpoint_balance`; reusing a key folds the `checkpoint` unpend into the same atomic batch as the row | Unaffected; activity totals stay exact |
 | Transient KV I/O failure during background activity index scan | Index remains unready and reconciliation/pruning stay suspended until a retry completes the scan; paginated activity reads continue serving directly from `tender / activity` | Unaffected |
-| Send failure record cannot be removed before retry | Retry answers `500` naming record and is not sent (spec 01) | Unaffected; nothing moved |
+| A payment or inbound pointer of a store on schema `6` or older cannot be decoded at the step to schema `7` | Start refused naming its namespace and key, before anything is written. The older build still opens the store | Unaffected while stopped, within `to_self_delay` |
+| The step to schema `7` is interrupted | Before the last batch, the next start finishes it. After it, old records still waiting to be removed stay for good: they cost space and nothing reads them | Unaffected; nothing moved |
+| One of the 50 newest `tender / payments` records or the 32 newest `onchain_tx_records` is corrupt | Start refused, because LDK Node fills its caches from them: the error says the store could not be read, and the log names the kind of record but not its key. Every start is refused until the record is repaired | Unaffected while stopped, within `to_self_delay` |
+| An older `tender / payments` record or a `tender / payment_hashes` record is corrupt, one turns so while the node runs, or an index entry names the send of another hash | Reads of that payment or invoice answer `500`, or the entry's `problem` in a page. An entry naming another hash's send leaves invoice reads alone, as they use only the inbound id. A send to its invoice is refused, and an activity event that needs the record suspends reconciliation until the next start. An incoming payment with that hash cannot be claimed, nor the end of a send recorded under an id the entry does not name: LDK's event replays and holds up those behind it until the record is repaired | An incoming payment stays in its HTLC, and the LSP can close the channel on chain if it is unresolved near its expiry. All else is the wallet's |
+| A `PaymentClaimed` without a `PaymentId`, queued by an older LDK, finds a send under `PaymentId(payment_hash.0)` | The send's record stays as it was and the payment gets none, so its invoice never reads `paid`. It is reported only if the send was made while the report was under way. The log names the hash | The wallet's |
+| The wallet pays its own BOLT 12 offer (known limitation) | The send has no payment hash while it is pending, so the circular-payment check cannot see it and the payment to itself settles | The wallet's, less the routing fee |
 
 ## Boundaries & constraints
 
@@ -713,16 +775,17 @@ It does not own:
   (spec 05).
 - VSS conditional versioning, `vss_freshness_manifest`, and optional
   `FreshnessCell` rollback detection (spec 06).
-- Domain record contents and state machines (spec 01 for invoices/send
-  failures; spec 03 for `splice_ins`/`onchain_payments` and direct-send
+- Domain record contents and state machines (spec 01 for invoices and
+  Lightning sends; spec 03 for `splice_ins`/`onchain_payments` and direct-send
   operation IDs).
 - Mnemonic storage and seed-only recovery (spec 02).
 - Daemon directory layout `<data_dir>/<network>/` (spec 01, The data dir).
 
 `tender-ldk-engine`, `rust-lightning` and `lightning-liquidity` own their KV
-namespaces; Tender owns `tender`. Every pin update rechecks their primary
-namespaces to confirm that `tender` remains unused. The files to check are
-`crates/ldk-engine/src/io/mod.rs`,
+namespaces; Tender owns `tender`, where `tender-ldk-engine` reads and writes
+only `payments` and `payment_hashes`. Every pin update rechecks their primary
+namespaces to confirm that `tender` has no other use. The files to check are
+`crates/ldk-engine/src/io/mod.rs`, `crates/ldk-engine/src/payment/migration.rs`,
 `crates/ldk-engine/src/payment/reservation.rs`,
 `crates/ldk-engine/src/payment/tombstone.rs`,
 `crates/ldk-engine/src/wallet/static_remote_sweep.rs`,
@@ -741,17 +804,21 @@ required by this spec (each offered upstream):
   released only after the producer commits; retain `decode_legacy_event_queue`
   and `("", "")` in `LDK_NAMESPACES` for one-shot upgrade drain of legacy
   `("", "", "events")` keys.
-- **`PaymentStore` / `Node`**: a durable `inbound_payments_by_hash` index and
-  pre-`claim_funds` barrier in `KVStore`, with these properties:
-  - written immediately before `claim_funds` on an accepted `PaymentClaimable`,
-    never on rejected payments, and ensured in `PaymentClaimed`;
-  - restored before startup reads and repair;
+- **`PaymentStore` / `Node`**: Lightning payment records and on-chain
+  transaction records in separate namespaces (`Node::payment_record` and
+  `Node::onchain_tx_record`), and a durable index from payment hash to inbound
+  and outbound `PaymentId`, which is also the pre-`claim_funds` barrier, with
+  these properties:
+  - written in one batch with the record it names: when a send is reserved, when
+    an event settles it, when a payment is removed, immediately before
+    `claim_funds` on an accepted `PaymentClaimable` (never on rejected
+    payments), and in `PaymentClaimed`;
+  - exposes the send of a hash via `Node::payment_by_hash`;
   - exposed via `Node::inbound_payment_by_hash` (single lookup serialised with
     claim processing) and `Node::inbound_payments_by_hash` (read-only batched
     lookup with per-entry corruption isolation);
   - returns `Claimed` (qualifying inbound Bolt11 `Succeeded` only),
-    `ClaimInProgress`, or `None`;
-  - has a one-time version-guarded backfill for stores that predate the index.
+    `ClaimInProgress`, or `None`.
 
 Hard constraints:
 
@@ -770,8 +837,8 @@ Hard constraints:
   including custom `PaginatedKVStore` backends.
 - Every key and namespace under `tender` conforms to
   `KVSTORE_NAMESPACE_KEY_ALPHABET` and `KVSTORE_NAMESPACE_KEY_MAX_LEN`, and
-  every value starts with a 1-byte format version.
-- Tests verify the `inbound_payments_by_hash` pre-`claim_funds` barrier across
+  every value but those of `payments` starts with a 1-byte format version.
+- Tests verify the `payment_hashes` pre-`claim_funds` barrier across
   an attempt-A timeout followed by an attempt-B retry on the same payment hash,
   and a crash between writing the barrier and `ChannelManager` progress.
 
@@ -868,40 +935,34 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   `crates/ldk-engine/src/splice_watch.rs`,
   `crates/ldk-engine/src/payment/reservation.rs`), releasing `EventCommit`
   closures only after batch drain or `KVStoreWalletPersister` commit.
-- **Inbound payment-hash index and pre-`claim_funds` barrier**:
-  `resolve_inbound_payment_id_stored` (`crates/ldk-engine/src/event.rs:1620`)
-  uses LDK's event-supplied `PaymentId` (differing from
-  `PaymentId(payment_hash.0)`) and can return `ReplayEvent()` inside
-  `PaymentClaimed` (`:2566-2568`), and `Event::PaymentReceived`
-  (`:344, 2700-2758`) carries the resolved `payment_id` after updating
-  `payment_store`, with `PaymentClaimed` returning `Err(ReplayEvent())` on a
-  store or queue failure. `InboundPaymentHashIndex`
-  (`crates/ldk-engine/src/payment/inbound_hash_index.rs`),
+- **Payment-hash index and pre-`claim_funds` barrier** (checked 2027-01-02):
+  LDK's events supply a `PaymentId` that differs from
+  `PaymentId(payment_hash.0)`. `resolve_inbound_payment_id_stored`
+  (`crates/ldk-engine/src/event.rs:1712`) looks a payment up by it, and
+  `PaymentClaimed` (`:2977`) returns `Err(ReplayEvent())` on a store or sink
+  failure. `PaymentHashIndex` (`crates/ldk-engine/src/payment/hash_index.rs`),
   `InboundPaymentLookup::{Claimed { details }, ClaimInProgress { payment_id },
-  None}`, and `Node::inbound_payment_by_hash` / `inbound_payments_by_hash`
-  (`crates/ldk-engine/src/lib.rs:3634-3665`) expose the O(1) lookup; the
-  `PaymentClaimable` handler (`crates/ldk-engine/src/event.rs:2074-2490`)
-  persists the barrier immediately before calling `claim_funds` (`:1678-1702`,
-  after rejecting invalid TLVs `:2101`, outbound collisions, overcharges
-  `:2196-2235`, or unknown preimages), the `PaymentClaimed` handler
-  (`:2555-2758`) confirms the index entry, and `build_with_store_internal` runs
-  a one-time version-guarded startup backfill
-  (`inbound_payments_by_hash / meta / version`,
-  `crates/ldk-engine/src/builder.rs:2043`).
+  None}`, and `Node::{inbound_payment_by_hash, inbound_payments_by_hash,
+  payment_by_hash}` (`crates/ldk-engine/src/lib.rs:3882, 3938, 3954`) expose the
+  O(1) lookups. The `PaymentClaimable` handler
+  (`crates/ldk-engine/src/event.rs:2414`) writes the record and the barrier in
+  one batch immediately before it calls `claim_funds` (`:2954-2974`), after it
+  has rejected invalid TLVs (`:2431`), over-limit withheld fees (`:2509`),
+  unknown preimages and circular payments.
 - **Manual-claim path**: `claim_for_id` and `fail_for_id`
-  (`crates/ldk-engine/src/payment/bolt11.rs:506-600`) look up `payment_id` in
+  (`crates/ldk-engine/src/payment/bolt11.rs:507, 608`) look up `payment_id` in
   `payment_store` and then act on `ChannelManager` by `payment_hash` only.
   `HTLCHandlingFailed` emits `Event::PaymentReceiveFailed` by `payment_hash`
   without updating `payment_store` to `Failed` (leaving `Pending`,
-  `crates/ldk-engine/src/event.rs:3070-3102`),
+  `crates/ldk-engine/src/event.rs:3642-3673`),
   `Event::PaymentClaimable.claimable_amount_msat` is net of
   `counterparty_skimmed_fee_msat`, and
   `Config::manually_handle_unknown_bolt11_payments`
-  (`crates/ldk-engine/src/config.rs:361`) warns that invoice holders can tie up
+  (`crates/ldk-engine/src/config.rs:366`) warns that invoice holders can tie up
   inbound HTLC slots and grow the persisted event queue while unhandled.
   `receive_via_jit_channel_with_offer`
-  (`crates/ldk-engine/src/payment/bolt11.rs:906`) hardcodes `payment_hash:
-  None` (`receive_inner`, `:114-141`). Manual zero-conf LSPS2 JIT receives
+  (`crates/ldk-engine/src/payment/bolt11.rs:931`) hardcodes `payment_hash:
+  None` (`receive_inner`, `:115`). Manual zero-conf LSPS2 JIT receives
   hold funding transaction broadcast until `claim_for_id` releases the preimage
   (checked 2026-12-19 at fork `a85058b`, `tests/integration_tests_rust.rs:9206-9229`).
 - **KV namespaces** (`crates/ldk-engine/src/io/mod.rs:213-320`,
@@ -909,13 +970,14 @@ Wallet-engine references below are in `crates/ldk-engine` (extracted from
   `crates/ldk-engine/src/payment/tombstone.rs:25`,
   `crates/ldk-engine/src/wallet/static_remote_sweep.rs:42`): `""` (`events`,
   `peers`, `node_metrics`, `vss_schema_version`,
-  `external_pathfinding_scores_cache`), `payments` (carrying `emitted_claim_ids`
-  at odd TLV `1_000_001`), `inbound_payments_by_hash` (`""`, `meta`),
+  `external_pathfinding_scores_cache`), `onchain_tx_records`,
   `pending_payments`, `outbound_reservations`, `outbound_tombstones`,
   `channel_tx_facts`, `splice_watch` (`""`, `settled`), `lsps2_leases`,
   `lsps2_cache_targets`, `bdk_wallet`, `input_owners`, `prepared_onchain_txs`,
   and `static_remote_sweeps` (whose one key `pending` holds signed sweeps
-  stored before broadcast). None uses `tender`.
+  stored before broadcast). Two are in `tender`: `payments` (carrying
+  `emitted_claim_ids` at odd TLV `1_000_001`) and `payment_hashes`
+  (`crates/ldk-engine/src/payment/migration.rs:25-37`).
 - **Upstream `TierStore` PR stack** (`github.com/lightningdevkit/ldk-node`
   `#692`, `#1074`, `#1073`, `#871`, checked 2026-12-19): internally
   `TierStore::set_backup_store` accepts any `Arc<DynStore>`, whereas `Builder`
@@ -975,7 +1037,7 @@ All at fork `1e8a300cc`, checked 2027-01-01.
   duplicate HTLCs for a `pending_claiming_payments` hash with
   `HTLCHandlingFailed` (`:9108-9110`).
   `ChannelManager::has_pending_inbound_payment` (`:4496`) lets
-  `InboundPaymentHashIndex::lookup` clear stale barriers only when no pending
+  `PaymentHashIndex::lookup` clear stale barriers only when no pending
   inbound HTLC, claim, or queued claim event remains.
 - **KV namespaces** (`lightning/src/util/persist.rs:58-85`;
   `lightning-liquidity/src/persist.rs:31`): `""` (`manager`, `network_graph`,

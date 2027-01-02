@@ -1555,7 +1555,7 @@ fork `b050555cf` (paths under `lightning/src/` unless noted).
   `Funding` is reused on 0-conf splice rebroadcasts
   (`chain/chaininterface.rs:37-42`). `KVStore::write` orders per-key writes
   with no compare-and-swap (`util/persist.rs:289-310`).
-- **Output sweeper** (checked 2027-01-02 at `43cd6cb25`; `util/sweep.rs`,
+- **Output sweeper** (checked 2027-01-02 at `5e6e8039f`; `util/sweep.rs`,
   upstream PR #5181 on git.rust-bitcoin.org minus its last commit, plus fork
   `43cd6cb25`). The background processor runs
   the sweeper every 30 s (`lightning-background-processor/src/lib.rs:174,

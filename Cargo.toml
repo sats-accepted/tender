@@ -57,8 +57,8 @@ bdk_esplora = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5
 bitreq = { git = "https://github.com/amackillop/corepc.git", rev = "a3c8aa8" }
 esplora-client = { git = "https://github.com/amackillop/rust-esplora-client", rev = "1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" }
 esplora-client-0-13 = { package = "esplora-client", git = "https://github.com/amackillop/rust-esplora-client", rev = "6ad227829479b675c4cbdb3e21909e2858da2a65" }
-lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "43cd6cb25986faf622f66adf1880a53360635d21" }
-lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "43cd6cb25986faf622f66adf1880a53360635d21" }
+lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "5e6e8039fdde89446be3dd32982141a80fd00965" }
+lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "5e6e8039fdde89446be3dd32982141a80fd00965" }
 # The workspace-hack; outside this workspace cargo looks for it on crates.io (README).
 tender-workspace-hack = { path = "crates/workspace-hack" }
 

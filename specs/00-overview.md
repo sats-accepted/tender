@@ -728,12 +728,13 @@ checked on the date in External evidence.
 
 - **Current fork pins** (`github.com/amackillop/rust-lightning`, branch
   `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2027-01-02): wallet pins
-  `43cd6cb25`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
+  `5e6e8039f`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
   `8653ce2e1`. Wallet-only additions above `8653ce2e1` change no feature bits
   or wire messages: `ChannelManager::has_pending_inbound_payment`,
   `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` (fork variant
   253), `UnilateralClose`/`Claim` broadcast tag fixes,
-  `ChannelMonitor::{has_payment_preimage, open_bump_claims}`, the nonlinear
+  `ChannelMonitor::{has_payment_preimage, open_bump_claims}` and
+  `unconfirmed_holder_commitment` (`5e6e8039f`), the nonlinear
   success probability computed in `f32` (`lightning/src/routing/scoring.rs`;
   penalties can differ slightly from upstream's `f64`), four
   `OutputSweeper`
@@ -1353,7 +1354,7 @@ checked on the date in External evidence.
   bLIP. Settled by a spec for force-closes, and by whether LDK can carry the
   extra signatures.
 - **Leaving the forks.** The wallet extracts the fork's LDK Node `6d3123f` into
-  the internal `crates/ldk-engine` crate on rust-lightning `43cd6cb25`, and the
+  the internal `crates/ldk-engine` crate on rust-lightning `5e6e8039f`, and the
   LSP runs its `8902f23` on rust-lightning `8653ce2e1` (both on branch
   `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora, bitreq, vss-client-ng and
@@ -1362,7 +1363,7 @@ checked on the date in External evidence.
   - Upstream rust-lightning takes `ChannelManager::has_pending_inbound_payment`,
     `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` (variant 253),
     the commitment and HTLC claim broadcast tag fixes, the `ChannelMonitor`
-    preimage and open-claim queries, PR #5181's sweeper
+    preimage, open-claim and unconfirmed holder commitment queries, PR #5181's sweeper
     commits with the fork's fee bump of a batch holding an uneconomic input,
     `SweepFeePolicy`, `SweepFeePercent`, `SweepHoldReason`,
     `OutputSweeper::{with_fee_policy, tracked_spendable_outputs_with_holds}`,

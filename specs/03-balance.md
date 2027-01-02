@@ -332,6 +332,19 @@ state transitions and error semantics.
   `MaxCloseFeeRate`, 25 sat/vB by default, with `allow_close_fee_above_limit`,
   on by default. A fee over it is not refused or held. Spec 00, Fee limits,
   says what the wallet pays instead.
+- A closed channel's sweep has a fourth pair of limits, matching a splice-in's
+  defaults: `MaxSweepFeeRate`, 25 sat/vB by default
+  (`--max-sweep-fee-rate-sat-per-vb`, `TENDER_MAX_SWEEP_FEE_RATE_SAT_PER_VB`),
+  and `MaxSweepFeeShare`, 30% by default, 1..=99
+  (`--max-sweep-fee-percent`, `TENDER_MAX_SWEEP_FEE_PERCENT`). Both are static
+  startup configuration; raising either takes a restart. LDK's sweeper defers a
+  fresh sweep (and any orphaned output left behind by a partial confirmation)
+  when the `OutputSpendingFee` estimate exceeds `MaxSweepFeeRate`, when the
+  estimated sweep fee exceeds `MaxSweepFeeShare`% of the swept value, or when
+  the sweep cannot pay its fee plus a non-dust output. Already-broadcast
+  unconfirmed sweeps (`PendingFirstConfirmation`) bump up to `MaxSweepFeeRate`
+  and rebroadcast unchanged once capped, and are never blocked by
+  `MaxSweepFeeShare`.
 - The daemon refuses to start when the removed
   `--max-onchain-fee-rate-sat-per-vb` or
   `TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB` is set, naming both replacements.
@@ -340,13 +353,16 @@ state transitions and error semantics.
   `/balance` are in whole sat/vB. The core bids in sat/kWu
   (1 sat/vB = 250 sat/kWu) and has two floors:
   - a send, direct or spliced out, is at least 25 sat/kWu (0.1 sat/vB);
-  - a splice-in, its limit and the close limit are at least LDK's 253 sat/kWu
-    (External evidence), so a limit of 1 sat/vB is 253 sat/kWu and never holds
-    an estimate at LDK's floor.
+  - a splice-in, its limit, the close limit and the sweep limit are at least
+    LDK's 253 sat/kWu (External evidence), so a limit of 1 sat/vB is 253
+    sat/kWu and never holds an estimate at LDK's floor.
 
   A named rate and a limit show exactly as given. An estimate shows exactly in
   sat/kvB (253 sat/kWu is 1.012 sat/vB). One shown in whole sat/vB rounds up,
-  so it is never below what would be paid.
+  so it is never below what would be paid; for a held sweep's
+  `fee_over_limit`, the limit floors `max_feerate_sat_per_1000_weight / 250`
+  (with a floor of 1 sat/vB) while the estimate rounds up, preserving
+  `estimate > limit`.
 - The maximum rate LDK may accept in negotiation is the bid itself. The
   wallet's contribution does not join any other splice, so nothing should
   raise the rate.
@@ -516,7 +532,15 @@ or expires.
     has. It holds outputs LDK has released to its sweeper and the sweeper has
     not yet spent, and the wallet's own output of its own confirmed commitment
     while the `to_self_delay` runs. Only the second has an `unlock_height`, so
-    it takes a close of the wallet's own (Failure modes);
+    it takes a close of the wallet's own (Failure modes). When `unlock_height`
+    is null and LDK's sweeper is holding the channel's released output under
+    its fee policy, optional `held` names why (`fee_over_limit`,
+    `fee_over_share`, or `uneconomic`; omitted when not held, and never set
+    while `unlock_height` is non-null). When several released outputs of one
+    channel carry holds, the channel reports the highest-precedence hold
+    (`fee_over_limit`, then `fee_over_share`, then `uneconomic`, then none),
+    and for `fee_over_share` or `uneconomic` its fee is the largest standalone
+    fee of any single held output on that channel;
   - `fee_over_limit`: confirmed coins held because the estimate is over the
     limit;
   - `fee_over_share`: confirmed coins whose splice fee is over the splice-in
@@ -1232,8 +1256,9 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | A splice round's promotion is queued in LDK's deferred monitor updates as the channel force-closes, and the wallet reads the monitor while it flushes | LDK Node reads the monitor's funding before and after the outputs it watches, and keeps the round's coins locked if the funding moved, until the winning round is 6 blocks deep (External evidence) | The wallet's, on chain |
 | A send under 1 sat/vB reaches nodes whose minimum relay fee rate is higher, or a mempool whose minimum has risen above it | The send reads `confirming` and may never confirm. A splice-out holds the splice slot, so receives that need new inbound and further sends are refused until the user bumps it (Bumping, above) or it confirms | The wallet's, in the channel or in its coins |
 | The chain backend refuses LDK's fee bump of a closed channel's sweep: its relay policy asks for more than LDK's 253 sat/kW on top of the old fee, a fee spike raised its mempool minimum, or it counts the fee of an unconfirmed spend of the sweep's own output | Nothing changes in the balance: the closed channel's funds stay behind `uncounted` until a sweep confirms, as for any sweep. LDK records the replacement before broadcasting it and is never told of the refusal, so it rebroadcasts the replacement, not the original, at each new block, and bumps from the replacement's fee. LDK Node's own report names a refused replacement as the latest spend meanwhile (External evidence; Open questions) | The wallet's. The original or a replacement confirms and pays the wallet, and the sweeper then records that transaction as the spend |
-| Fees are high for what a closed channel's outputs are worth: an output, new or left behind when only part of its sweep confirmed, is worth no more than its own input fee, or a new batch of outputs cannot pay its fee and a non-dust output (known limitation) | The sweep waits for fees to fall, with no event and no log line, however long that takes. A new output is `closing` with no `unlock_height` meanwhile, and one left behind stays behind `uncounted`. While the wait is for a batch or an output left behind, LDK also rewrites its whole sweeper state every 30 s and tries one waiting output or batch per run, which can delay other sweeps by a run each (External evidence) | The wallet's, on chain in outputs only it can spend |
-| Fees rise while a sweep of several outputs is unconfirmed, past what some of them are worth (known limitation) | LDK bumps the whole batch, so the larger outputs pay for the smaller ones. Compared with sweeping the larger ones alone, the wallet loses the sum, over the smaller ones, of each one's input fee minus its value. Two things bound that: the sweep must still pay a non-dust output, and LDK Node caps every fee estimate at 2,000 sat/vB, a rate it does not expect to reach. None of the wallet's own fee limits covers a sweep (Open questions). The alternative, leaving the sweep at its old fee, would hold back the larger outputs' full value until fees fall (External evidence) | The wallet's, less the fee |
+| Fees are above `MaxSweepFeeRate`, above `MaxSweepFeeShare`, or uneconomic for a closed channel's released outputs | LDK's sweeper defers fresh and orphaned outputs without invoking `get_change_destination_script()` or rewriting its store every 30 s, while still persisting `best_block`, confirmations and pruning. Small outputs over `MaxSweepFeeShare` or unable to cover their fee and dust are excluded individually during marginal admission so they do not hold back larger sibling outputs, and live `PendingFirstConfirmation` respends take precedence over deferred outputs. A deferred fresh output stays in `closing` (`unlock_height` null, `uncounted` false for a known, unlisted channel) with `held` naming `fee_over_limit`, `fee_over_share`, or `uneconomic`; an orphaned output left behind by a partial confirmation stays behind `uncounted`. Sweeps automatically once fees fall within policy or immediately on restart with raised limits (External evidence) | The wallet's, on chain in outputs only it can spend |
+| Fees rise while a sweep of several outputs is unconfirmed, past `MaxSweepFeeRate` or past what some of them are worth (known limitation) | LDK keeps every input of the live `PendingFirstConfirmation` batch, bumping up to `MaxSweepFeeRate` (25 sat/vB by default) and rebroadcasting the last signed transaction unchanged once capped, never blocked by `MaxSweepFeeShare`. Smaller inputs in the batch can therefore cost more than their value up to `MaxSweepFeeRate`, and if mempool minimums rise above `MaxSweepFeeRate` the capped transaction can be evicted until fees fall enough for periodic rebroadcasts to be re-accepted or the user restarts with a higher limit. Funds remain behind `uncounted` until a sweep confirms (External evidence) | The wallet's, less the fee |
+| Rare sequential two-channel fee spike: Channel A's released sweep is held under `MaxSweepFeeRate` or `MaxSweepFeeShare`, a new Channel B opens and force-closes with a claimed inbound HTLC, and the on-chain wallet holds zero confirmed BDK coins (known limitation) | `CloseBumpExecutor` needs confirmed BDK coins to fund Channel B's commitment and HTLC claim and cannot spend Channel A's unswept output while `OutputSweeper` holds it. `/balance` surfaces both `close_needs_coins` and Channel A's `closing` `held` reason simultaneously so the operator can either deposit confirmed on-chain coins or restart `tenderd` with a raised `--max-sweep-fee-rate-sat-per-vb` (and/or `--max-sweep-fee-percent`). Automatic `CloseBumpExecutor` to `OutputSweeper` runtime policy bypass is deferred so `SweepFeePolicy` stays static and avoids runtime bypass hazards (uncapping live RBF burns, 2,000 sat/vB fee escapes, multi-input burns above 100%, TOCTOU races between coin checks and sweeper ticks, and coupling `ChainSource` into `OutputSweeper`) | Channel A: the wallet's, on chain. Channel B's claimed inbound HTLC: at timeout risk if neither confirmed coins nor a raised sweep limit are supplied before its CLTV expiry |
 | A prepared direct send or bump is replayed while one of its inputs is locked, as by a splice that has since taken the coin | LDK Node restores any missing payment record and reports the broadcast as skipped. A send already in the wallet's view is held back from new-tip rebroadcasts while any input stays locked and resumes at the first tip after the unlock; one not yet in the view is retried at the next startup if the lock has cleared by then | The wallet's |
 | The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` (including between BDK changeset persist and `payments/` / `pending_payments/` write) | Reconciled at start through the durable operation ID. `txid` is appended, `broadcast_prepared_onchain_tx` re-applies any missing BDK/payment/tracker records and queues broadcast (restoring evicted-send protection and tip-change rebroadcast), and the send resumes in `confirming`. It is never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms. The rest stays the wallet's |
 | LDK Node's `prepared_onchain_txs` record for an unrecorded direct send is corrupt | Startup repair, event loop and other-`id` duplicate scans log a warning and pass over it (leaving the send untouched and never marking it `failed`). `GET /onchain-payments/{id}` and same-`id` `POST` answer `500`. LDK Node may still rebroadcast the transaction if it had already been applied to BDK, and because the duplicate scan skips it, a new `id` to the same address and amount is not flagged | Custody unaffected. Sending under a new `id` while the corrupt record's transaction may confirm can pay twice |
@@ -1272,8 +1297,8 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | A splice-in or on-chain send record cannot be decoded | The node still starts and `/balance` still answers. Any request naming an unreadable send by `id` (read, retry or bump) answers `500` naming the record, blocking duplicate sends on an ambiguous record, and a live splice-in whose record is missing or cannot be decoded, or any undecodable splice-in record (which may be a negotiation not yet in `splice_details`), shows in `uncounted`, not `pending`. Unlocked-splice checks still read LDK's pending splices. The duplicate scan for requests under another `id` skips unreadable records | Custody unaffected. Ambiguous sends are blocked rather than retried |
 | The LSP disconnects after receiving the wallet's `closing_signed` and broadcasts the cooperative close (traced in source, not reproduced) | LDK forgets its closing signature on disconnect and keeps listing the channel as closing while the on-chain wallet may already list the payout (External evidence). `uncounted` stays true while the channel is listed as closing so the payout is not double-counted | The wallet's, on chain once the close confirms |
 | The wallet closes the channel by force, as LDK does when a payment it sent is past its expiry and the LSP is gone | The channel's funds leave `spendable_msat` and stay behind `uncounted` until a commitment confirms. The wallet broadcasts its own once it has confirmed coins to pay for it, and without any it waits for a deposit or for the LSP's commitment (spec 00, Channel type). Once the wallet's confirms, its output is `closing` with an `unlock_height` the LSP's `to_self_delay` away, then the sweep's coins as in the row below. Payments that were on the channel stay behind `uncounted`. If the LSP's confirms instead, it is as the row below | The wallet's. Spec 00's Failure modes say what is at risk while the close waits |
-| The LSP closes the channel by force | `uncounted` until its commitment is six blocks deep. Then `closing` with no `unlock_height` until LDK's sweeper spends the output, within about 30 s unless it waits for fees to fall (below). Then the sweep's coins in `pending`, which wait as `no_channel` for the next channel. `uncounted` clears once the on-chain wallet has the sweep confirmed. Payments that were on the channel are behind `uncounted` | The wallet's, on chain |
-| The LSP's own transaction spends an output LDK's sweeper tracks, as it can when the wallet closed on a revoked state (known limitation) | Until the sweeper builds its own spend, `pending_msat` still counts the output as `closing`. From then on `uncounted` stays true until the LSP's transaction is 4,038 blocks deep, about four weeks, as LDK tracks the output that long (External evidence) and the on-chain wallet has no record of a transaction that pays it nothing | The LSP's: the wallet lost that output |
+| The LSP closes the channel by force | `uncounted` until its commitment is six blocks deep. Then `closing` with no `unlock_height` (and `held` if deferred by the sweep fee limits) until LDK's sweeper spends the output, within about 30 s unless it waits for fees to fall (above). Then the sweep's coins in `pending`, which wait as `no_channel` for the next channel. `uncounted` clears once the on-chain wallet has the sweep confirmed. Payments that were on the channel are behind `uncounted` | The wallet's, on chain |
+| The LSP's own transaction spends an output LDK's sweeper tracks, as it can when the wallet closed on a revoked state (or `tender recover` from another restored copy sweeps a deferred output; on the same node, `static_remote_sweep.rs:526` skips outputs the sweeper tracks) (known limitation) | Because `OutputSweeper` registers each tracked output with `Filter` at intake and handles `PendingInitialBroadcast` confirmations cleanly without panicking, it observes the external spend both before and after a restart. Until that spend confirms (or the sweeper builds its own), `pending_msat` still counts the output as `closing` (with any `held` reason). Once confirmed, it exits `closing`; for a counterparty spend that pays the wallet nothing, `uncounted` stays true until the transaction is 4,038 blocks deep, about four weeks, as LDK tracks the output that long (External evidence) | The LSP's on a revoked close; the wallet's on an external self-sweep |
 | A channel closes, or a splice locks, while the balance is read | It is read again, up to three times in all. A channel that changes across each is left out of both numbers, with `uncounted` true, until the next read | Unaffected |
 | A node on the route holds a send, or the LSP does not answer it | Its amount and fees leave `spendable_msat`. From the stuck-send threshold on it is `outgoing`, until it succeeds, fails, or LDK closes the channel for a payment past its expiry | The payment's: the payee's once it reveals the preimage, else the wallet's again |
 | The wallet restarts with a send in flight | The send is `outgoing` at once, however young, as the wallet does not remember when it was sent | As the row above |
@@ -1322,6 +1347,10 @@ earlier can already read the deposit and raise its `splice_in_held` or
     - a setting (`Builder::set_close_bump_config` with `CloseBumpConfig`) that
       limits the rate of the wallet's force-close and claims, with the
       exception for payments to the wallet (spec 00, Fee limits);
+    - a setting (`NodeBuilder::set_sweep_config` with `SweepConfig`) that sets
+      LDK's static sweep fee policy (`MaxSweepFeeRate` and `MaxSweepFeeShare`),
+      plus `hold: Option<SweepHoldReason>` on
+      `PendingSweepBalance::PendingBroadcast`;
     - tracking external splice-outs' confirmation status, conflicts and reorgs
       across later splices and channel closes;
     - a query for the rounds of the splice-outs made under given
@@ -1526,23 +1555,37 @@ fork `b050555cf` (paths under `lightning/src/` unless noted).
   `Funding` is reused on 0-conf splice rebroadcasts
   (`chain/chaininterface.rs:37-42`). `KVStore::write` orders per-key writes
   with no compare-and-swap (`util/persist.rs:289-310`).
-- **Output sweeper (`util/sweep.rs`, upstream PR #5181 on git.rust-bitcoin.org,
-  minus its last commit).** The background processor runs the sweeper every
-  30 s (`lightning-background-processor/src/lib.rs:174, 1294-1299`). Each run
-  handles one output or batch at most once per block height (`:535, 587`) at
-  the `OutputSpendingFee` estimate (`>= 253 sat/kW`, `:520-523`), persisting
-  on intake (`:435-480`). Pending batches rebroadcast unchanged until a
-  replacement pays `old_fee + 253 sat/kW` at a strictly higher rate
-  (`:835-846, 868-882`); the spend is recorded as latest (`:622`) before
-  `broadcast_transactions` (`:636-637`), which reports no refusal. Once built,
-  status never returns to `PendingInitialBroadcast` (`:150-250`). New outputs
-  worth at most their input fee are skipped (`:540-546`); a batch unable to
-  pay a non-dust output rotates and rewrites state every 30 s (`:587-588,
-  847-853`), and an output left behind after a partial confirm is retried
-  every run (`:769-779`). Replacements keep every input of the batch without
-  per-input economic checks (`:787-789`; fork removes upstream's refusal).
-  Confirmed spends are tracked for `PRUNE_DELAY_BLOCKS = 4,038` blocks
-  (`:52, 98-102, 886-900`), whoever spent the output.
+- **Output sweeper** (checked 2027-01-02 at `43cd6cb25`; `util/sweep.rs`,
+  upstream PR #5181 on git.rust-bitcoin.org minus its last commit, plus fork
+  `43cd6cb25`). The background processor runs
+  the sweeper every 30 s (`lightning-background-processor/src/lib.rs:174,
+  1294-1299`). Each run handles one output or batch at most once per block
+  height at the `OutputSpendingFee` estimate (`>= 253 sat/kW`), persisting on
+  intake. Fork `43cd6cb25` adds static non-TLV `SweepFeePolicy`
+  (`max_feerate_sat_per_1000_weight: Option<u32>`, `max_fee_percent:
+  Option<SweepFeePercent>` validated `1..=99` via `InvalidSweepFeePercent`),
+  `SweepHoldReason::{FeeRateOverLimit, FeeShareOverLimit, Uneconomic}`,
+  `OutputSweeper::{with_fee_policy, tracked_spendable_outputs_with_holds}`, and
+  a unified pure `plan_sweep_step`: live `PendingFirstConfirmation` respends
+  take precedence over deferred fresh or orphaned outputs and cap RBF bumps at
+  `max_feerate_sat_per_1000_weight` (rebroadcasting unchanged once capped, keeping all
+  inputs without per-input economic checks); fresh `PendingInitialBroadcast`
+  outputs and isolated orphaned `previous_tx` groups run per-input marginal
+  admission and batch `Self::sweep_weight` (including `VarInt(input_count)`)
+  against `destination.minimal_non_dust()` and `max_fee_percent`, reporting a
+  monotonic solo fee for held outputs and `Uneconomic` for dust-only or
+  `>= 100%` fee failures. When `plan.selected_batch` is `None`,
+  `regenerate_and_broadcast_spend_if_necessary` skips
+  `get_change_destination_script()` and leaves `dirty = false` (no 30 s KV
+  write spam) while still running `update_state` with `skip_persist = false` so
+  `best_block`, confirmations and pruning persist. `track_spendable_outputs`
+  registers each watched output with `Filter` (matching `ReadableArgs::read`),
+  and `OutputSpendStatus::confirmed` handles confirmed external spends of
+  `PendingInitialBroadcast` outputs without panicking. Pending replacements are
+  recorded as latest before `broadcast_transactions`, which reports no refusal;
+  once built, status never returns to `PendingInitialBroadcast`. Confirmed
+  spends are tracked for `PRUNE_DELAY_BLOCKS = 4,038` blocks, whoever spent the
+  output.
 
 ### LDK Node
 
@@ -1768,12 +1811,18 @@ Checked 2026-12-25 at pinned fork `a56fe9d` (paths under `src/`).
   `SpendableOutputs` forwards outputs to the sweeper except those already
   paying the on-chain wallet (`event.rs:2984-3002`); `list_balances` reads
   monitors then sweeper (`lib.rs:3576-3621`), creating a brief overlap window.
-  `sync_wallets` triggers a sweep pass on completion (`lib.rs:3386`); pending
-  sweeps expose `PendingBroadcast` (`balance.rs:361-365`) and
-  `latest_spending_txid` (`:373, 389`). Outbound Lightning sends are recorded
-  pending before handing to LDK (`payment/bolt11.rs:176`) and retried for 10 s
-  (`config.rs:41, 453-455`). Bought LSPS2 invoices request and register a final
-  CLTV delta of 44 (`liquidity/client/lsps2/mod.rs:54, 1280, 1294, 1319`).
+  `crates/ldk-engine` wires static `SweepConfig` via
+  `NodeBuilder::set_sweep_config` directly to
+  `OutputSweeper::with_fee_policy` without altering
+  `OnchainFeeEstimator::get_est_sat_per_1000_weight(OutputSpendingFee)`, and
+  populates `PendingSweepBalance::PendingBroadcast { hold, .. }` from
+  `OutputSweeper::tracked_spendable_outputs_with_holds`. `sync_wallets`
+  triggers a sweep pass on completion (`lib.rs:3386`); pending sweeps expose
+  `PendingBroadcast` and `latest_spending_txid`. Outbound Lightning sends are
+  recorded pending before handing to LDK (`payment/bolt11.rs:176`) and retried
+  for 10 s (`config.rs:41, 453-455`). Bought LSPS2 invoices request and register
+  a final CLTV delta of 44 (`liquidity/client/lsps2/mod.rs:54, 1280, 1294,
+  1319`).
 
 ### LDK Server and LSP LDK Node
 
@@ -1888,12 +1937,6 @@ fee rates).
 
 ## Open questions
 
-- **A limit on a sweep's fee rate.** LDK's sweeper takes its estimate from LDK
-  Node, and none of the wallet's fee limits covers it. The only cap is LDK
-  Node's 2,000 sat/vB (External evidence), and a batch bumped under it can pay
-  for outputs worth less than their fee (Failure modes). Open: the limit's
-  default, and whether a sweep above it waits for fees to fall or goes out at
-  the limit. Settled with a fee rate limit in rust-lightning's sweeper.
 - **Telling LDK's sweeper that a broadcast was refused.** A refused
   replacement stays the sweep's recorded spend, and the one LDK rebroadcasts,
   until a sweep confirms or a later bump replaces it (Failure modes). The

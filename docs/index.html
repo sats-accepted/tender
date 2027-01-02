@@ -363,7 +363,7 @@ footer {
 
 <section id="mechanisms">
 <h2>Key mechanisms</h2>
-<p>Four flows cover normal wallet operation. Every fee the wallet accepts on its own (liquidity, routing, automatic splice-in, and unnamed on-chain send) is bounded by a configurable limit; sweeps, send bumps, and user-named on-chain rates are outside those limits. A force-close by the wallet has a limit of its own, which payments it has claimed can raise.</p>
+<p>Four flows cover normal wallet operation. Every fee the wallet accepts on its own (liquidity, routing, automatic splice-in, automatic closed-channel sweep, and unnamed on-chain send) is bounded by a configurable limit; send bumps and user-named on-chain rates are outside those limits. A force-close by the wallet has a limit of its own, which payments it has claimed can raise.</p>
 
 <h3 id="mech-one-balance">1. One balance: zero-conf JIT receive and automatic deposit splice-in</h3>
 <p>The user sees one spendable balance and never opens or sizes a channel. Inbound Lightning payments grow the channel at zero confirmations; confirmed on-chain deposits splice into the same channel automatically.</p>

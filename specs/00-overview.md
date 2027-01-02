@@ -255,10 +255,11 @@ questions).
 ### Fee limits
 
 - Every fee the wallet can be charged has a limit: the LSP's liquidity fee on
-  a receive, the routing fee on a send, and the on-chain fee rate of a splice
-  or an on-chain send. A fee over its limit is refused, never paid silently.
-  The refusal names the limit, and also the quote if there is one. An on-chain
-  send may name its own fee rate instead (spec 03, Fee rate).
+  a receive, the routing fee on a send, and the on-chain fee rate of a splice,
+  an on-chain send, or a closed channel's sweep. A fee over its limit is
+  refused or held, never paid silently. The refusal or hold names the limit,
+  and also the quote or estimate if there is one. An on-chain send may name its
+  own fee rate instead (spec 03, Fee rate).
 - The wallet's own force-close and its claims on that close's payments have a
   limit of their own, 25 sat/vB by default
   (`--max-close-fee-rate-sat-per-vb`). Nobody can refuse these fees and try
@@ -290,12 +291,15 @@ questions).
   quote far above what the market charges. Each value below names its source,
   and a limit that another spec owns gives its default there. The defaults for
   the splice-in and send fee rates and the splice-in fee share are in spec 03.
-- A splice and a send have separate on-chain fee-rate limits, because only one
-  of the two has a user waiting. An automatic splice-in is bounded at 25 sat/vB
-  (`--max-splice-in-fee-rate-sat-per-vb`), so that deposits are not held up by
-  ordinary rises in fees. A send that names no rate is bounded at 15 sat/vB
-  (`--max-onchain-send-fee-rate-sat-per-vb`), since its user can name a higher
-  one (spec 03, Fee rate).
+- A splice, a send and a closed channel's sweep have separate on-chain fee
+  limits, because only a send has a user waiting. An automatic splice-in is
+  bounded at 25 sat/vB (`--max-splice-in-fee-rate-sat-per-vb`) and 30% of its
+  value (`--max-splice-in-fee-percent`), so that deposits are not held up by
+  ordinary rises in fees. A closed channel's sweep shares the same 25 sat/vB
+  (`--max-sweep-fee-rate-sat-per-vb`) and 30% (`--max-sweep-fee-percent`)
+  defaults as static startup configuration. A send that names no rate is
+  bounded at 15 sat/vB (`--max-onchain-send-fee-rate-sat-per-vb`), since its
+  user can name a higher one (spec 03, Fee rate).
 - The routing-fee limit defaults to 1% of the amount plus 50 sat, the limit
   LDK applies to a send that names none (External evidence).
 - The wallet chooses among the LSP's quotes itself: the cheapest
@@ -723,8 +727,8 @@ checked on the date in External evidence.
 ### LDK and rust-lightning
 
 - **Current fork pins** (`github.com/amackillop/rust-lightning`, branch
-  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2027-01-01): wallet pins
-  `6e32e1fa5`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
+  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2027-01-02): wallet pins
+  `43cd6cb25`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
   `8653ce2e1`. Wallet-only additions above `8653ce2e1` change no feature bits
   or wire messages: `ChannelManager::has_pending_inbound_payment`,
   `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` (fork variant
@@ -734,8 +738,11 @@ checked on the date in External evidence.
   penalties can differ slightly from upstream's `f64`), four
   `OutputSweeper`
   commits from upstream PR #5181 (retaining a broadcast sweep until a
-  replacement meets LDK's fee rule, plus the fork's fee-bump adjustment;
-  spec 03, External evidence),
+  replacement meets LDK's fee rule, plus the fork's fee-bump adjustment) plus
+  `SweepFeePolicy`, `SweepFeePercent`, `SweepHoldReason`,
+  `OutputSweeper::{with_fee_policy, tracked_spendable_outputs_with_holds}`, the
+  unified pure `plan_sweep_step`, and the external-spend `Filter` registration
+  and confirmation fix (`43cd6cb25`; spec 03, External evidence),
   `KeysManager::{v2_counterparty_closed_balance_spks,
   sign_v2_static_payment_outputs}`, `ChannelMonitor::get_counterparty_payment_script`,
   in-place `IndexedMap::clear` and `NetworkGraph::clear` plus atomic bounded
@@ -1346,7 +1353,7 @@ checked on the date in External evidence.
   bLIP. Settled by a spec for force-closes, and by whether LDK can carry the
   extra signatures.
 - **Leaving the forks.** The wallet extracts the fork's LDK Node `6d3123f` into
-  the internal `crates/ldk-engine` crate on rust-lightning `6e32e1fa5`, and the
+  the internal `crates/ldk-engine` crate on rust-lightning `43cd6cb25`, and the
   LSP runs its `8902f23` on rust-lightning `8653ce2e1` (both on branch
   `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora, bitreq, vss-client-ng and
@@ -1357,6 +1364,10 @@ checked on the date in External evidence.
     the commitment and HTLC claim broadcast tag fixes, the `ChannelMonitor`
     preimage and open-claim queries, PR #5181's sweeper
     commits with the fork's fee bump of a batch holding an uneconomic input,
+    `SweepFeePolicy`, `SweepFeePercent`, `SweepHoldReason`,
+    `OutputSweeper::{with_fee_policy, tracked_spendable_outputs_with_holds}`,
+    and the `OutputSweeper` external-spend `Filter` registration and
+    confirmation fix,
     the in-flight cap following splices
     (`outbound_max_htlc_value_in_flight_msat` at odd TLV `1_000_001`), and the
     splice-in and LSPS2 commits (per-attempt `user_splice_id`,
@@ -1375,6 +1386,8 @@ checked on the date in External evidence.
     `Node::set_event_sink`), the open-claim query, bump transaction recording
     and reservation, the close and claim fee planner,
     `Node::close_bump_status` with `CloseBumpFundingNeeded`,
+    `SweepConfig` with `NodeBuilder::set_sweep_config` and
+    `PendingSweepBalance::PendingBroadcast { hold, .. }`,
     `CloseChannelError` with `Node::{close_channel_detailed,
     force_close_channel_detailed}`, 25 sat/kWu on-chain send floor,
     `Node::onchain_fee_estimates`, and the +2 sat/kWu splice bump RBF margin,

@@ -1498,6 +1498,107 @@ fn a_channel_the_lsp_force_closes_is_uncounted_then_its_sweep_is_pending_coins()
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
+fn a_sweep_over_the_fee_limit_is_held_and_sweeps_after_restart_with_a_higher_limit()
+-> Result<(), Box<dyn Error>> {
+    const OWNED_MSAT: u64 = 49_500_000;
+    const MAX_SWEEP_FEE_MSAT: u64 = 2_000_000;
+    let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
+
+    let (project, lsp_id) = connected_direct()?;
+    // Before the wallet's first start reads the estimate, which the Esplora server then caches.
+    project.settle_fee_estimate(5)?;
+    let mut wallet = Wallet::new(
+        &project,
+        &lsp_id,
+        NO_RGS,
+        &[("TENDER_MAX_SWEEP_FEE_RATE_SAT_PER_VB", "1")],
+    )?;
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    let channel = the_api_channel(&wallet)?;
+
+    lsp_force_close(&project, &wallet, OWNED_MSAT)?;
+
+    // Six blocks deep, LDK releases the wallet's output to its sweeper, which holds it.
+    project.mine(6)?;
+    let held_part = tender_api::PendingPart::Closing {
+        amount_msat: msat(OWNED_MSAT),
+        channel_id: channel.channel_id.clone(),
+        unlock_height: None,
+        held: Some(tender_api::ClosingHold::FeeOverLimit {
+            estimate_sat_per_vb: 5,
+            limit_sat_per_vb: 1,
+        }),
+    };
+    let held = balance_once(
+        &wallet,
+        OWNED_MSAT,
+        "the sweep held over limit",
+        |balance| {
+            balance.pending.as_slice() == std::slice::from_ref(&held_part) && !balance.uncounted
+        },
+    )?;
+    assert_eq!(held.spendable_msat.0.0, 0);
+    assert_eq!(project.mempool_size()?, 0);
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        format!(
+            "0 msat spendable, {OWNED_MSAT} msat pending\n  {OWNED_MSAT} msat closing \
+             (channel {}, released, sweep held: estimate 5 sat/vB, limit 1 sat/vB)",
+            channel.channel_id
+        )
+    );
+
+    // Mining further blocks keeps advancing the sweeper's persisted best_block without sweeping.
+    let synced_before = held.lightning_synced_at.clone();
+    project.mine(3)?;
+    let still_held = balance_once(
+        &wallet,
+        OWNED_MSAT,
+        "the wallet to sync past the extra blocks",
+        |balance| balance.lightning_synced_at != synced_before,
+    )?;
+    assert_eq!(still_held.pending, [held_part]);
+    assert!(!still_held.uncounted, "{still_held:?}");
+    assert_eq!(project.mempool_size()?, 0);
+
+    // Raising the static sweep limit on restart sweeps immediately.
+    wallet.restart(&project, &[("TENDER_MAX_SWEEP_FEE_RATE_SAT_PER_VB", "25")])?;
+    balance_once(
+        &wallet,
+        OWNED_MSAT,
+        "the sweep broadcast after restart",
+        |balance| {
+            balance
+                .pending
+                .iter()
+                .any(|part| matches!(part, tender_api::PendingPart::Unconfirmed { .. }))
+        },
+    )?;
+    assert_eq!(project.mempool_size()?, 1);
+
+    project.mine(1)?;
+    let coins = balance_once(
+        &wallet,
+        OWNED_MSAT,
+        "the sweep's coins confirmed",
+        |balance| {
+            matches!(
+                balance.pending.as_slice(),
+                [tender_api::PendingPart::NoChannel { .. }]
+            ) && !balance.uncounted
+        },
+    )?;
+    assert_eq!(coins.spendable_msat.0.0, 0);
+    assert!(
+        coins.pending_msat.0.0 < OWNED_MSAT
+            && coins.pending_msat.0.0 >= OWNED_MSAT - MAX_SWEEP_FEE_MSAT,
+        "{coins:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
 fn a_stuck_send_is_outgoing_across_a_restart_until_it_fails_back() -> Result<(), Box<dyn Error>> {
     const OPENED_MSAT: u64 = 49_500_000;
     // An hour, on both sides of the restart, so only the restart can show the send.

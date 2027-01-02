@@ -2251,6 +2251,7 @@ fn vss_store_build_error(logger: &Logger, e: VssStoreBuildError) -> BuildError {
         VssStoreBuildError::UnsupportedSchemaVersion { .. } => BuildError::UnsupportedSchemaVersion,
         VssStoreBuildError::TransportFailed { .. } => BuildError::TransportFailed,
         VssStoreBuildError::TlsCryptoProviderMissing => BuildError::TlsCryptoProviderMissing,
+        VssStoreBuildError::UnexpectedLeaseEpoch { .. } => BuildError::TransportFailed,
         VssStoreBuildError::UnsupportedRuntime => BuildError::RuntimeSetupFailed,
     }
 }

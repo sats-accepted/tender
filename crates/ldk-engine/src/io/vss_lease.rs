@@ -351,10 +351,11 @@ impl AcquiredLease {
             },
             e => negotiation_error("AcquireLease", e),
         })?;
-        if response.lease_epoch < 1 {
-            return Err(VssStoreBuildError::TransportFailed {
-                operation: "AcquireLease",
-                message: format!("Invalid lease epoch {}", response.lease_epoch),
+        // Setup writes trust this epoch, so a regressed one would move the manifest backwards.
+        if plan.expected_epoch.checked_add(1) != Some(response.lease_epoch) {
+            return Err(VssStoreBuildError::UnexpectedLeaseEpoch {
+                expected_epoch: plan.expected_epoch.unsigned_abs(),
+                acquired_epoch: response.lease_epoch,
             });
         }
 

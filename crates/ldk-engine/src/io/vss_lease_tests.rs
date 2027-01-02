@@ -61,6 +61,8 @@ pub(super) enum Fault {
 #[derive(Default)]
 pub(super) struct Script {
     observed: GetLeaseResponse,
+    /// Answers `AcquireLease` with this epoch instead of the successor.
+    acquired_epoch: Option<i64>,
     faults: HashMap<&'static str, Fault>,
     /// How many more requests to a route fail with a server error.
     transient: HashMap<&'static str, usize>,
@@ -148,7 +150,7 @@ impl MockVss {
             "/acquireLease" => {
                 let request = AcquireLeaseRequest::decode(body).unwrap();
                 AcquireLeaseResponse {
-                    lease_epoch: request.expected_epoch + 1,
+                    lease_epoch: script.acquired_epoch.unwrap_or(request.expected_epoch + 1),
                     initialized: script.observed.initialized,
                 }
                 .encode_to_vec()
@@ -825,6 +827,42 @@ async fn a_negative_observed_epoch_is_refused() {
         }
     );
     assert_eq!(server.paths(), ["/getLease"]);
+}
+
+#[tokio::test]
+async fn an_acquired_epoch_other_than_the_successor_is_refused_before_any_write() {
+    let forced = || start_mode(VssStartMode::ForceTakeover { expected_epoch: 9 });
+    for options in [VssOptions::default, forced] {
+        for acquired_epoch in [-1, 0, 1, 9, 11] {
+            let server = MockVss::start();
+            server.observed(LeaseState::Held, 9, false);
+            server.script.lock().unwrap().acquired_epoch = Some(acquired_epoch);
+
+            assert_eq!(
+                refused(&server, options()),
+                VssStoreBuildError::UnexpectedLeaseEpoch {
+                    expected_epoch: 9,
+                    acquired_epoch
+                }
+            );
+            assert_eq!(server.paths().last().unwrap(), "/acquireLease");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_first_lease_other_than_epoch_one_is_refused() {
+    let server = MockVss::start();
+    server.script.lock().unwrap().acquired_epoch = Some(2);
+
+    assert_eq!(
+        refused(&server, start_mode(VssStartMode::InitializeEmpty)),
+        VssStoreBuildError::UnexpectedLeaseEpoch {
+            expected_epoch: 0,
+            acquired_epoch: 2
+        }
+    );
+    assert_eq!(server.paths(), ["/getLease", "/acquireLease"]);
 }
 
 #[tokio::test]

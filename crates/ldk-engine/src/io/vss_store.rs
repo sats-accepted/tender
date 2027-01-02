@@ -1887,6 +1887,15 @@ pub enum VssStoreBuildError {
     ///
     /// [`CryptoProvider`]: rustls::crypto::CryptoProvider
     TlsCryptoProviderMissing,
+    /// `AcquireLease` did not answer with the successor of the epoch it was bound to.
+    ///
+    /// Nothing is written and no release is sent, so the lease may be left held.
+    UnexpectedLeaseEpoch {
+        /// The epoch the request was bound to.
+        expected_epoch: u64,
+        /// The epoch the server answered with.
+        acquired_epoch: i64,
+    },
     /// The caller-supplied Tokio runtime is not multi-threaded.
     UnsupportedRuntime,
 }
@@ -1943,6 +1952,14 @@ impl fmt::Display for VssStoreBuildError {
                 write!(f, "VSS {} failed: {}", operation, message)
             }
             Self::TlsCryptoProviderMissing => write!(f, "No rustls CryptoProvider is installed"),
+            Self::UnexpectedLeaseEpoch {
+                expected_epoch,
+                acquired_epoch,
+            } => write!(
+                f,
+                "VSS AcquireLease bound to epoch {} answered epoch {}",
+                expected_epoch, acquired_epoch
+            ),
             Self::UnsupportedRuntime => {
                 write!(f, "The supplied Tokio runtime is not multi-threaded")
             }

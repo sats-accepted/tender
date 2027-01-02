@@ -313,6 +313,11 @@ across two keyspaces and double the internal runtimes and connections of
     `initialized`, if and only if `req.force_takeover == true` **or**
     `(req.device_id.is_some() && row.device_id == req.device_id)`. Otherwise
     refuse with `LEASE_HELD_EXCEPTION`, regardless of `last_heartbeat_at`.
+- Every successful case above, the retry included, answers
+  `expected_epoch + 1`. `VssStore` checks this and refuses any other epoch
+  (`UnexpectedLeaseEpoch`) before it writes anything: a lower epoch would let
+  setup move the store's epoch backwards. It sends no `ReleaseLease`, because
+  the epoch it would name is the one it has just rejected.
 
 ### Bootstrap, schema check and setup errors
 
@@ -341,8 +346,9 @@ across two keyspaces and double the internal runtimes and connections of
   `last_heartbeat_secs`), `RemoteStoreNotFound`, `MissingInitializedState`,
   `MissingFreshnessManifest` (spec 06), `FreshnessMismatch` (spec 06),
   `FreshnessCellFailed` (spec 06), `UnsupportedServer`, `AuthFailed`,
-  `UnsupportedSchemaVersion`, `TransportFailed`, `KeyDerivationFailed`, and
-  `TlsCryptoProviderMissing`. `Wallet::start_with_vss` reports a store's refusal
+  `UnsupportedSchemaVersion`, `TransportFailed`, `KeyDerivationFailed`,
+  `TlsCryptoProviderMissing`, and `UnexpectedLeaseEpoch` (a `VssStoreBuildError`
+  that `BuildError` reports as `TransportFailed`). `Wallet::start_with_vss` reports a store's refusal
   as `StartError::OpenVssStore`, which carries the `VssStoreBuildError` whole.
 
 ### Transaction fencing, per-key sequence and retry idempotency
@@ -531,6 +537,7 @@ across two keyspaces and double the internal runtimes and connections of
 | The same device crashes and restarts under `DeviceId` (matching `device_id`) | Reclaims the held lease automatically by bumping `lease_epoch` (`E -> E + 1`) with a fresh `owner_id`, fencing any lingering old process on that device (even if startup later fails schema or freshness verification) | Unaffected if the crashed process stopped (or hits `LEASE_EPOCH_MISMATCH_EXCEPTION` before it broadcasts). If two live processes share one `device_id`, BOLT 5 risk applies |
 | A restored wallet, existing VSS daemon, or stateless resume points at an empty remote VSS store (mistyped URL, wrong auth principal, or wiped server) | Refused at start (`RemoteStoreNotFound`, naming the endpoint and derived `store_id`). No lease row or empty node is created | Unaffected. Nothing moved. If the server actually lost state, an explicit `--init-vss` starts seed-only recovery per spec 02 |
 | Tender points at an unpatched `vss-server` that lacks `/vss/getLease` or `/vss/acquireLease`, or at a legacy V0 or non-empty unversioned VSS store | Refused at start (`UnsupportedServer` or `UnsupportedSchemaVersion`, releasing the lease cleanly if acquired). Tender never falls back to unfenced writes or to V0 without AAD | Unaffected. Nothing moved |
+| `AcquireLease` answers an epoch other than `expected_epoch + 1` (a faulty or dishonest server) | Refused at start (`UnexpectedLeaseEpoch`) with nothing written and no `ReleaseLease`, so the server may leave the lease `held`. Under `Strict`, or `DeviceId` from another device, resuming needs `--force-takeover <epoch>` | Unaffected. Nothing moved |
 | `SigsAuth` fails (wrong key, or client clock more than 24 h off server time) | Refused at start (`AuthFailed`) | Unaffected. Nothing moved |
 | The user invokes `--force-takeover <epoch>` while the old VSS device at `<epoch>` is still alive or partitioned | The server bumps `lease_epoch` and rejects future VSS writes from the old device, even if the incoming startup later fails `vss_schema_version` or `FreshnessMismatch` verification and releases `E + 1` (spec 06). The old device halts **only** when a write, delete, or `RenewLease` receives `LEASE_EPOCH_MISMATCH_EXCEPTION`, never on a silent partition or timeout. Until it halts, its in-memory `ChannelMonitor` or broadcaster can still sign and broadcast a revoked commitment. If another successor already advanced past `<epoch>`, `--force-takeover <epoch>` is refused rather than stealing the successor | At risk: if the old device broadcasts a revoked commitment before it halts on evidence, the LSP claims the entire channel balance under BOLT 5 |
 | The VSS server is unreachable while the node runs | `RenewLease` failures and timeouts are logged without halting the node, so the node rides out transient outages (while `last_heartbeat_at` goes stale). Channel updates stall on remote writes. If persistence fails unrecoverably after `VssStore`'s retry policy, LDK panics or halts (spec 04). When VSS returns, the node continues on its held epoch unless a successor took over during the outage. In that case the next renewal or write returns `LEASE_EPOCH_MISMATCH_EXCEPTION` and halts the node | Unaffected during the outage if no other instance took over, within `to_self_delay` (spec 01, Failure modes). If a successor took over during the outage while this instance stayed alive, BOLT 5 risk applies |

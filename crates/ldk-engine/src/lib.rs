@@ -3880,11 +3880,19 @@ impl Node {
         payment_hash: &PaymentHash,
     ) -> Result<InboundPaymentLookup, Error> {
         self.runtime
-            .block_on(self.inbound_payment_hash_index.lookup(
-                &self.payment_store,
-                &self.channel_manager,
-                payment_hash,
-            ))
+            .block_on(self.inbound_payment_by_hash_async(payment_hash))
+    }
+
+    /// Async counterpart to [`Self::inbound_payment_by_hash`] that awaits the inbound payment
+    /// hash index and payment store directly without blocking a Tokio worker or blocking-pool
+    /// thread.
+    pub async fn inbound_payment_by_hash_async(
+        &self,
+        payment_hash: &PaymentHash,
+    ) -> Result<InboundPaymentLookup, Error> {
+        self.inbound_payment_hash_index
+            .lookup(&self.payment_store, &self.channel_manager, payment_hash)
+            .await
     }
 
     /// Looks up many inbound BOLT11 payments at once, returning one item per element of

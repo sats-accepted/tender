@@ -1084,17 +1084,14 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// The node's payment store cannot be read, the wallet's record of why a send older code
-    /// failed cannot be read or is corrupt, or the runtime shuts down.
+    /// The node's payment store cannot be read, or the wallet's record of why a send older code
+    /// failed cannot be read or is corrupt.
     pub async fn payment(&self, payment_hash: PaymentHash) -> Result<Option<Payment>, PayError> {
         let payment_id = PaymentId(payment_hash.0);
         let stored = self
-            .blocking(move |node| node.payment_record(&payment_id))
+            .node
+            .payment_record_async(&payment_id)
             .await
-            .map_err(|source| PayError::ReadShutdown {
-                payment_hash,
-                source,
-            })?
             .map_err(|source| PayError::Payment {
                 payment_hash,
                 source,
@@ -1108,17 +1105,11 @@ impl Wallet {
                 amount,
                 ..
             }) if legacy => {
-                let kv = self.kv.clone();
-                let reason = joined(
-                    self.runtime
-                        .spawn(async move { kv.send_failure(payment_hash).await }),
-                )
-                .await
-                .map_err(|source| PayError::ReadShutdown {
-                    payment_hash,
-                    source,
-                })?
-                .map_err(PayError::Kv)?;
+                let reason = self
+                    .kv
+                    .send_failure(payment_hash)
+                    .await
+                    .map_err(PayError::Kv)?;
                 Ok(Some(Payment {
                     payment_hash,
                     amount,

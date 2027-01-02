@@ -1490,9 +1490,7 @@ impl From<InvoiceError> for Problem {
             InvoiceError::ClaimInProgress { .. } => WalletProblem::ClaimInProgress,
             InvoiceError::Clock { .. } => WalletProblem::ClockBeforeEpoch,
             InvoiceError::Kv(_) => WalletProblem::InvoiceUnreadable,
-            InvoiceError::NotRunning { .. } | InvoiceError::Shutdown { .. } => {
-                WalletProblem::Stopping
-            }
+            InvoiceError::NotRunning { .. } => WalletProblem::Stopping,
             InvoiceError::Payments { .. } | InvoiceError::Unrecorded { .. } => {
                 WalletProblem::PaymentsUnreadable
             }

@@ -53,12 +53,6 @@ pub enum InvoiceError {
         #[source]
         source: NodeError,
     },
-    #[error("reading invoice {payment_hash}: the runtime shut down")]
-    Shutdown {
-        payment_hash: PaymentHash,
-        #[source]
-        source: JoinError,
-    },
     #[error("invoice {payment_hash} was paid but the node recorded no amount for it")]
     Unrecorded { payment_hash: PaymentHash },
 }
@@ -66,9 +60,7 @@ pub enum InvoiceError {
 impl InvoiceError {
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::ClaimInProgress { .. } | Self::NotRunning { .. } | Self::Shutdown { .. } => {
-                ErrorKind::Transient
-            }
+            Self::ClaimInProgress { .. } | Self::NotRunning { .. } => ErrorKind::Transient,
             Self::Clock { .. } | Self::Kv(_) | Self::Payments { .. } | Self::Unrecorded { .. } => {
                 ErrorKind::Internal
             }
@@ -366,13 +358,13 @@ fn state_from_lookup<E>(
 }
 
 /// The state now of the recorded invoice `bolt11`.
-fn state_of_with(
+fn state_from_result(
     bolt11: &Bolt11Invoice,
     now: impl FnOnce() -> Result<Duration, SystemTimeError>,
-    lookup: impl FnOnce(&PaymentHash) -> Result<InboundPaymentLookup, NodeError>,
+    arrived: Result<InboundPaymentLookup, NodeError>,
 ) -> Result<CoreState, InvoiceError> {
     let payment_hash = bolt11.payment_hash();
-    let arrived = lookup(&payment_hash).map_err(|source| match source {
+    let arrived = arrived.map_err(|source| match source {
         NodeError::NotRunning => InvoiceError::NotRunning {
             payment_hash,
             source,
@@ -397,9 +389,10 @@ fn unix_now() -> Result<Duration, SystemTimeError> {
     SystemTime::now().duration_since(UNIX_EPOCH)
 }
 
-/// The state now of the recorded invoice `bolt11`; blocking.
-fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<CoreState, InvoiceError> {
-    state_of_with(bolt11, unix_now, |hash| node.inbound_payment_by_hash(hash))
+async fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<CoreState, InvoiceError> {
+    let payment_hash = bolt11.payment_hash();
+    let arrived = node.inbound_payment_by_hash_async(&payment_hash).await;
+    state_from_result(bolt11, unix_now, arrived)
 }
 
 #[cfg(test)]
@@ -416,7 +409,7 @@ pub(crate) async fn read(
     else {
         return Ok(None);
     };
-    let core_state = state_of(node, &bolt11)?;
+    let core_state = state_of(node, &bolt11).await?;
     Ok(Some(Invoice::from_raw(
         bolt11,
         raw,
@@ -1073,8 +1066,8 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// Its record cannot be read or decoded, a payment to it is being claimed, the node's
-    /// payments cannot be read or record a claim with no amount, or the runtime shuts down.
+    /// Its record cannot be read or decoded, a payment to it is being claimed, or the node's
+    /// payments cannot be read or record a claim with no amount.
     pub async fn invoice(
         &self,
         payment_hash: PaymentHash,
@@ -1091,20 +1084,11 @@ impl Wallet {
         else {
             return Ok(None);
         };
-        let (bolt11, core_state) = self
-            .blocking(move |node| {
-                let core_state = state_of(node, &bolt11);
-                (bolt11, core_state)
-            })
-            .await
-            .map_err(|source| InvoiceError::Shutdown {
-                payment_hash,
-                source,
-            })?;
+        let core_state = state_of(&self.node, &bolt11).await?;
         Ok(Some(Invoice::from_raw(
             bolt11,
             raw,
-            InvoiceState::new(core_state?, failure),
+            InvoiceState::new(core_state, failure),
         )))
     }
 
@@ -1601,13 +1585,6 @@ mod tests {
                 ErrorKind::Internal,
             ),
             (
-                InvoiceError::Shutdown {
-                    payment_hash: hash,
-                    source: crate::cancelled(),
-                },
-                ErrorKind::Transient,
-            ),
-            (
                 InvoiceError::Unrecorded { payment_hash: hash },
                 ErrorKind::Internal,
             ),
@@ -1622,10 +1599,10 @@ mod tests {
         let now = Duration::from_hours(500_000);
         let past_ts = UNIX_EPOCH + now - Duration::from_hours(10);
         let bolt11 = invoice_at(PaymentHash([1; 32]), past_ts);
-        let err = state_of_with(
+        let err = state_from_result(
             &bolt11,
             || Ok(now),
-            |_| Ok(InboundPaymentLookup::ClaimInProgress { payment_id: None }),
+            Ok(InboundPaymentLookup::ClaimInProgress { payment_id: None }),
         )
         .unwrap_err();
         assert!(matches!(

@@ -1008,7 +1008,8 @@ checked on the date in External evidence.
     RBF margin, spec 03),
     `EventSink` / `EventCommit` / `Node::set_event_sink` /
     `decode_legacy_event_queue` / `Node::{is_claim_committed,
-    is_claim_committed_async, is_channel_close_committed, payment_record_async}`
+    is_claim_committed_async, is_channel_close_committed,
+    inbound_payment_by_hash_async, payment_record_async}`
     / `OnchainPayment::{committed_tx_statuses, prepared_onchain_tx_async}`,
     `Node::has_open_bump_claims`,
     `Node::close_bump_status` (`CloseBumpFundingNeeded`),

@@ -5509,4 +5509,296 @@ mod tests {
             }
         });
     }
+
+    #[derive(Clone, Default)]
+    struct StallController {
+        namespace: Arc<std::sync::Mutex<Option<(&'static str, &'static str)>>>,
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl StallController {
+        fn clear(&self) {
+            *self.namespace.lock().unwrap() = None;
+        }
+
+        async fn assert_cancels_on_drop<F: Future>(
+            &self,
+            namespace: (&'static str, &'static str),
+            lookup: F,
+        ) {
+            use std::sync::atomic::Ordering;
+
+            *self.namespace.lock().unwrap() = Some(namespace);
+            self.dropped.store(false, Ordering::Release);
+            let mut lookup = Box::pin(lookup);
+            let started = self.started.notified();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    _ = &mut lookup => panic!("stalled {namespace:?} read returned"),
+                    () = started => {}
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!self.dropped.load(Ordering::Acquire));
+            drop(lookup);
+            assert!(self.dropped.load(Ordering::Acquire));
+        }
+    }
+
+    struct StallingReadStore {
+        inner: PaginatedKVStoreSyncWrapper<Arc<Memory>>,
+        stall: StallController,
+    }
+
+    impl tender_ldk_engine::lightning::util::persist::KVStore for StallingReadStore {
+        fn read(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+        ) -> impl Future<Output = io::Result<Vec<u8>>> + 'static + Send {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            let stall = self
+                .stall
+                .namespace
+                .lock()
+                .unwrap()
+                .is_some_and(|(primary, secondary)| {
+                    primary == primary_namespace && secondary == secondary_namespace
+                });
+            let started = Arc::clone(&self.stall.started);
+            let dropped = Arc::clone(&self.stall.dropped);
+            let fallback =
+                (!stall).then(|| self.inner.read(primary_namespace, secondary_namespace, key));
+            async move {
+                if let Some(future) = fallback {
+                    return future.await;
+                }
+                let _flag = DropFlag(dropped);
+                started.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        fn write(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+            buf: Vec<u8>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            self.inner
+                .write(primary_namespace, secondary_namespace, key, buf)
+        }
+
+        fn remove(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+            lazy: bool,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            self.inner
+                .remove(primary_namespace, secondary_namespace, key, lazy)
+        }
+
+        fn list(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+        ) -> impl Future<Output = io::Result<Vec<String>>> + 'static + Send {
+            self.inner.list(primary_namespace, secondary_namespace)
+        }
+    }
+
+    impl PaginatedKVStore for StallingReadStore {
+        fn list_paginated(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            page_token: Option<PageToken>,
+        ) -> impl Future<Output = io::Result<PaginatedListResponse>> + 'static + Send {
+            self.inner
+                .list_paginated(primary_namespace, secondary_namespace, page_token)
+        }
+    }
+
+    impl BatchKVStore for StallingReadStore {
+        fn write_batch(
+            &self,
+            ops: Vec<BatchOp>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            self.inner.write_batch(ops)
+        }
+    }
+
+    fn seed_legacy_failed_send(memory: &Memory, payment_hash: PaymentHash) {
+        use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+        use tender_ldk_engine::lightning::util::ser::Writeable;
+        use tender_ldk_engine::payment::{
+            PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+        };
+
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::META_SECONDARY,
+                kv::SCHEMA_VERSION_KEY,
+                kv::SchemaVersion {
+                    version: kv::SCHEMA_VERSION,
+                    network: Network::Regtest,
+                }
+                .encode(),
+            )
+            .unwrap();
+        let older = PaymentDetails {
+            id: PaymentId(payment_hash.0),
+            kind: PaymentKind::Bolt11 {
+                hash: payment_hash,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            amount_msat: Some(1_000_000),
+            fee_paid_msat: None,
+            direction: PaymentDirection::Outbound,
+            status: PaymentStatus::Failed,
+            latest_update_timestamp: 0,
+        };
+        memory
+            .write("payments", "", &payment_hash.to_string(), older.encode())
+            .unwrap();
+    }
+
+    fn signed_test_invoice(payment_hash: PaymentHash) -> String {
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        InvoiceBuilder::new(Currency::Regtest)
+            .description("async lookup".to_string())
+            .payment_hash(payment_hash)
+            .payment_secret(PaymentSecret([0x11; 32]))
+            .current_timestamp()
+            .expiry_time(Duration::from_secs(3_600))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn invoice_and_payment_lookups_skip_the_blocking_pool_and_cancel_on_drop() {
+        use tokio::sync::oneshot;
+
+        let esplora = StubEsplora::start();
+        let settings = offline(&esplora);
+        let memory = Arc::new(Memory::default());
+        let legacy_send = PaymentHash([0x7c; 32]);
+        seed_legacy_failed_send(&memory, legacy_send);
+        let stall = StallController::default();
+        let store = StallingReadStore {
+            inner: PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+            stall: stall.clone(),
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+
+        runtime.block_on(async move {
+            let wallet =
+                Wallet::start_with_store(&settings, vector(), store, handle, unexpected_fail_stop)
+                    .await
+                    .unwrap();
+
+            let payment_hash = PaymentHash([0x5a; 32]);
+            wallet
+                .kv
+                .write_invoice(payment_hash, &signed_test_invoice(payment_hash), None)
+                .await
+                .unwrap();
+            let route = Reason::from_ldk(Some(PaymentFailureReason::RouteNotFound));
+            wallet
+                .kv
+                .set_send_failure(legacy_send, route)
+                .await
+                .unwrap();
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+            entered_rx.await.unwrap();
+
+            let timeout = Duration::from_secs(5);
+            let invoice = tokio::time::timeout(timeout, wallet.invoice(payment_hash))
+                .await
+                .expect("Wallet::invoice stalled on saturated blocking pool")
+                .unwrap()
+                .expect("seeded invoice must be found");
+            assert_eq!(invoice.bolt11().payment_hash(), payment_hash);
+            assert_eq!(invoice.state(), InvoiceState::Open { failure: None });
+
+            let unknown_send = PaymentHash([0x6b; 32]);
+            let payment = tokio::time::timeout(timeout, wallet.payment(unknown_send))
+                .await
+                .expect("Wallet::payment stalled on saturated blocking pool")
+                .unwrap();
+            assert_eq!(payment, None);
+
+            let legacy_payment = tokio::time::timeout(timeout, wallet.payment(legacy_send))
+                .await
+                .expect("legacy Wallet::payment stalled on saturated blocking pool")
+                .unwrap();
+            assert_eq!(
+                legacy_payment,
+                Some(Payment {
+                    payment_hash: legacy_send,
+                    amount: Some(Msat(1_000_000)),
+                    state: SendState::Failed {
+                        reason: Some(route),
+                    },
+                })
+            );
+
+            stall
+                .assert_cancels_on_drop(
+                    ("inbound_payments_by_hash", ""),
+                    wallet.invoice(payment_hash),
+                )
+                .await;
+            stall
+                .assert_cancels_on_drop(("payments", ""), wallet.payment(unknown_send))
+                .await;
+            stall
+                .assert_cancels_on_drop(
+                    (kv::PRIMARY, kv::SENDS_SECONDARY),
+                    wallet.payment(legacy_send),
+                )
+                .await;
+
+            stall.clear();
+            let _ = release_tx.send(());
+            blocker.await.unwrap();
+            wallet.stop().await.unwrap();
+        });
+    }
 }

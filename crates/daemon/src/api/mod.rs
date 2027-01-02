@@ -316,6 +316,44 @@ mod tests {
         assert_eq!(answer.headers()["allow"], "GET,HEAD");
     }
 
+    #[cfg(not(feature = "fault-injection"))]
+    #[test]
+    fn a_default_tenderd_serves_no_fault_route() {
+        use tower::ServiceExt;
+        test_router::with_router("no-fault-route", async |app| {
+            let request = axum::http::Request::post("/faults/block")
+                .header(CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            let status = answer.status().as_u16();
+            let bytes = axum::body::to_bytes(answer.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let problem: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                (status, problem["type"].as_str()),
+                (404, Some("/problems/not-found")),
+                "{problem}"
+            );
+        });
+    }
+
+    #[test]
+    fn fault_injection_is_not_a_default_feature() {
+        let defaults: Vec<_> = include_str!("../../Cargo.toml")
+            .lines()
+            .skip_while(|line| line.trim() != "[features]")
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .filter(|line| {
+                line.split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == "default")
+            })
+            .collect();
+        assert_eq!(defaults, Vec::<&str>::new());
+    }
+
     #[test]
     fn the_openapi_document_describes_the_routes() {
         let (_, document) = routes().split_for_parts();

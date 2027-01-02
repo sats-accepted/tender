@@ -2066,22 +2066,6 @@ fn an_embedded_wallets_preflight_and_fee_estimate_match_the_send_it_makes()
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
-fn a_default_tenderd_serves_no_fault_route() -> Result<(), Box<dyn Error>> {
-    let (_project, wallet) = no_payer()?;
-    let (status, _, problem) = wallet.api_post("/faults/block", &serde_json::json!({}))?;
-    assert_eq!(
-        (
-            status,
-            problem.get("type").and_then(serde_json::Value::as_str)
-        ),
-        (StatusCode::NOT_FOUND, Some("/problems/not-found")),
-        "{problem}"
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "needs Docker and just images; run with just e2e"]
 fn an_address_is_one_of_the_wallets_network_never_repeats_and_a_deposit_to_it_is_pending_once_both_wallets_sync()
 -> Result<(), Box<dyn Error>> {
     let (project, mut wallet) = no_payer()?;

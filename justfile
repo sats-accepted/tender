@@ -127,6 +127,29 @@ web-shots out=".drafts/web-shots":
     tsc -b "$dir/tsconfig.json"
     node nix/web-shots.mjs "$dir" "{{out}}" "$chromium"
 
+# Run headless Chromium DOM and event wiring tests for the web page
+web-browser-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    chromium="${CHROMIUM:-$(command -v chromium || command -v google-chrome || true)}"
+    if [ -z "$chromium" ]; then
+        echo "error: chromium or google-chrome not found in PATH; install one or set CHROMIUM=/path/to/chromium" >&2
+        exit 1
+    fi
+    resolved=$(command -v "$chromium" 2>/dev/null || true)
+    if [ -z "$resolved" ] || [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
+        echo "error: CHROMIUM is not an executable file: $chromium" >&2
+        exit 1
+    fi
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cp -r crates/web/page/. "$dir"
+    rm -rf "$dir/build"
+    tsc -b "$dir/tsconfig.json"
+    WEB_PAGE_DIR="$dir" CHROMIUM="$resolved" node --test nix/web-browser-check.mjs
+
 # Rewrite the web page's fixtures from tender-api's types
 web-fixtures:
     TENDER_WEB_FIXTURES=write cargo test -p tender-web page_fixtures

@@ -412,6 +412,17 @@ impl From<MaxSpliceInFeeRate> for FeeRate {
 }
 
 fee_rate_limit!(
+    /// The highest on-chain fee rate automatic closed-channel sweeps pay; defaults to 25 sat/vB.
+    MaxSweepFeeRate = 25
+);
+
+impl From<MaxSweepFeeRate> for FeeRate {
+    fn from(limit: MaxSweepFeeRate) -> Self {
+        Self::from(limit.0)
+    }
+}
+
+fee_rate_limit!(
     /// The highest on-chain fee rate a send that names none bids; defaults to 15 sat/vB.
     MaxOnchainSendFeeRate = 15
 );
@@ -875,7 +886,16 @@ mod tests {
         let one = SatPerVb::new(1).unwrap();
         assert_eq!(FeeRate::from(MaxOnchainSendFeeRate(one)).sat_per_kwu(), 250);
         assert_eq!(FeeRate::from(MaxSpliceInFeeRate(one)).sat_per_kwu(), 253);
+        assert_eq!(FeeRate::from(MaxSweepFeeRate(one)).sat_per_kwu(), 253);
         assert_eq!(FeeRate::from(MaxCloseFeeRate(one)).sat_per_kwu(), 253);
+        assert_eq!(
+            MaxSweepFeeRate::default(),
+            MaxSweepFeeRate(SatPerVb::new(25).unwrap())
+        );
+        assert_eq!(
+            FeeRate::from(MaxSweepFeeRate::default()).sat_per_kwu(),
+            6_250
+        );
 
         let limit = MaxOnchainSendFeeRate(one);
         let at_limit = FeeRate::from(SatPerKvb::new(1_000).unwrap());

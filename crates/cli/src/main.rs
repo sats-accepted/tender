@@ -2061,7 +2061,9 @@ fn described_pending(part: &PendingPart<String>) -> String {
             Unlocks::AtHeight(height) => {
                 format!("{amount} closing (channel {channel}, unlocks at block {height})")
             }
-            Unlocks::Released => format!("{amount} closing (channel {channel}, released)"),
+            Unlocks::Released { held: _ } => {
+                format!("{amount} closing (channel {channel}, released)")
+            }
         },
         PendingPart::FeeOverLimit {
             amount,
@@ -2734,7 +2736,7 @@ mod tests {
             "40000000 msat closing (channel cc, unlocks at block 144)"
         );
         assert_eq!(
-            described_pending(&closing(Unlocks::Released)),
+            described_pending(&closing(Unlocks::Released { held: None })),
             "40000000 msat closing (channel cc, released)"
         );
         assert_eq!(

@@ -3,7 +3,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::str::FromStr;
 
 use crate::amount::{Msat, Sat};
 use crate::fee_rate::{Bid, FeeRate, MaxSpliceInFeeRate, ResolvedRate, SatPerVb};
@@ -34,32 +33,28 @@ pub struct Coin<T> {
     pub value: Sat,
 }
 
-/// The largest share of a splice-in's coins its fee may take, in whole percent (1..=99);
-/// defaults to 30% (lightning-kmp, spec 03).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct MaxSpliceInFeeShare(u8);
-
-/// A splice-in fee share outside 1..=99 percent.
+/// A fee share outside 1..=99 percent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FeeShareOutOfRange {
     pub percent: u8,
 }
 
+const FEE_SHARE_MIN: u8 = 1;
+const FEE_SHARE_MAX: u8 = 99;
+
 impl fmt::Display for FeeShareOutOfRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "splice-in fee share of {}% is outside {}..={}%",
-            self.percent,
-            MaxSpliceInFeeShare::MIN,
-            MaxSpliceInFeeShare::MAX
+            "fee share of {}% is outside {}..={}%",
+            self.percent, FEE_SHARE_MIN, FEE_SHARE_MAX
         )
     }
 }
 
 impl std::error::Error for FeeShareOutOfRange {}
 
-/// A string that is not a whole-percent splice-in fee share in 1..=99.
+/// A string that is not a whole-percent fee share in 1..=99.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NotFeeShare {
     /// Holds something besides decimal digits, or nothing.
@@ -75,68 +70,81 @@ impl fmt::Display for NotFeeShare {
         match self {
             Self::NotDigits(text) => write!(f, "{text:?} is not a string of decimal digits"),
             Self::OutOfRange { percent } => FeeShareOutOfRange { percent: *percent }.fmt(f),
-            Self::TooLarge(text) => write!(
-                f,
-                "{text:?}% is outside {}..={}%",
-                MaxSpliceInFeeShare::MIN,
-                MaxSpliceInFeeShare::MAX
-            ),
+            Self::TooLarge(text) => {
+                write!(f, "{text:?}% is outside {FEE_SHARE_MIN}..={FEE_SHARE_MAX}%")
+            }
         }
     }
 }
 
 impl std::error::Error for NotFeeShare {}
 
-impl MaxSpliceInFeeShare {
-    pub const MIN: u8 = 1;
-    pub const MAX: u8 = 99;
-    /// 30%, lightning-kmp's relative limit (spec 03, Addresses and deposits).
-    pub const DEFAULT: u8 = 30;
+macro_rules! fee_share_limit {
+    ($(#[$doc:meta])* $name:ident = $default:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(u8);
 
-    /// # Errors
-    ///
-    /// Returns [`FeeShareOutOfRange`] when `percent` is outside `1..=99`.
-    pub const fn new(percent: u8) -> Result<Self, FeeShareOutOfRange> {
-        if percent < Self::MIN || percent > Self::MAX {
-            Err(FeeShareOutOfRange { percent })
-        } else {
-            Ok(Self(percent))
+        impl $name {
+            pub const MIN: u8 = 1;
+            pub const MAX: u8 = 99;
+            pub const DEFAULT: u8 = $default;
+
+            /// # Errors
+            ///
+            /// Returns [`crate::splice_in::FeeShareOutOfRange`] when `percent` is outside `1..=99`.
+            pub const fn new(percent: u8) -> Result<Self, crate::splice_in::FeeShareOutOfRange> {
+                if percent < Self::MIN || percent > Self::MAX {
+                    Err(crate::splice_in::FeeShareOutOfRange { percent })
+                } else {
+                    Ok(Self(percent))
+                }
+            }
+
+            pub const fn percent(self) -> u8 {
+                self.0
+            }
         }
-    }
 
-    pub const fn percent(self) -> u8 {
-        self.0
-    }
-}
-
-impl Default for MaxSpliceInFeeShare {
-    fn default() -> Self {
-        Self(Self::DEFAULT)
-    }
-}
-
-impl fmt::Display for MaxSpliceInFeeShare {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}%", self.0)
-    }
-}
-
-impl FromStr for MaxSpliceInFeeShare {
-    type Err = NotFeeShare;
-
-    /// Takes only decimal digits; `u8`'s parser alone would take a leading `+`.
-    fn from_str(digits: &str) -> Result<Self, NotFeeShare> {
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(NotFeeShare::NotDigits(digits.to_string()));
+        impl Default for $name {
+            fn default() -> Self {
+                Self(Self::DEFAULT)
+            }
         }
-        // All digits, so only overflow fails the parse.
-        let value: u8 = digits
-            .parse()
-            .map_err(|_| NotFeeShare::TooLarge(digits.to_string()))?;
-        Self::new(value)
-            .map_err(|FeeShareOutOfRange { percent }| NotFeeShare::OutOfRange { percent })
-    }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}%", self.0)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = crate::splice_in::NotFeeShare;
+
+            /// Takes only decimal digits; `u8`'s parser alone would take a leading `+`.
+            fn from_str(digits: &str) -> Result<Self, crate::splice_in::NotFeeShare> {
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(crate::splice_in::NotFeeShare::NotDigits(digits.to_string()));
+                }
+                // All digits, so only overflow fails the parse.
+                let value: u8 = digits
+                    .parse()
+                    .map_err(|_| crate::splice_in::NotFeeShare::TooLarge(digits.to_string()))?;
+                Self::new(value).map_err(|crate::splice_in::FeeShareOutOfRange { percent }| {
+                    crate::splice_in::NotFeeShare::OutOfRange { percent }
+                })
+            }
+        }
+    };
 }
+
+pub(crate) use fee_share_limit;
+
+fee_share_limit!(
+    /// The largest share of a splice-in's coins its fee may take, in whole percent (1..=99);
+    /// defaults to 30% (lightning-kmp, spec 03).
+    MaxSpliceInFeeShare = 30
+);
 
 /// Why confirmed coins are not spliced in now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

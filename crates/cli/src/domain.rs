@@ -466,7 +466,7 @@ fn pending_part_from_wire(part: wire::PendingPart) -> Result<PendingPart<String>
             Ok(PendingPart::Closing {
                 amount: amount_msat.0,
                 channel: channel_id,
-                unlocks: unlock_height.map_or(Unlocks::Released, Unlocks::AtHeight),
+                unlocks: unlock_height.map_or(Unlocks::Released { held: None }, Unlocks::AtHeight),
             })
         }
         wire::PendingPart::FeeOverLimit {
@@ -2292,7 +2292,10 @@ mod tests {
             ))
             .map(|balance| balance.pending_parts)
         };
-        for (height, unlocks) in [("144", Unlocks::AtHeight(144)), ("null", Unlocks::Released)] {
+        for (height, unlocks) in [
+            ("144", Unlocks::AtHeight(144)),
+            ("null", Unlocks::Released { held: None }),
+        ] {
             assert_eq!(
                 closing("cc", height),
                 Ok(vec![PendingPart::Closing {

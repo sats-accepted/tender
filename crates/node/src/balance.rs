@@ -163,7 +163,7 @@ fn swept(
     listing: impl Fn(ChannelId) -> Listing,
 ) -> ChannelClaim<ChannelId> {
     let claim = match spending_txid(balance) {
-        None => Claim::Unswept,
+        None => Claim::Unswept { hold: None },
         Some(txid) if settled.contains(&txid) => Claim::Settled,
         Some(_) => Claim::Swept,
     };
@@ -1601,7 +1601,7 @@ mod tests {
                 (vec![closing_part(Unlocks::AtHeight(RELEASED))], false),
                 (vec![], true),
                 (vec![], false),
-                (vec![closing_part(Unlocks::Released)], false),
+                (vec![closing_part(Unlocks::Released { held: None })], false),
                 (vec![], true),
                 (vec![PendingPart::Unconfirmed { amount, txid }], true),
                 (vec![PendingPart::Waiting { amount }], false),

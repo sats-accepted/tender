@@ -106,7 +106,7 @@ fn pending_part_wire(part: &PendingPart<Txid, ChannelId, PaymentHash>) -> WirePe
             channel_id: channel.to_string(),
             unlock_height: match unlocks {
                 Unlocks::AtHeight(height) => Some(height),
-                Unlocks::Released => None,
+                Unlocks::Released { held: _ } => None,
             },
         },
         PendingPart::FeeOverLimit {
@@ -611,7 +611,7 @@ mod tests {
         let msat = |v| MsatString(Msat(v));
         for (unlocks, unlock_height) in [
             (Unlocks::AtHeight(144), Some(144)),
-            (Unlocks::Released, None),
+            (Unlocks::Released { held: None }, None),
         ] {
             check_pending_part_wire(
                 PendingPart::Closing {

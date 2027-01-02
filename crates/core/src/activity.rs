@@ -2219,7 +2219,7 @@ mod tests {
         assert!(is_blocking_pending_part(&PendingPart::<u8>::Closing {
             amount: Msat(1),
             channel: 1,
-            unlocks: Unlocks::Released,
+            unlocks: Unlocks::Released { held: None },
         }));
         assert!(is_blocking_pending_part(
             &PendingPart::<u8>::IncomingPayment { amount: Msat(1) }
